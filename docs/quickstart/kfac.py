@@ -32,15 +32,15 @@ print(kron.a.shape, kron.g.shape, kron.total_weight)
 # `a` is `[D_in + 1, D_in + 1]`: the bias is folded in as an input that is always 1, in the last row and column.
 # `g` is `[D_out, D_out]`.
 # Like the diagonal, both are sums over the batch, and `total_weight` is the number of examples that went in.
-# The per-example average of the GGN block is approximated by $(G/W) \otimes (A/W)$.
+# Divided by `total_weight`, they are the two Kronecker factors of the per-example average GGN block.
 #
-# `grouping="columns"` puts class $c$ of every token in one factor, so there are $C$ factors instead of $T \times C$.
+# `grouping="columns"` puts one class of every token in one factor, so there are 5 factors, one per class, instead of 60.
 # That is what Curvlinops does for KFAC, and with it the factors here equal Curvlinops 3.0.1's.
 # The [conventions](../conventions.qmd) page has the formulas and the exact correspondence.
 #
 # ## Expand or reduce
 #
-# With several positions per example (tokens, pixels), there are two ways to form $A$ and $G$.
+# With several positions per example (tokens, pixels), there are two ways to form `a` and `g`.
 # *Expand* treats every position as an example of its own.
 # *Reduce* first sums the output gradients over the positions and averages the inputs over them, then forms one outer product per example.
 
@@ -54,8 +54,8 @@ for name in ["0", "2"]:
     print(f"layer {name}: G reduce/expand {g_ratio:.1f}, A {a_ratio:.2f}")
 
 # %% [markdown]
-# Reduce's $G$ is about $T = 12$ times expand's, since the gradients of the tokens add up before the outer product.
-# Its $A$ is smaller, since the average of the inputs is shorter than the inputs.
+# Reduce's `g` is about 12 times expand's, one for each token, since the gradients of the tokens add up before the outer product.
+# Its `a` is smaller, since the average of the inputs is shorter than the inputs.
 # With one position per example, the two are the same.
 #
 # ::: {.callout-note collapse="true" title="The math"}
@@ -105,8 +105,8 @@ print(total.kron["2"].total_weight)
 #
 # ## A Kronecker Laplace posterior
 #
-# With $N$ data points and a prior $\mathcal{N}(0, \tau^{-1} I)$, the posterior precision of a layer is $N (G/W) \otimes (A/W) + \tau I$.
-# The eigendecompositions $A/W = Q_A \Lambda_A Q_A^\top$ and $G/W = Q_G \Lambda_G Q_G^\top$ diagonalize it: its eigenvalues are $N \lambda^G_i \lambda^A_j + \tau$ with eigenvectors $q^G_i \otimes q^A_j$, so the full matrix is never formed.
+# The posterior precision of a layer is the Kronecker product of the two averaged factors, times the number of data points, plus the prior precision.
+# Eigendecomposing each factor diagonalizes it, so we never form the full matrix (see the math below).
 # We take the last layer, with the weight and bias side by side as one `[D_out, D_in + 1]` matrix:
 
 # %%
@@ -132,7 +132,7 @@ dense_variance = torch.linalg.inv(dense).diagonal().reshape(variance.shape)
 print(torch.allclose(variance, dense_variance))
 
 # %% [markdown]
-# Samples come the same way: draw $Z$ of shape `[D_out, D_in + 1]` from a standard normal, divide it by the square root of the eigenvalues, and rotate back with $Q_G$ on the left and $Q_A^\top$ on the right.
+# Samples come the same way: draw a standard normal of shape `[D_out, D_in + 1]`, divide it by the square root of the eigenvalues, and rotate it back with both eigenbases.
 
 # %%
 layer = model[2]
@@ -141,3 +141,16 @@ mean = torch.cat([layer.weight, layer.bias[:, None]], 1).detach()
 z = torch.randn(4, *precision.shape, dtype=torch.float64)
 samples = mean + q_g @ (z / precision.sqrt()) @ q_a.T
 print(samples.shape)  # 4 samples of [W, b]
+
+# %% [markdown]
+# ::: {.callout-note collapse="true" title="The math"}
+# With $N$ data points, total weight $W$ and a prior $\mathcal{N}(0, \tau^{-1} I)$, the posterior precision of a layer is
+#
+# $$
+# N \Big(\frac{G}{W}\Big) \otimes \Big(\frac{A}{W}\Big) + \tau I .
+# $$
+#
+# The eigendecompositions $A/W = Q_A \Lambda_A Q_A^\top$ and $G/W = Q_G \Lambda_G Q_G^\top$ diagonalize it: its eigenvalues are $N \lambda^G_i \lambda^A_j + \tau$, with eigenvectors $q^G_i \otimes q^A_j$.
+# The variance of entry $(i, j)$ of $[W, b]$ is $\sum_{k,l} (Q_G)_{ik}^2 (Q_A)_{jl}^2 / (N \lambda^G_k \lambda^A_l + \tau)$, which is the line `(q_g**2) @ precision.reciprocal() @ (q_a**2).T`.
+# A sample is $\theta_\text{MAP} + Q_G (Z \oslash \sqrt{P}) Q_A^\top$, with $Z$ standard normal and $P$ the matrix of eigenvalues.
+# :::

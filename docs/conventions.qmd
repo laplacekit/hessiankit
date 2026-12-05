@@ -80,11 +80,13 @@ Two rules, which the tests check:
 `output_mask` is a boolean mask over the output's positions with one axis per output axis: the output's size on the batch and position axes, and 1 on every event axis (`[N, 1, H, W]` for logits `[N, C, H, W]`, `[N, T, 1]` for `[N, T, C]`, `[N, 1]` for `[N, C]`).
 Its positions are the axes after $N$ in row-major order, $P$ of them.
 Any other shape raises `FactorError`.
+When a position axis has size 1, as in `[N, C, 1]`, shapes can't tell it from the event axis: a mask `[N, C, 1]` passes the check and is read as if the class axis held positions.
+So the mask must have size 1 on the event axis, `[N, 1, 1]` here.
 
 The output mask
 
 1. zeroes the output factors at masked positions;
-2. is the position mask of each layer with $T = P$ and no entry in `masks`;
+2. is the position mask of each layer with $T = P$ and no entry in `masks`, taking the layer's positions to be the output's, in the same row-major order (true when the layer keeps the output's layout, such as a 1x1 convolution head or a token-wise linear layer);
 3. drops the examples with no unmasked position, for each layer with $T = 1$ and no entry in `masks`;
 4. raises `FactorError` for any other layer without an entry in `masks`.
 
@@ -99,7 +101,8 @@ Expand gives the same $G$ either way when the positions don't interact.
 
 ## Curvlinops 3.0.1
 
-`KFACLinearOperator` with `reduction="sum"`, `num_data=N` and `separate_weight_and_bias=False`, on one batch of $N$ examples, without masks or weights:
+`KFACLinearOperator` with `reduction="sum"`, `num_data=N` and `separate_weight_and_bias=False`, on one batch of $N$ examples, without masks or weights.
+`_input_covariances` and `_gradient_covariances` are private attributes of Curvlinops 3.0.1, so the correspondence holds for that version only.
 
 | **hessiankit** | Curvlinops 3.0.1 |
 |---|---|

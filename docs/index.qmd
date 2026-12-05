@@ -13,10 +13,11 @@ It depends on `torch` alone.
 
 We built **hessiankit** for the Laplace approximation.
 So whenever there is more than one way to do something, we pick the one that serves Laplace over the one that serves optimization or geometry research.
-We compute the approximation once, at the MAP estimate, summed exactly over the whole dataset.
+We approximate the Hessian once, at the MAP estimate.
+Each call returns the exact sum over one batch, with the total weight of the examples that counted, and adding up the batches gives the sum over the whole dataset.
 It's deterministic, and in float64 if you ask for it.
-The GGN and the Fisher are the defaults, so the result is positive semidefinite.
-Each batch gives a sum plus the total weight of the examples that counted, and the posterior adds those up, scales them, and inverts them.
+The output-factor helpers give the GGN and the Fisher, which are positive semidefinite, so a posterior can invert them; an indefinite Hessian has to come through `hk.from_dense`.
+Scaling and inverting is left to the posterior.
 
 ## Install
 

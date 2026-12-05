@@ -68,12 +68,15 @@ website:
               href: quickstart/kfac.py
             - text: Masks and weights
               href: quickstart/masks.py
-            - text: Conventions
-              href: conventions.qmd
         - section: Going further
           contents:
             - text: Differentiating
               href: quickstart/differentiating.py
+            - text: Your own layers
+              href: quickstart/layers.py
+        # The formulas of every page, the diagonal's and KFAC's alike.
+        - text: Conventions
+          href: conventions.qmd
 
 metadata-files:
   - reference/_sidebar.yml
