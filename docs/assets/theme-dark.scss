@@ -1,13 +1,14 @@
 /*-- scss:defaults --*/
 
 // Dark mode: light ink on slate. Links and the two names use lighter tints
-// than in light mode, which would be too dark on slate.
+// than in light mode, which would be too dark on slate. The accent is
+// hessiankit's teal itself; tips are lime, apart from the teal notes.
 $hk-color-scheme: dark;
 $hk-bg: #1F2937;
 $hk-fg: #E6EDF3;
 $hk-muted: #9CA3AF;
-$hk-link: #A59CF6;
-$hk-link-hover: #C6C0FA;
+$hk-link: #4FD0A8;
+$hk-link-hover: #7EE0C0;
 $hk-brand: #4FD0A8;
 $hk-laplacekit: #F27BA6;
 $hk-border: #374151;
@@ -15,8 +16,8 @@ $hk-border: #374151;
 $hk-surface: #2A3444;
 $hk-surface-hover: #344155;
 
-$hk-note: #A59CF6;
-$hk-tip: #4ADE80;
+$hk-note: #4FD0A8;
+$hk-tip: #A3E635;
 $hk-warning: #FBBF24;
 $hk-caution: #FB923C;
 $hk-important: #F87171;
