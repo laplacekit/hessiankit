@@ -6,3 +6,13 @@ __pycache__/
 .ruff_cache/
 dist/
 .DS_Store
+
+# Docs build outputs (`make docs`); docs/_freeze/ is committed.
+docs/_site/
+docs/reference/
+docs/objects.json
+docs/.quarto/
+docs/node_modules/
+docs/quickstart/*_files/
+docs/site_libs/
+**/*.quarto_ipynb

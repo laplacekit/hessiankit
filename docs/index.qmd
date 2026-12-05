@@ -1,0 +1,32 @@
+---
+pagetitle: hessiankit
+title: "**hessiankit**"
+---
+
+Hessian approximations for PyTorch models.
+Given a model, a batch, and the output factors of the loss Hessian, **hessiankit** computes the exact diagonal of the generalized Gauss-Newton (GGN) matrix and the Kronecker factors of KFAC, in both its expand and reduce forms.
+It supports masks and per-example weights.
+The model runs forward once with module hooks, and the gradients come from plain autograd.
+It depends on `torch` alone.
+
+## Laplace first
+
+We built **hessiankit** for the Laplace approximation.
+So whenever there is more than one way to do something, we pick the one that serves Laplace over the one that serves optimization or geometry research.
+We compute the approximation once, at the MAP estimate, summed exactly over the whole dataset.
+It's deterministic, and in float64 if you ask for it.
+The GGN and the Fisher are the defaults, so the result is positive semidefinite.
+Each batch gives a sum plus the total weight of the examples that counted, and the posterior adds those up, scales them, and inverts them.
+
+## Install
+
+```bash
+pip install hessiankit
+```
+
+## Next
+
+- The [Quickstart](quickstart/basics.py) walks through the main cases.
+- [Why](why.qmd) explains the choices behind the library.
+- The [Reference](reference/index.qmd) documents every public name.
+- For the Laplace approximation itself, see [**laplacekit**](https://laplacekit.org).

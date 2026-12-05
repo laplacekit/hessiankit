@@ -1,0 +1,12 @@
+{
+  "hash": "6e45b060e1f722419438e67739bdd3bc",
+  "result": {
+    "engine": "jupyter",
+    "markdown": "---\ntitle: Basics\njupyter: python3\n---\n\n::: {.callout-note}\nThis page is still being written.\n:::\n\nFor now, here are the names **hessiankit** exports.\n\n::: {#5b75dacb .cell execution_count=1}\n``` {.python .cell-code}\nimport hessiankit as hk\n\nprint(hk.__all__)\n```\n\n::: {.cell-output .cell-output-stdout}\n```\n['CaptureError', 'FactorError', 'FunctionalReuseError', 'HessiankitError', 'UnsupportedLayerError']\n```\n:::\n:::\n\n\n",
+    "supporting": [
+      "basics_files"
+    ],
+    "filters": [],
+    "includes": {}
+  }
+}

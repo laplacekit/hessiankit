@@ -32,18 +32,24 @@ library never imports laplacekit.
   reference.
 - `docs/`: Quarto site. `docs/quickstart/*.py` are percent-format scripts
   that execute when the docs render. Commit `docs/_freeze/` with every docs
-  change.
+  change. A new page goes into `project: render` and its sidebar in
+  `docs/_quarto.yml`; a new module gets its own section under `quartodoc`.
+  `tests/test_docs.py` checks the sidebar links and front matter.
 
 ## Commands
 
 Always go through `uv` (never a global Python). The machine is CPU only.
 
 ```bash
-make sync        # uv sync
+make sync        # uv sync --group docs
 make check       # ruff check + format check, ty, pytest (the CI gate)
 make test TESTS=tests/test_package.py ARGS="-k public"
 make fix         # ruff fixes, then format
 make typecheck   # ty
+make docs        # quartodoc reference + Quarto render into docs/_site; frozen
+                 # pages (docs/_freeze/) re-execute only when their source changed
+make docs-full   # clear docs/_freeze/ and re-execute every page
+make docs-serve  # live preview at localhost:4200 (PORT=... to change)
 ```
 
 ## Rules

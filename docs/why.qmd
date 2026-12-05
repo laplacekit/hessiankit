@@ -1,0 +1,8 @@
+---
+title: Why hessiankit
+---
+
+::: {.callout-note}
+This page is still being written.
+For now, the [home page](index.qmd) has the short version: **hessiankit** is built for the Laplace approximation, and that decides its defaults.
+:::

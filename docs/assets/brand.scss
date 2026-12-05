@@ -1,0 +1,33 @@
+/*-- scss:rules --*/
+
+// Names in prose, set bold in a wordmark face by brand.lua. **hessiankit** is
+// in the text colour. **laplacekit** follows its own wordmark: "laplace" in the
+// text colour, "kit" in laplacekit's colour, which is for that name only. The
+// face is a subset (a-z, Bold) of Monaspace Xenon, renamed as its licence asks
+// for modified versions (fonts/OFL.txt).
+//
+// Quarto resolves the URL from the project root and copies the file.
+
+@font-face {
+  font-family: "laplacekit wordmark";
+  font-weight: 700;
+  font-display: swap;
+  src: url("assets/fonts/wordmark-700.woff2") format("woff2");
+}
+
+.brand {
+  font-family: "laplacekit wordmark", $font-family-monospace;
+  font-weight: 700;
+  font-size: 0.94em;
+  white-space: nowrap;
+}
+
+.brand-laplacekit strong {
+  color: $hk-laplacekit;
+}
+
+// The navbar title is the name in the same face.
+.navbar-brand .navbar-title {
+  font-family: "laplacekit wordmark", $font-family-monospace;
+  font-weight: 700;
+}

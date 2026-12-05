@@ -1,0 +1,20 @@
+/*-- scss:defaults --*/
+
+// Light mode: slate text on white, indigo links. `$hk-laplacekit` is laplacekit's
+// own colour, for its name in prose only (brand.scss).
+$hk-color-scheme: light;
+$hk-bg: #FFFFFF;
+$hk-fg: #1F2937;
+$hk-muted: #4B5563;
+$hk-link: #4B3FC0;
+$hk-link-hover: #3A2F99;
+$hk-laplacekit: #A3307A;
+$hk-border: #E5E7EB;
+$hk-surface: #F5F7FA;
+$hk-surface-hover: #EAEEF4;
+
+$hk-note: #4B3FC0;
+$hk-tip: #15803D;
+$hk-warning: #B45309;
+$hk-caution: #C2410C;
+$hk-important: #B91C1C;
