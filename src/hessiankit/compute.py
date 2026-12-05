@@ -73,8 +73,8 @@ def compute(
         params: Parameters by full dotted name (as `named_parameters(remove_duplicate=False)`
             gives them), overriding the module's own. `None` uses the module's.
         inputs: What the model takes.
-        factors: Called with the detached outputs `[N, *output_shape]`; returns their
-            output factors `[E, N, *output_shape]`.
+        factors: Called with the outputs `[N, *output_shape]`, detached unless
+            `create_graph`; returns their output factors `[E, N, *output_shape]`.
         layers: Module paths of the layers to compute for, as `named_modules` gives them.
         call: Runs the model as `call(params, inputs)`, `params` holding every parameter
             and buffer name of the module. The buffers are clones, so the module's own never
@@ -101,8 +101,10 @@ def compute(
             This catches a parameter used outside its layer's call.
         create_graph: Make the results differentiable in the parameters: in `params`, or
             in the module's own when `params` is `None`, for every parameter that requires
-            grad. The output factors are taken as constants, as are `weights`, `masks` and
-            `output_mask`. Without it, the results carry no graph.
+            grad. `factors` then gets the outputs with their graph, so the output Hessian's
+            dependence on the parameters is differentiated too when the factors keep that
+            graph (the built-in helpers do). `weights`, `masks` and `output_mask` are
+            constants. Without it, the results carry no graph.
         chunk_bytes: Upper bound on the bytes of per-example gradients held at once, for
             the diagonal of layers with several positions per example.
 
@@ -171,7 +173,7 @@ def compute(
         ms = layer_masks(masks, om, positions, shapes, dt, f.device)
         counts = {name: counted(m, w) for name, m in ms.items()}
 
-        fac = factors(f.detach())
+        fac = factors(f if create_graph else f.detach())
         _check_factors(fac, f)
 
         if om is not None:
@@ -203,7 +205,7 @@ def compute(
             s = torch.ones(n, dtype=dt, device=f.device)
 
             if fac.signs is not None:
-                s = fac.signs[e].to(device=f.device, dtype=dt)
+                s = fac.signs[e].detach().to(device=f.device, dtype=dt)
 
             for layer in found:
                 name = layer.name

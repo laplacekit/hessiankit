@@ -205,11 +205,74 @@ def test_empirical_is_score(lik, shape):
     torch.testing.assert_close(fac.vectors[0], -score, atol=1e-12, rtol=1e-10)
 
 
-def test_factors_are_detached():
-    f = torch.randn(4, 3, dtype=DT, requires_grad=True)
+@pytest.mark.parametrize("lik", LIKS)
+@pytest.mark.parametrize("kind", ["exact", "mc", "empirical"])
+def test_factors_follow_the_input_graph(lik, kind):
+    """Factors keep the graph of `f`; a detached `f` gives detached factors."""
 
-    assert not hk.categorical(f, kind="exact").vectors.requires_grad
-    assert not hk.gaussian(f, kind="mc").vectors.requires_grad
+    f, kw = setup(lik, (4, 3))
+    y = targets_for(lik, f, kw)
+    make = getattr(hk, lik)
+
+    assert not make(f, kind=kind, targets=y, **kw).vectors.requires_grad
+
+    g = f.clone().requires_grad_(True)
+    want = lik != "gaussian" or kind == "empirical"
+
+    assert make(g, kind=kind, targets=y, **kw).vectors.requires_grad == want
+
+
+@pytest.mark.parametrize("lik", LIKS)
+@pytest.mark.parametrize("shape", [(5, 3), (4, 3, 6)])
+def test_exact_factor_gradient_matches_hessian_gradient(lik, shape):
+    """d/df of the factors' outer products equals d/df of the Hessian from `torch.func`."""
+
+    f, kw = setup(lik, shape)
+    f.requires_grad_(True)
+    fac = getattr(hk, lik)(f, kind="exact", **kw)
+    k = f[0].numel()
+    r = torch.randn(f.shape[0], k, k, dtype=DT)
+
+    got = grad_or_zero((r * outer_sum(fac)).sum(), f)
+    want = grad_or_zero((r * nll_hessian(lik, f, keep_graph=True, **kw)).sum(), f)
+
+    torch.testing.assert_close(got, want, atol=1e-12, rtol=1e-10)
+
+
+def grad_or_zero(y: torch.Tensor, x: torch.Tensor) -> torch.Tensor:
+    """`dy/dx`, zero when `y` doesn't depend on `x` (the Gaussian Hessian is constant)."""
+
+    if not y.requires_grad:
+        return torch.zeros_like(x)
+
+    (g,) = torch.autograd.grad(y, x, allow_unused=True)
+
+    return torch.zeros_like(x) if g is None else g
+
+
+def test_gaussian_factors_differentiable_in_sigma():
+    f = torch.randn(4, 3, dtype=DT)
+    sigma = torch.tensor(0.7, dtype=DT, requires_grad=True)
+    fac = hk.gaussian(f, kind="exact", sigma=sigma)
+
+    (got,) = torch.autograd.grad(outer_sum(fac).sum(), sigma)
+
+    # The Hessians sum to 4 * 3 / sigma^2, whose derivative is -24 / sigma^3.
+    torch.testing.assert_close(got, -24 / sigma.detach() ** 3, atol=0, rtol=1e-12)
+
+
+def test_from_dense_keeps_the_graph():
+    torch.manual_seed(0)
+    a = torch.randn(3, 4, 4, dtype=DT)
+    h = (a + a.mT).requires_grad_(True)
+    fac = hk.from_dense(h, (4,))
+    r = torch.randn(3, 4, 4, dtype=DT)
+
+    (got,) = torch.autograd.grad((r * outer_sum(fac)).sum(), h)
+
+    # The factors' signed outer products are `h` itself; eigh's gradient is symmetric.
+    torch.testing.assert_close(got, (r + r.mT) / 2, atol=1e-10, rtol=1e-8)
+    assert not hk.from_dense(h.detach(), (4,)).vectors.requires_grad
 
 
 def test_masked_zeroes_positions():

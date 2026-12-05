@@ -113,11 +113,10 @@ print(f"delta {log_delta.exp().item():.3f}")
 # The last bias gets the same gradient either way, since the GGN doesn't depend on it.
 #
 # ::: {.callout-note}
-# Only the parameters are differentiated.
-# `compute` treats the output factors as constants: it calls `factors` on the outputs detached.
-# The Gaussian factors here don't depend on the outputs.
-# Categorical and Bernoulli factors do, and that dependence is dropped.
-# `weights`, `masks` and `output_mask` are taken as constants too.
+# With `create_graph=True`, `compute` calls `factors` on the outputs with their graph.
+# The Gaussian factors here don't depend on the outputs, but categorical and Bernoulli factors do, and the gradient goes through them too, so the output Hessian $H_n(f)$ is differentiated along with the Jacobians.
+# A `sigma` that requires grad gets a gradient as well.
+# `weights`, `masks` and `output_mask` are constants.
 # :::
 #
 # ::: {.callout-note collapse="true" title="The math"}
@@ -129,5 +128,5 @@ print(f"delta {log_delta.exp().item():.3f}")
 #
 # With the prior $\mathcal{N}(0, \delta^{-1} I)$, $\log p(\theta) = -\frac{\delta}{2} \lVert\theta\rVert^2 + \frac{P}{2}\log\delta - \frac{P}{2}\log 2\pi$, and the $2\pi$ terms cancel.
 # The diagonal approximation replaces the log-determinant by $\sum_i \log(h_i + \delta)$, with $h$ the GGN diagonal that `compute` returns.
-# The GGN is $\sum_n J_n^\top H_n J_n$, and the Jacobians $J_n$ depend on $\theta$; that dependence is what `create_graph=True` keeps.
+# The GGN is $\sum_n J_n^\top H_n J_n$. The Jacobians $J_n$ depend on $\theta$, and for a categorical or Bernoulli likelihood so does $H_n$; `create_graph=True` keeps both.
 # :::

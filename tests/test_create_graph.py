@@ -17,6 +17,15 @@ def gaussian(f: torch.Tensor) -> hk.OutputFactors:
     return hk.gaussian(f, kind="exact", sigma=SIGMA)
 
 
+FACTORS = {
+    "gaussian": (gaussian, {"sigma": SIGMA}),
+    "categorical": (lambda f: hk.categorical(f, kind="exact"), {}),
+    "bernoulli": (lambda f: hk.bernoulli(f, kind="exact"), {}),
+}
+"""Exact factors by likelihood, and `nll_hessian`'s keywords. Categorical and Bernoulli
+factors depend on `f`, so their GGN depends on the params through `H_n(f)` as well."""
+
+
 def leaf_params(net) -> dict[str, torch.Tensor]:
     return {k: v.detach().clone().requires_grad_(True) for k, v in net.model.named_parameters()}
 
@@ -33,22 +42,33 @@ def tensors(result: hk.Result) -> list[torch.Tensor]:
     return out
 
 
-@pytest.mark.parametrize("name", ["mlp", "cnn", "seq"])
-def test_diagonal_gradient_matches_reference(name):
+@pytest.mark.parametrize(
+    "name,lik",
+    [
+        ("mlp", "gaussian"),
+        ("cnn", "gaussian"),
+        ("seq", "gaussian"),
+        ("mlp", "categorical"),
+        ("seq", "categorical"),
+        ("cnn", "categorical"),
+        ("mlp", "bernoulli"),
+    ],
+)
+def test_diagonal_gradient_matches_reference(name, lik):
     net = make(name)
     params = leaf_params(net)
     names = list(params)
+    factors, kw = FACTORS[lik]
 
     result = hk.compute(
-        net.model, params, net.x, gaussian, layers=net.layers, diagonal=True, create_graph=True
+        net.model, params, net.x, factors, layers=net.layers, diagonal=True, create_graph=True
     )
     total = sum(d.weight.sum() + d.bias.sum() for d in result.diagonal.values())
     got = torch.autograd.grad(total, [params[n] for n in names], allow_unused=True)
 
-    with torch.no_grad():
-        f = torch.func.functional_call(net.model, params, (net.x,))
-
-    h = nll_hessian("gaussian", f, sigma=SIGMA)
+    # The reference keeps H_n(f) differentiable: f and the Hessians carry the graph.
+    f = torch.func.functional_call(net.model, params, (net.x,))
+    h = nll_hessian(lik, f, keep_graph=True, **kw)
     dense = dense_ggn(net.model, params, net.x, h, keep_graph=True)
     ref_total = sum(dense[f"{layer}.{p}"].sum() for layer in net.layers for p in ("weight", "bias"))
     want = torch.autograd.grad(ref_total, [params[n] for n in names], allow_unused=True)
@@ -59,14 +79,25 @@ def test_diagonal_gradient_matches_reference(name):
         torch.testing.assert_close(g, w, rtol=1e-8, atol=1e-12, msg=n)
 
 
-@pytest.mark.parametrize("name,kfac", [("seq", "expand"), ("seq", "reduce"), ("mlp", "expand")])
-def test_kfac_gradient_matches_finite_differences(name, kfac):
+@pytest.mark.parametrize(
+    "name,kfac,lik",
+    [
+        ("seq", "expand", "gaussian"),
+        ("seq", "reduce", "gaussian"),
+        ("mlp", "expand", "gaussian"),
+        ("seq", "expand", "categorical"),
+        ("seq", "reduce", "categorical"),
+        ("mlp", "expand", "categorical"),
+    ],
+)
+def test_kfac_gradient_matches_finite_differences(name, kfac, lik):
     net = make(name)
     params = leaf_params(net)
+    factors, _ = FACTORS[lik]
 
     def total(p: dict[str, torch.Tensor], create_graph: bool) -> torch.Tensor:
         result = hk.compute(
-            net.model, p, net.x, gaussian, layers=net.layers, kfac=kfac, create_graph=create_graph
+            net.model, p, net.x, factors, layers=net.layers, kfac=kfac, create_graph=create_graph
         )
 
         return sum(k.a.sum() + k.g.sum() for k in result.kron.values())
@@ -168,3 +199,36 @@ def test_create_graph_matches_default_values():
 
     for a, b in zip(tensors(plain), tensors(graph), strict=True):
         torch.testing.assert_close(a, b.detach(), rtol=1e-12, atol=0)
+
+
+def test_diagonal_gradient_in_sigma():
+    """A `sigma` that requires grad reaches the result: the diagonal scales as 1 / sigma^2."""
+
+    net = make("mlp")
+    sigma = torch.tensor(SIGMA, dtype=DT, requires_grad=True)
+
+    def factors(f: torch.Tensor) -> hk.OutputFactors:
+        return hk.gaussian(f, kind="exact", sigma=sigma)
+
+    result = hk.compute(
+        net.model, None, net.x, factors, layers=["0"], diagonal=True, create_graph=True
+    )
+    total = result.diagonal["0"].weight.sum()
+    (got,) = torch.autograd.grad(total, sigma)
+
+    torch.testing.assert_close(got, -2 * total.detach() / SIGMA, rtol=1e-12, atol=0)
+
+
+def test_factors_get_detached_outputs_by_default():
+    net = make("mlp")
+    seen = []
+
+    def factors(f: torch.Tensor) -> hk.OutputFactors:
+        seen.append(f.requires_grad)
+
+        return hk.categorical(f, kind="exact")
+
+    hk.compute(net.model, None, net.x, factors, layers=["0"], diagonal=True)
+    hk.compute(net.model, None, net.x, factors, layers=["0"], diagonal=True, create_graph=True)
+
+    assert seen == [False, True]

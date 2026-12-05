@@ -6,6 +6,10 @@ in `f` (`kind="exact"`), a Monte Carlo estimate of it (`kind="mc"`), or the oute
 the gradient (`kind="empirical"`). Backpropagating each `v_e` through the model gives the GGN
 or Fisher.
 
+The helpers keep the graph of what they are given: factors of an `f` that requires grad are
+differentiable in it (and in `sigma` for `gaussian`). MC labels are drawn without a gradient;
+only `p` enters the factor.
+
 `grouping` says how the exact factors of an output with several positions (tokens, pixels)
 are grouped:
 
@@ -216,7 +220,7 @@ def categorical(
     if cd == 0:
         raise FactorError("class_dim must not be the batch axis (0)")
 
-    p = f.detach().movedim(cd, -1).softmax(-1)
+    p = f.movedim(cd, -1).softmax(-1)
     c = p.shape[-1]
 
     if kind == "exact":
@@ -229,7 +233,7 @@ def categorical(
         draws = []
 
         for _ in range(mc_samples):
-            y = torch.multinomial(flat, 1, generator=generator).squeeze(-1)
+            y = torch.multinomial(flat.detach(), 1, generator=generator).squeeze(-1)
             onehot = torch.nn.functional.one_hot(y, c).to(p.dtype).reshape(p.shape)
             draws.append((onehot - p) / math.sqrt(mc_samples))
 
@@ -284,14 +288,14 @@ def bernoulli(
     """
 
     _check_options(f, kind, grouping, mc_samples)
-    p = torch.sigmoid(f.detach())
+    p = torch.sigmoid(f)
 
     if kind == "exact":
         v = _from_sqrt(torch.diag_embed((p * (1 - p)).sqrt()), grouping)
 
     elif kind == "mc":
         draws = [
-            (torch.bernoulli(p, generator=generator) - p) / math.sqrt(mc_samples)
+            (torch.bernoulli(p.detach(), generator=generator) - p) / math.sqrt(mc_samples)
             for _ in range(mc_samples)
         ]
         v = torch.stack(draws)
@@ -340,8 +344,7 @@ def gaussian(
     """
 
     _check_options(f, kind, grouping, mc_samples)
-    f = f.detach()
-    sd = torch.as_tensor(sigma, dtype=f.dtype, device=f.device).detach()
+    sd = torch.as_tensor(sigma, dtype=f.dtype, device=f.device)
 
     try:
         fits = torch.broadcast_shapes(sd.shape, f.shape) == f.shape
@@ -380,6 +383,10 @@ def from_dense(hessian: Tensor, output_shape: tuple[int, ...]) -> OutputFactors:
     With `H = Q diag(lambda) Q^T`, factor `e` is `sqrt(|lambda_e|) q_e` with sign
     `sign(lambda_e)` (+1 for a zero eigenvalue), so indefinite Hessians work too.
 
+    The factors keep the graph of `hessian`, through `torch.linalg.eigh`. Its gradient is
+    not defined at repeated or zero eigenvalues; pass `hessian.detach()` when the factors
+    need no gradient.
+
     Args:
         hessian: `[N, K, K]`, symmetric, with `K = prod(output_shape)`.
         output_shape: The shape of one example's output.
@@ -391,7 +398,7 @@ def from_dense(hessian: Tensor, output_shape: tuple[int, ...]) -> OutputFactors:
         FactorError: `hessian` is not `[N, K, K]` or `K` does not match `output_shape`.
     """
 
-    h = hessian.detach()
+    h = hessian
 
     if h.ndim != 3 or h.shape[1] != h.shape[2]:
         raise FactorError(f"hessian must be [N, K, K]; got shape {tuple(h.shape)}")

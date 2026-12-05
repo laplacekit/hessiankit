@@ -43,10 +43,11 @@ def nll(kind_name: str, f: Tensor, **kw) -> Tensor:
     raise ValueError(kind_name)
 
 
-def nll_hessian(kind_name: str, f: Tensor, **kw) -> Tensor:
+def nll_hessian(kind_name: str, f: Tensor, keep_graph: bool = False, **kw) -> Tensor:
     """Per-example Hessian of the negative log-likelihood in `f`, shape `[N, K, K]`.
 
-    Each example's Hessian comes from `torch.func.hessian` of its own scalar loss.
+    Each example's Hessian comes from `torch.func.hessian` of its own scalar loss. With
+    `keep_graph`, `f` is not detached, so the Hessians are differentiable in it.
     """
 
     n = f.shape[0]
@@ -62,7 +63,8 @@ def nll_hessian(kind_name: str, f: Tensor, **kw) -> Tensor:
         def loss(fi: Tensor, sub: dict = sub) -> Tensor:
             return nll(kind_name, fi.unsqueeze(0), **sub).sum()
 
-        hessians.append(torch.func.hessian(loss)(f[i].detach()).reshape(k, k))
+        fi = f[i] if keep_graph else f[i].detach()
+        hessians.append(torch.func.hessian(loss)(fi).reshape(k, k))
 
     return torch.stack(hessians)
 
