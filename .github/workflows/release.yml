@@ -65,12 +65,12 @@ jobs:
           PY
           done
 
-  # Trusted publishing in the environment `pypi`: no token.
+  # Trusted publishing in the environment `hessiankit-pypi`: no token.
   publish:
     if: github.event_name == 'release'
     needs: build
     runs-on: ubuntu-latest
-    environment: pypi
+    environment: hessiankit-pypi
     permissions:
       id-token: write
     steps:
