@@ -132,8 +132,25 @@ quartodoc:
         - bernoulli
         - gaussian
         - from_dense
+        - Fisher
         - Kind
         - Grouping
+    - title: Likelihoods
+      desc: Output factors together with the output's event axes and void labels.
+      contents:
+        - Likelihood
+        # One page for the classes: on a case-insensitive file system their own pages
+        # would overwrite those of the helpers `categorical`, `bernoulli` and `gaussian`.
+        - kind: page
+          path: likelihoods
+          summary:
+            name: Categorical, Bernoulli, Gaussian, FromHessian
+            desc: The built-in likelihoods.
+          contents:
+            - Categorical
+            - Bernoulli
+            - Gaussian
+            - FromHessian
     - title: Layer rules
       desc: A layer's input and output gradient in the canonical form the reductions use.
       contents:

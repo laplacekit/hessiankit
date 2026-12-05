@@ -28,8 +28,11 @@ from torch import Tensor
 
 from hessiankit.errors import FactorError
 
-Kind = Literal["exact", "mc", "empirical"]
+Fisher = Literal["exact", "mc", "empirical"]
 """Which matrix the factors stand for: the Hessian, its MC estimate, or the empirical Fisher."""
+
+Kind = Fisher
+"""The same as `Fisher`, the name the helpers' `kind` argument uses."""
 
 Grouping = Literal["full", "columns"]
 """How exact factors of several positions are grouped.
@@ -71,6 +74,28 @@ class OutputFactors:
         """The number of factors per example, `E`."""
 
         return self.vectors.shape[0]
+
+    def dense(self) -> Tensor:
+        """The matrix the factors stand for, per example: `sum_e s_e v_e v_e^T`.
+
+        Returns:
+            `[N, K, K]`, with `K` the number of entries of one example's output, in
+            row-major order.
+
+        Examples:
+            >>> import torch, hessiankit as hk
+            >>> fac = hk.categorical(torch.zeros(2, 3), kind="exact")
+            >>> fac.dense().shape
+            torch.Size([2, 3, 3])
+        """
+
+        e, n = self.vectors.shape[:2]
+        v = self.vectors.reshape(e, n, -1)
+
+        if self.signs is None:
+            return torch.einsum("enk,enl->nkl", v, v)
+
+        return torch.einsum("en,enk,enl->nkl", self.signs.to(v.dtype), v, v)
 
     def masked(self, mask: Tensor) -> "OutputFactors":
         """Zero the factors where `mask` is False.

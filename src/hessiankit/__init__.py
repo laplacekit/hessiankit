@@ -8,7 +8,9 @@ weights are supported. The model runs once through forward hooks; the gradients 
 plain autograd.
 
 The entry point is `compute`. The output factors come from `categorical`, `bernoulli`,
-`gaussian` or `from_dense`, and layers without a built-in rule take a `LayerRule`.
+`gaussian` or `from_dense`, or from a likelihood object (`Categorical`, `Bernoulli`,
+`Gaussian`, `FromHessian`) that also knows the output's event axes and void labels.
+Layers without a built-in rule take a `LayerRule`.
 """
 
 from hessiankit.compute import KFACType, compute
@@ -20,6 +22,7 @@ from hessiankit.errors import (
     UnsupportedLayerError,
 )
 from hessiankit.factors import (
+    Fisher,
     Grouping,
     Kind,
     OutputFactors,
@@ -28,15 +31,21 @@ from hessiankit.factors import (
     from_dense,
     gaussian,
 )
+from hessiankit.likelihoods import Bernoulli, Categorical, FromHessian, Gaussian, Likelihood
 from hessiankit.results import LayerDiagonal, LayerKron, Result
 from hessiankit.rules import DEFAULT_RULES, Conv2dRule, LayerRule, LinearRule
 
 __all__ = [
+    "Bernoulli",
     "CaptureError",
+    "Categorical",
     "Conv2dRule",
     "DEFAULT_RULES",
     "FactorError",
+    "Fisher",
+    "FromHessian",
     "FunctionalReuseError",
+    "Gaussian",
     "Grouping",
     "HessiankitError",
     "KFACType",
@@ -44,6 +53,7 @@ __all__ = [
     "LayerDiagonal",
     "LayerKron",
     "LayerRule",
+    "Likelihood",
     "LinearRule",
     "OutputFactors",
     "Result",

@@ -9,6 +9,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TypeVar
 
+import torch
 from torch import Tensor
 
 from hessiankit.errors import FactorError
@@ -44,6 +45,21 @@ class LayerDiagonal:
         return LayerDiagonal(
             self.weight + other.weight, bias, self.total_weight + other.total_weight
         )
+
+    def flat(self) -> Tensor:
+        """The weight's diagonal flattened in row-major order, then the bias's, in one vector.
+
+        Examples:
+            >>> import torch, hessiankit as hk
+            >>> d = hk.LayerDiagonal(torch.ones(3, 4), torch.ones(3), torch.tensor(1.0))
+            >>> d.flat().shape
+            torch.Size([15])
+        """
+
+        if self.bias is None:
+            return self.weight.reshape(-1)
+
+        return torch.cat([self.weight.reshape(-1), self.bias.reshape(-1)])
 
 
 @dataclass(frozen=True)
@@ -81,13 +97,49 @@ class Result:
     Attributes:
         diagonal: `LayerDiagonal` by layer path.
         kron: `LayerKron` by layer path.
+        uncovered: Trainable parameters no layer covers, by name, each with the reason.
+            `compute` leaves it empty; `+` takes the union.
     """
 
     diagonal: Mapping[str, LayerDiagonal] = field(default_factory=dict)
     kron: Mapping[str, LayerKron] = field(default_factory=dict)
+    uncovered: Mapping[str, str] = field(default_factory=dict)
 
     def __add__(self, other: "Result") -> "Result":
-        return Result(_merge(self.diagonal, other.diagonal), _merge(self.kron, other.kron))
+        uncovered = dict(self.uncovered)
+
+        for name, reason in other.uncovered.items():
+            if uncovered.setdefault(name, reason) != reason:
+                raise FactorError(
+                    f"uncovered {name}: one result says {uncovered[name]!r}, the other {reason!r}"
+                )
+
+        return Result(
+            _merge(self.diagonal, other.diagonal), _merge(self.kron, other.kron), uncovered
+        )
+
+    def by_parameter(self) -> dict[str, Tensor]:
+        """The diagonal by parameter name: `"<layer>.weight"` and `"<layer>.bias"`.
+
+        The order is that of `diagonal`, each layer's weight before its bias. Concatenating
+        the flattened values gives the same vector as the layers' `flat()` in turn.
+
+        Examples:
+            >>> import torch, hessiankit as hk
+            >>> d = hk.LayerDiagonal(torch.ones(3, 4), torch.ones(3), torch.tensor(1.0))
+            >>> list(hk.Result(diagonal={"head": d}).by_parameter())
+            ['head.weight', 'head.bias']
+        """
+
+        out: dict[str, Tensor] = {}
+
+        for layer, d in self.diagonal.items():
+            out[f"{layer}.weight"] = d.weight
+
+            if d.bias is not None:
+                out[f"{layer}.bias"] = d.bias
+
+        return out
 
 
 T = TypeVar("T", LayerDiagonal, LayerKron)

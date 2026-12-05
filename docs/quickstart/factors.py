@@ -23,8 +23,8 @@ print(fac.num, tuple(fac.vectors.shape))
 
 # %% [markdown]
 # That's three factors for each example, one per class, stacked in front of the logits' shape.
-# Their outer products sum to the Hessian of the cross-entropy in the logits.
-# We can check that against `torch.func.hessian`:
+# Their outer products sum to the Hessian of the cross-entropy in the logits, and `dense()` gives that sum, `[N, K, K]` with $K$ the size of one output.
+# We can check it against `torch.func.hessian`:
 
 
 # %%
@@ -35,8 +35,7 @@ def nll(fi, yi):
 y = torch.tensor([0, 2, 1, 1])
 H = torch.func.vmap(torch.func.hessian(nll))(f, y)  # [N, C, C]
 
-outer = torch.einsum("enk,enl->nkl", fac.vectors, fac.vectors)
-print(torch.allclose(outer, H))
+print(torch.allclose(fac.dense(), H))
 
 # %% [markdown]
 # ::: {.callout-note collapse="true" title="The math"}
@@ -72,8 +71,7 @@ emp = hk.categorical(f, kind="empirical", targets=y)
 
 print(mc.num, emp.num)
 
-mc_outer = torch.einsum("enk,enl->nkl", mc.vectors, mc.vectors)
-print(torch.linalg.norm(mc_outer - H) / torch.linalg.norm(H))
+print(torch.linalg.norm(mc.dense() - H) / torch.linalg.norm(H))
 
 # %% [markdown]
 # The MC estimate is unbiased, so with more samples it gets closer to the exact Hessian.
@@ -85,8 +83,7 @@ print(torch.linalg.norm(mc_outer - H) / torch.linalg.norm(H))
 sigma = torch.tensor([0.5, 1.0, 2.0], dtype=torch.float64)
 gauss = hk.gaussian(f, kind="exact", sigma=sigma)
 
-g_outer = torch.einsum("enk,enl->nkl", gauss.vectors, gauss.vectors)
-print(g_outer[0])
+print(gauss.dense()[0])
 
 # %% [markdown]
 # ## Several positions
@@ -127,5 +124,31 @@ H_t = torch.func.vmap(torch.func.hessian(student_t))(mean, target)  # [N, K, K]
 own = hk.from_dense(H_t, (2,))
 print(own.signs)
 
-own_outer = torch.einsum("en,enk,enl->nkl", own.signs, own.vectors, own.vectors)
-print(torch.allclose(own_outer, H_t))
+print(torch.allclose(own.dense(), H_t))
+
+# %% [markdown]
+# `dense()` takes the signs into account.
+#
+# ## Likelihood objects
+#
+# The helpers above take the output and the targets as they are.
+# A segmentation target, though, often marks void pixels with the label 255, and a language model's targets mark padding with -100.
+# `hk.Categorical`, `hk.Bernoulli`, `hk.Gaussian` and `hk.FromHessian` wrap the helpers and know which axes of the output form one event.
+# Give `Categorical` the void label as `ignore_index`, and it builds the output mask that `compute` takes and zeroes the factors at void pixels:
+
+# %%
+logits = torch.randn(2, 5, 4, 4, dtype=torch.float64)  # [N, C, H, W]
+labels = torch.randint(0, 5, (2, 4, 4))
+labels[0, :2] = 255  # two void rows
+
+seg = hk.Categorical(class_dim=1, ignore_index=255)
+print(seg.event_axes(logits))
+print(tuple(seg.output_mask(logits, labels).shape))
+
+emp = seg.factors(logits, labels, fisher="empirical")
+print(bool((emp.vectors[:, 0, :, :2] == 0).all()))
+
+# %% [markdown]
+# The factors are zero on the void rows.
+# The label 255 never reaches the helper, so `fisher="empirical"` doesn't raise on a label out of range.
+# For a likelihood of your own, `hk.FromHessian` takes a function that returns its Hessian, as we passed to `hk.from_dense` above, and gives the exact factors.
