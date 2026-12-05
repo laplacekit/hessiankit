@@ -6,6 +6,9 @@ It takes the model, a batch, and output factors of the loss Hessian, and returns
 sums together with the total weight of the examples that counted. Masks and per-example
 weights are supported. The model runs once through forward hooks; the gradients come from
 plain autograd.
+
+The entry point is `compute`. The output factors come from `categorical`, `bernoulli`,
+`gaussian` or `from_dense`, and layers without a built-in rule take a `LayerRule`.
 """
 
 from hessiankit.compute import KFACType, compute

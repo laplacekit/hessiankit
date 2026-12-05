@@ -221,3 +221,16 @@ def test_batch_mismatch_refused():
 
     with pytest.raises(hk.CaptureError, match="fc"):
         hk.compute(Flat().to(DT), None, x, exact, layers=["fc"], diagonal=True)
+
+
+def test_wrong_rule_is_named_in_the_reuse_error():
+    class Flipped(hk.LinearRule):
+        def grads(self, module, g, /):
+            return super().grads(module, g).flip(1)
+
+    torch.manual_seed(0)
+    model = nn.Sequential(nn.Linear(4, 6), nn.Tanh(), nn.Linear(6, 3)).double()
+    x = torch.randn(5, 7, 4, dtype=DT)
+
+    with pytest.raises(hk.FunctionalReuseError, match="0.weight.*the layer's rule"):
+        hk.compute(model, None, x, exact, layers=["0"], diagonal=True, rules={nn.Linear: Flipped()})

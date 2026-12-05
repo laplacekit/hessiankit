@@ -78,7 +78,9 @@ def compute(
         layers: Module paths of the layers to compute for, as `named_modules` gives them.
         call: Runs the model as `call(params, inputs)`, `params` holding every parameter
             and buffer name of the module. The buffers are clones, so the module's own never
-            change. It must return one Tensor with the batch on dim 0. The default is
+            change, as long as `call` runs the model with the dict it gets: a `call` that
+            uses the module's own buffers can update them (a BatchNorm in train mode). It
+            must return one Tensor with the batch on dim 0. The default is
             `torch.func.functional_call(module, params, (inputs,))`.
         diagonal: Compute the exact GGN diagonal.
         kfac: Compute the KFAC factors, `"expand"` or `"reduce"`. Takes positive signs only.
@@ -92,13 +94,16 @@ def compute(
             `[N, 1]` for `[N, C]`). Its positions, `P` of them, are the axes after `N` in
             row-major order. It zeroes the output factors at masked positions. For a layer
             with no entry in `masks` it is also the position mask when the layer has as many
-            positions as the output (`T = P`), and it drops the examples with no unmasked
-            position when the layer has one.
+            positions as the output (`T = P`), its positions taken to be the output's in the
+            same row-major order, and it drops the examples with no unmasked position when
+            the layer has one. With a position axis of size 1 shapes can't tell it from an
+            event axis, so the mask must be 1 on every event axis.
         dtype: The dtype the sums accumulate in. Defaults to the output's.
         rules: Layer rules by module type, looked up by the exact type.
         check_reuse: Check, for each layer on the first output factor that reaches it, that
             its autograd gradient equals the one rebuilt from its input and output gradient.
-            This catches a parameter used outside its layer's call.
+            This catches a parameter used outside its layer's call, and a rule that lays out
+            a layer's input or output gradient in another order than its weight.
         create_graph: Make the results differentiable in the parameters: in `params`, or
             in the module's own when `params` is `None`, for every parameter that requires
             grad. `factors` then gets the outputs with their graph, so the output Hessian's

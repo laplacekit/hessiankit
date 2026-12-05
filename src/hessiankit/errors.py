@@ -19,7 +19,10 @@ class CaptureError(HessiankitError):
 
 
 class FunctionalReuseError(CaptureError):
-    """Autograd's gradient for a layer differs from the one built from the captured tensors."""
+    """Autograd's gradient for a layer differs from the one built from the captured tensors.
+
+    The layer's parameters are used outside its call, or its rule is wrong.
+    """
 
 
 class FactorError(HessiankitError):

@@ -256,7 +256,8 @@ def check_reuse(
     """Refuse a layer whose autograd gradient differs from the one rebuilt from the capture.
 
     The two differ when the layer's parameters are also used outside its call, which hooks
-    can't see (`F.linear(h, fc.weight.t())`, or a weight tied to an unrequested module).
+    can't see (`F.linear(h, fc.weight.t())`, or a weight tied to an unrequested module), or
+    when the layer's rule is wrong.
 
     Returns:
         Whether either gradient was nonzero. When both are zero (an output factor that
@@ -288,7 +289,8 @@ def check_reuse(
             raise FunctionalReuseError(
                 f"{full}: autograd's gradient differs from the one built from the layer's "
                 f"input and output gradient; is it used outside {layer.name}'s call "
-                f"(functional reuse or a tied weight)?"
+                f"(functional reuse or a tied weight), or does the layer's rule lay out its "
+                f"inputs or grads in another order than the weight?"
             )
 
     return seen
