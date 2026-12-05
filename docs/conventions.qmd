@@ -92,6 +92,12 @@ The output mask
 
 An entry in `masks` always wins over rules 2 to 4.
 
+The front door (`hk.kfac`, `hk.diagonal`) builds `masks` itself, so it never hits rule 4.
+`position_mask=` gives the mask of each layer with as many positions as it has, and when the output has that many positions too, it masks the output as well.
+A layer left for rule 4, such as a downsampled convolution in a segmentation net with void pixels, gets an entry that keeps all its positions of every example with an unmasked output.
+Its $G$ and diagonal are still exact, since the factors are zero at void outputs; only its $A$ counts positions that void outputs depend on.
+`hk.plan` shows the mask of each layer ("examples with a kept output" for this case), and `compute` with `masks={...}` takes a finer one.
+
 ## Grouping of exact factors
 
 With several output positions, `grouping="full"` gives one factor per position and column, and `grouping="columns"` gives one per column, summed over the positions.

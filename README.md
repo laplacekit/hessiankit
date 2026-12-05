@@ -60,7 +60,11 @@ The defaults depend only on the likelihood and the shape of the output:
 - KFAC form: expand when the output has several positions per example (a loss per token
   or pixel), reduce when it has one.
 - Masks: `position_mask=` (an attention mask, say) masks every layer with that many
-  positions. Void labels (`ignore_index`) mask the output.
+  positions. Void labels (`ignore_index`) mask the output, and every layer with as many
+  positions as the output. A layer with other positions (a downsampled convolution under
+  void pixels) keeps all its positions of every example with an unmasked output, so only
+  its KFAC `A` counts positions that a void output depends on. `hk.plan` shows the mask of
+  each layer; `hk.compute(masks=...)` takes a finer one.
 - Sums accumulate in float64, and the Monte Carlo generator is seeded, so the results are
   reproducible.
 

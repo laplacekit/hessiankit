@@ -331,3 +331,11 @@ def test_explicit_layer_that_runs_other_than_once_is_refused():
     for name, count in (("unused", 0), ("fc", 2)):
         with pytest.raises(hk.CaptureError, match=f"{name} ran {count} times"):
             hk.plan(model, batch, hk.Categorical(), layers=[name])
+
+
+def test_str_names_the_mask_of_a_layer_with_other_positions():
+    # Segmentation: the downsampled conv "2" has 16 positions, the output 64.
+    rows = [line.split() for line in str(plan_of("segmentation")).splitlines()]
+    row = next(r for r in rows if r[:3] == ["2", "Conv2d", "16"])
+
+    assert " ".join(row).endswith("examples with a kept output")

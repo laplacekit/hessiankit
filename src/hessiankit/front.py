@@ -216,6 +216,11 @@ def kfac(
         position_mask: `position_mask(inputs)` returns a mask `[N, T]` (the attention mask),
             1 at positions to keep. It masks every layer with `T` positions, and the output
             too when that has `T` positions, together with the likelihood's output mask.
+            A layer whose positions match neither the output's, nor 1, nor this mask's
+            (a downsampled convolution under void pixels) keeps all its positions of every
+            example with an unmasked output: its `G` and diagonal stay exact, since void
+            outputs have zero factors, and its `A` counts those positions. `plan` shows the
+            mask of each layer. For a finer mask, call `compute` with `masks={...}`.
         dtype: The dtype the sums accumulate in.
         generator: Random generator for `"mc"`. `None` uses a new one seeded 0 on every
             call, so results are reproducible.
@@ -292,7 +297,9 @@ def diagonal(
         fisher: `"auto"`, or `"exact"`, `"mc"` or `"empirical"`.
         mc_samples: Samples per example for `"mc"`; `None` takes `MC_SAMPLES["diagonal"]`.
         forward: `forward(model, inputs)` returns the output tensor.
-        position_mask: `position_mask(inputs)` returns a mask `[N, T]` (see `kfac`).
+        position_mask: `position_mask(inputs)` returns a mask `[N, T]`. See `kfac`, also for
+            a layer whose positions don't match the output's: it keeps all its positions of
+            every example with an unmasked output, which leaves the diagonal exact.
         dtype: The dtype the sums accumulate in.
         generator: Random generator for `"mc"`; `None` seeds a new one with 0.
         create_graph: Make the results differentiable in the model's parameters.
