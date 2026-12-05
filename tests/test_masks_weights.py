@@ -190,7 +190,7 @@ def test_output_mask_rules(what):
     net = make("seq")
     factors = exact(what)
 
-    got = run(what, net.model, net.x, net.layers, output_mask=MASK)
+    got = run(what, net.model, net.x, net.layers, output_mask=MASK[..., None])
     ref = run(
         what,
         net.model,
@@ -204,7 +204,7 @@ def test_output_mask_rules(what):
     # Output [N, C], one position: a per-example mask drops examples.
     mlp = make("mlp")
     keep = torch.tensor([True, False, True, True, False])
-    got = run(what, mlp.model, mlp.x, mlp.layers, output_mask=keep)
+    got = run(what, mlp.model, mlp.x, mlp.layers, output_mask=keep[:, None])
     ref = run(what, mlp.model, mlp.x[keep], mlp.layers)
     assert_same(got, ref)
 
@@ -230,7 +230,9 @@ def test_output_mask_explicit_mask_wins():
     m2 = torch.ones(5, 3, dtype=torch.bool)
     factors = exact("expand")
 
-    got = run("expand", net.model, net.x, net.layers, output_mask=MASK, masks={"fc2": m2})
+    got = run(
+        "expand", net.model, net.x, net.layers, output_mask=MASK[..., None], masks={"fc2": m2}
+    )
     ref = run(
         "expand",
         net.model,
@@ -246,10 +248,16 @@ def test_output_mask_refusals():
     net = make("seq")
 
     with pytest.raises(hk.FactorError, match="bool"):
-        run("expand", net.model, net.x, net.layers, output_mask=MASK.to(DT))
+        run("expand", net.model, net.x, net.layers, output_mask=MASK[..., None].to(DT))
 
     with pytest.raises(hk.FactorError, match="output_mask"):
-        run("expand", net.model, net.x, net.layers, output_mask=torch.ones(5, 4, dtype=torch.bool))
+        run(
+            "expand",
+            net.model,
+            net.x,
+            net.layers,
+            output_mask=torch.ones(5, 4, 1, dtype=torch.bool),
+        )
 
     # Positions [N, H, W] of logits [N, C, H, W] need the class axis as a singleton.
     model = Strided().to(DT)
@@ -342,7 +350,7 @@ def test_reuse_check_skips_factors_masked_away():
     torch.manual_seed(0)
     model = SeqReuse().to(DT)
     x = torch.randn(4, 3, 4, dtype=DT)
-    om = torch.ones(4, 3, dtype=torch.bool)
+    om = torch.ones(4, 3, 1, dtype=torch.bool)
     om[:, 0] = False
 
     with pytest.raises(hk.FunctionalReuseError, match="fc2"):
@@ -355,3 +363,53 @@ def test_reuse_check_skips_factors_masked_away():
             diagonal=True,
             output_mask=om,
         )
+
+
+class ClassFirst(nn.Module):
+    """The sequence net with classes on dim 1: `[N, C, T]`, here with C == T == 3."""
+
+    def __init__(self, inner: nn.Module) -> None:
+        super().__init__()
+        self.inner = inner
+
+    def forward(self, x):
+        return self.inner(x).transpose(1, 2)
+
+
+def test_output_mask_needs_one_axis_per_output_axis():
+    # [N, C, T] with C == T: a mask [N, T] could be read as [N, C, 1], so it is refused, as
+    # is every mask without a singleton event axis or of another rank.
+    net = make("seq")
+    model = ClassFirst(net.model)
+    layers = ["inner.fc1", "inner.fc2"]
+    factors = exact("expand", class_dim=1)
+
+    for bad in (MASK, MASK[:, None, :, None], torch.ones(5, 3, 3, dtype=torch.bool)):
+        with pytest.raises(hk.FactorError, match=r"output_mask .*\[5, 1, 3\]"):
+            run("expand", model, net.x, layers, factors=factors, output_mask=bad)
+
+    # A trailing event axis must be given too.
+    with pytest.raises(hk.FactorError, match="output_mask"):
+        run("expand", net.model, net.x, net.layers, output_mask=MASK)
+
+    with pytest.raises(hk.FactorError, match="output_mask"):
+        mlp = make("mlp")
+        run("expand", mlp.model, mlp.x, mlp.layers, output_mask=torch.ones(5, dtype=torch.bool))
+
+
+@pytest.mark.parametrize("what", WHAT)
+def test_output_mask_class_first_equals_deleted(what):
+    net = make("seq")
+    model = ClassFirst(net.model)
+    layers = ["inner.fc1", "inner.fc2"]
+    factors = exact(what, class_dim=1)
+
+    got = run(what, model, net.x, layers, factors=factors, output_mask=MASK[:, None, :])
+
+    ref = None
+
+    for n in range(net.x.shape[0]):
+        part = run(what, model, net.x[n : n + 1, MASK[n]], layers, factors=factors)
+        ref = part if ref is None else add(ref, part)
+
+    assert_same(got, ref)

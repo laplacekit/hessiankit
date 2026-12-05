@@ -77,8 +77,11 @@ Two rules, which the tests check:
 - A masked position contributes nothing: not to $A$, $G$ or the diagonal, not to $T_n$, and not to $W$. An example with no unmasked position does not count.
 
 `masks[layer]` is the mask $m$ of that layer, `[N, T]`.
-`output_mask` is a boolean mask over the output's positions, `[N, *positions]`, the output's leading axes; an event axis that is not last is given as a singleton.
-With $P$ the number of output positions, it
+`output_mask` is a boolean mask over the output's positions with one axis per output axis: the output's size on the batch and position axes, and 1 on every event axis (`[N, 1, H, W]` for logits `[N, C, H, W]`, `[N, T, 1]` for `[N, T, C]`, `[N, 1]` for `[N, C]`).
+Its positions are the axes after $N$ in row-major order, $P$ of them.
+Any other shape raises `FactorError`.
+
+The output mask
 
 1. zeroes the output factors at masked positions;
 2. is the position mask of each layer with $T = P$ and no entry in `masks`;

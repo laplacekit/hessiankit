@@ -39,35 +39,42 @@ def check_weights(
 
 
 def check_output_mask(mask: Tensor, f: Tensor) -> tuple[Tensor, int]:
-    """The output mask with singleton event axes appended, and its number of positions `P`.
+    """The output mask and its number of positions `P`.
 
-    The mask covers the output's leading axes, `[N, *positions]`, with the event axes
-    trailing; an event axis elsewhere is given as a singleton (`[N, 1, H, W]` for logits
-    `[N, C, H, W]`).
+    The mask has one axis per axis of the output: the output's size on the batch and
+    position axes, 1 on every event axis (`[N, 1, T]` for logits `[N, C, T]`, `[N, T, 1]` for
+    `[N, T, C]`, `[N, 1]` for `[N, C]`). `P` is the product of its sizes after `N`.
 
     Raises:
-        FactorError: The mask is not boolean, or does not fit the output that way.
+        FactorError: The mask is not boolean, or not of that form.
     """
 
     if mask.dtype != torch.bool:
         raise FactorError(f"output_mask must be boolean; got dtype {mask.dtype}")
 
-    shape = tuple(mask.shape) + (1,) * (f.ndim - mask.ndim)
     fits = (
-        1 <= mask.ndim <= f.ndim
-        and shape[0] == f.shape[0]
-        and all(m in (1, s) for m, s in zip(shape[1:], f.shape[1:], strict=True))
+        mask.ndim == f.ndim
+        and mask.shape[0] == f.shape[0]
+        and all(m in (1, s) for m, s in zip(mask.shape[1:], f.shape[1:], strict=True))
+        and 1 in mask.shape[1:]
     )
 
     if not fits:
+        options = []
+
+        for axis in range(1, f.ndim):
+            shape = list(f.shape)
+            shape[axis] = 1
+            options.append(f"{shape} with the event axis at dim {axis}")
+
         raise FactorError(
-            f"output_mask of shape {tuple(mask.shape)} does not fit the output "
-            f"{tuple(f.shape)}: it must be [N, *positions], the output's leading axes, with "
-            f"a singleton for an event axis that is not trailing ([N, 1, H, W] for logits "
-            f"[N, C, H, W])"
+            f"output_mask of shape {list(mask.shape)} does not fit the output "
+            f"{list(f.shape)}: it needs one axis per output axis, the output's size on the "
+            f"batch and position axes and 1 on every event axis; for this output, "
+            f"{'; or '.join(options)}"
         )
 
-    return mask.detach().reshape(shape), math.prod(mask.shape[1:])
+    return mask.detach(), math.prod(mask.shape[1:])
 
 
 def layer_masks(
@@ -85,7 +92,7 @@ def layer_masks(
 
     Args:
         masks: Masks by layer, `[N, T]` of bool or 0 and 1.
-        output_mask: The output mask from `check_output_mask`, or `None`.
+        output_mask: The output mask, checked by `check_output_mask`, or `None`.
         positions: `P`, the output mask's number of positions.
         shapes: `(N, T)` by layer.
         dtype: The accumulation dtype.

@@ -37,7 +37,8 @@ print(result.kron["2"].total_weight)
 
 # %% [markdown]
 # `output_mask` is a boolean mask over the output's positions, here the pixels.
-# Its axes are the output's leading ones, so the class axis, which is not last here, is given as a singleton.
+# It has one axis per axis of the logits, with size 1 on the class axis: `[N, 1, H, W]` here, and `[N, T, 1]` for logits `[N, T, C]`.
+# Shapes alone can't tell which axis holds the classes when two axes have the same size, so `compute` refuses a mask without that singleton.
 #
 # The mask zeroes the output factors at void pixels, so nothing is backpropagated from them.
 # Both layers here have one position per output pixel, so it is also their position mask: a void pixel adds nothing to $A$ and doesn't count as a position of its image.
@@ -85,6 +86,7 @@ lm = nn.Sequential(nn.Linear(8, 16), nn.Tanh(), nn.Linear(16, 5)).double()
 lengths = torch.tensor([12, 3, 7, 12, 1])
 tokens = torch.randn(5, 12, 8, dtype=torch.float64)  # [N, T, D], padded
 real = torch.arange(12) < lengths[:, None]  # [N, T]
+real = real[..., None]  # [N, T, 1], like logits [N, T, C]
 
 
 def lm_factors(f):

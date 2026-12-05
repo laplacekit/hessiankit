@@ -85,12 +85,14 @@ def compute(
         masks: Position masks by layer path, `[N, T]` of bool or 0 and 1 at the layer's
             positions (1 keeps). A layer without an entry is unmasked, unless `output_mask`
             is given.
-        output_mask: Boolean `[N, *positions]` over the output's positions: the output
-            without its event axes, which must trail (give an event axis elsewhere as a
-            singleton, `[N, 1, H, W]` for logits `[N, C, H, W]`). It zeroes the output
-            factors at masked positions. For a layer with no entry in `masks` it is also the
-            position mask when the layer has as many positions as the output (`T = P`), and
-            it drops the examples with no unmasked position when the layer has one.
+        output_mask: Boolean mask over the output's positions, with one axis per output
+            axis: the output's size on the batch and position axes and 1 on every event
+            axis (`[N, 1, H, W]` for logits `[N, C, H, W]`, `[N, T, 1]` for `[N, T, C]`,
+            `[N, 1]` for `[N, C]`). Its positions, `P` of them, are the axes after `N` in
+            row-major order. It zeroes the output factors at masked positions. For a layer
+            with no entry in `masks` it is also the position mask when the layer has as many
+            positions as the output (`T = P`), and it drops the examples with no unmasked
+            position when the layer has one.
         dtype: The dtype the sums accumulate in. Defaults to the output's.
         rules: Layer rules by module type, looked up by the exact type.
         check_reuse: Check, for each layer on the first output factor that reaches it, that
