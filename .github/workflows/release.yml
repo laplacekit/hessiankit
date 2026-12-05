@@ -62,6 +62,10 @@ jobs:
           )
           print(hk.__name__, result.diagonal["2"].total_weight)
           assert result.diagonal["2"].total_weight == 16
+
+          batches = [(torch.randn(16, 4), torch.randint(0, 3, (16,)))]
+          kron = hk.kfac(model.eval(), batches, hk.Categorical()).kron["2"]
+          assert kron.a.shape == (9, 9) and kron.g.shape == (3, 3)
           PY
           done
 

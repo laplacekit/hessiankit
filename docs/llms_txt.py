@@ -3,7 +3,7 @@
 Quarto's `website: llms-txt` writes a Markdown copy of every page and an
 `llms.txt` that lists them in no particular order. This script keeps the
 copies and rewrites the index: the navbar pages first, then one section per
-sidebar (Quickstart, Reference), with the sidebar's own
+sidebar (Quickstart, Use cases, Reference), with the sidebar's own
 sections and titles. `make docs` runs it after `quarto render`.
 
 Usage: `python docs/llms_txt.py` from the repository root.
