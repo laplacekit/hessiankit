@@ -105,6 +105,13 @@ quartodoc:
         - from_dense
         - Kind
         - Grouping
+    - title: Layer rules
+      desc: A layer's input and output gradient in the canonical form the reductions use.
+      contents:
+        - LayerRule
+        - LinearRule
+        - Conv2dRule
+        - DEFAULT_RULES
     - title: Errors
       desc: What **hessiankit** raises. Every error is a `HessiankitError`.
       contents:

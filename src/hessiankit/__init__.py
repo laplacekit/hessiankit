@@ -24,14 +24,19 @@ from hessiankit.factors import (
     from_dense,
     gaussian,
 )
+from hessiankit.rules import DEFAULT_RULES, Conv2dRule, LayerRule, LinearRule
 
 __all__ = [
     "CaptureError",
+    "Conv2dRule",
+    "DEFAULT_RULES",
     "FactorError",
     "FunctionalReuseError",
     "Grouping",
     "HessiankitError",
     "Kind",
+    "LayerRule",
+    "LinearRule",
     "OutputFactors",
     "UnsupportedLayerError",
     "bernoulli",
