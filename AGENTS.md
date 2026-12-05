@@ -30,6 +30,8 @@ library never imports laplacekit.
 - `tests/`: one file per topic. `tests/reference.py` builds dense references
   with `torch.func`, independent of the package. Curvlinops is a test-only
   reference.
+- `bench/`: benchmarks, not in CI. `bench/diag_mnist.py --data <MNIST root>`
+  times the diagonal and KFAC on laplacekit #17's MLP.
 - `docs/`: Quarto site. `docs/quickstart/*.py` are percent-format scripts
   that execute when the docs render. Commit `docs/_freeze/` with every docs
   change. A new page goes into `project: render` and its sidebar in
@@ -98,7 +100,8 @@ make docs-serve  # live preview at localhost:4200 (PORT=... to change)
 ## Releases
 
 Versions, tags, releases and PyPI are the author's. Never change `version` in
-`pyproject.toml`.
+`pyproject.toml`. A published release tagged `hessiankit-<version>` runs
+`.github/workflows/release.yml`: build, smoke test, trusted publishing.
 
 ## Git
 
