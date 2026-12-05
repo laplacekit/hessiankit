@@ -70,6 +70,8 @@ website:
               href: quickstart/masks.py
         - section: Going further
           contents:
+            - text: By hand
+              href: quickstart/by_hand.py
             - text: Differentiating
               href: quickstart/differentiating.py
             - text: Your own layers
@@ -113,6 +115,25 @@ quartodoc:
     file: reference/_sidebar.yml
     title: Reference
   sections:
+    - title: Front door
+      desc: One call over the batches, with defaults from the likelihood and the output's shape.
+      contents:
+        # One page for the functions: on a case-insensitive file system `plan`'s own page
+        # would overwrite `Plan`'s.
+        - kind: page
+          path: front_door
+          summary:
+            name: kfac, diagonal, plan
+            desc: KFAC, the GGN diagonal, and what they would do, with defaults.
+          contents:
+            - kfac
+            - diagonal
+            - plan
+        - Plan
+        - LayerInfo
+        - Batch
+        - EXACT_MAX_PASSES
+        - MC_SAMPLES
     - title: Compute
       desc: One forward, one backward pass per output factor, and the reductions.
       contents:

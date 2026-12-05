@@ -1,0 +1,324 @@
+import doctest
+
+import pytest
+import torch
+import use_cases
+from torch import Tensor, nn
+
+import hessiankit as hk
+import hessiankit.defaults
+
+# What the default rule picks for each stand-in: layers, uncovered parameters with their
+# reasons, the Fisher, the KFAC form, the backward passes per batch, the output positions.
+NORM = {"norm.weight": "no rule for LayerNorm", "norm.bias": "no rule for LayerNorm"}
+ATTENTION = ["q", "k", "v", "o"]
+EXPECTED = {
+    "mlp": (["0", "2"], {}, "exact", "reduce", 10, 1),
+    "cnn": (
+        ["0", "3", "6"],
+        {"1.weight": "no rule for BatchNorm2d", "1.bias": "no rule for BatchNorm2d"},
+        "exact",
+        "reduce",
+        10,
+        1,
+    ),
+    "lora": (
+        ["lora.a", "lora.b", "head"],
+        {"lora.base.bias": "frozen layer, trainable bias"},
+        "exact",
+        "reduce",
+        4,
+        1,
+    ),
+    "encoder": (
+        [*ATTENTION, "head"],
+        {"embed.weight": "no rule for Embedding", **NORM},
+        "exact",
+        "reduce",
+        3,
+        1,
+    ),
+    "lm": (
+        [*ATTENTION, "up", "down", "lm_head"],
+        {"embed.weight": "no rule for Embedding", **NORM},
+        "mc",
+        "expand",
+        1,
+        4,
+    ),
+    "lm_tied": (
+        [*ATTENTION, "up", "down"],
+        {"embed.weight": "no rule for Embedding", **NORM, "lm_head.weight": "tied to embed.weight"},
+        "mc",
+        "expand",
+        1,
+        4,
+    ),
+    "segmentation": (["0", "2", "5"], {}, "exact", "expand", 5, 64),
+    "diffusion": (["inp", "time", "out"], {}, "exact", "expand", 3, 36),
+    "reward": (["0", "2"], {}, "exact", "reduce", 1, 1),
+}
+
+
+def plan_of(name: str, **kw) -> hk.Plan:
+    case = use_cases.ALL[name]()
+
+    return hk.plan(case.model, case.batches[0], case.likelihood, **case.kwargs(), **kw)
+
+
+@pytest.mark.parametrize("name", list(EXPECTED))
+def test_default_plan_per_use_case(name):
+    layers, uncovered, fisher, form, passes, positions = EXPECTED[name]
+    p = plan_of(name)
+
+    assert p.method == "kfac"
+    assert list(p.layers) == layers
+    assert dict(p.uncovered) == uncovered
+    assert p.fisher == fisher
+    assert p.form == form
+    assert p.backward_passes == passes
+    assert p.output_positions == positions
+    assert p.mc_samples == (1 if fisher == "mc" else None)
+
+
+@pytest.mark.parametrize("name", list(EXPECTED))
+def test_backward_passes_are_the_factors_count(name):
+    # The plan counts without building factors; the likelihood's own factors agree.
+    case = use_cases.ALL[name]()
+    x, y = case.batches[0]
+    f = case.run(x).detach()
+
+    for method, grouping in (("kfac", "columns"), ("diagonal", "full")):
+        p = plan_of(name, method=method)
+        fac = case.likelihood.factors(
+            f, y, fisher=p.fisher, mc_samples=p.mc_samples or 1, grouping=grouping
+        )
+
+        assert p.backward_passes == fac.num, method
+
+
+@pytest.mark.parametrize(
+    ("name", "fisher", "passes"),
+    [("mlp", "exact", 10), ("reward", "exact", 1), ("lm", "mc", 8), ("segmentation", "mc", 8)],
+)
+def test_diagonal_plan(name, fisher, passes):
+    # The diagonal groups "full": positions x event size passes, MC above 64 with 8 samples.
+    p = plan_of(name, method="diagonal")
+
+    assert p.fisher == fisher
+    assert p.backward_passes == passes
+    assert p.form is None and p.form_reason is None
+    assert p.mc_samples == (hk.MC_SAMPLES["diagonal"] if fisher == "mc" else None)
+
+
+def test_constants():
+    assert hk.EXACT_MAX_PASSES == 64
+    assert dict(hk.MC_SAMPLES) == {"kfac": 1, "diagonal": 8}
+
+
+def test_layer_info_and_memory():
+    p = plan_of("mlp")
+
+    assert p.layers["0"] == hk.LayerInfo("Linear", 1, 6 * 16 + 16, 7, 16, "none")
+    assert p.layers["2"] == hk.LayerInfo("Linear", 1, 16 * 10 + 10, 17, 10, "none")
+    assert p.memory == (7**2 + 16**2 + 17**2 + 10**2) * 8
+    assert p.event_axes == (1,)
+
+    d = plan_of("mlp", method="diagonal", dtype=torch.float32)
+
+    assert d.memory == (6 * 16 + 16 + 16 * 10 + 10) * 4
+
+    conv = plan_of("cnn").layers["0"]
+
+    assert (conv.positions, conv.a, conv.g) == (36, 2 * 9 + 1, 4)
+
+
+def test_layer_masks_are_reported():
+    enc = plan_of("encoder")
+
+    assert {n: i.mask for n, i in enc.layers.items()} == {
+        **dict.fromkeys(ATTENTION, "position_mask"),
+        "head": "none",
+    }
+
+    seg = plan_of("segmentation")
+
+    assert seg.layers["0"].mask == "output"
+    assert seg.layers["2"].mask == "examples with a kept output"
+    assert seg.layers["5"].mask == "output"
+
+    lm = plan_of("lm")
+
+    assert {i.mask for i in lm.layers.values()} == {"position_mask and output"}
+
+
+def test_overrides():
+    p = plan_of("mlp", layers=["2"], fisher="empirical", form="expand")
+
+    assert list(p.layers) == ["2"]
+    assert p.uncovered == {"0.weight": "not in layers", "0.bias": "not in layers"}
+    assert (p.fisher, p.fisher_reason) == ("empirical", "given")
+    assert (p.form, p.form_reason) == ("expand", "given")
+    assert p.backward_passes == 1
+
+    mc = plan_of("mlp", fisher="mc", mc_samples=3)
+
+    assert (mc.fisher, mc.mc_samples, mc.backward_passes) == ("mc", 3, 3)
+
+
+@pytest.mark.parametrize("name", list(EXPECTED))
+def test_str_lists_layers_uncovered_and_choices(name):
+    p = plan_of(name)
+    text = str(p)
+
+    for layer in p.layers:
+        assert layer in text
+
+    for param, reason in p.uncovered.items():
+        assert param in text and reason in text
+
+    assert p.fisher in text and p.fisher_reason in text
+    assert str(p.backward_passes) in text
+    assert "backward passes" in text
+
+
+def test_str_reads_as_a_table():
+    text = str(plan_of("encoder"))
+    lines = text.splitlines()
+
+    assert lines[0].startswith("hk.plan: kfac")
+    assert any(line.split()[:2] == ["layer", "type"] for line in lines)
+    assert any(line.split()[:3] == ["q", "Linear", "5"] for line in lines)
+    assert len(lines) < 30
+
+
+def test_plan_computes_no_hessian():
+    case = use_cases.mlp()
+    calls = []
+
+    class Counting(hk.Categorical):
+        def factors(self, *args, **kw):
+            calls.append(1)
+            return super().factors(*args, **kw)
+
+    hk.plan(case.model, case.batches[0], Counting())
+
+    assert calls == []
+
+
+def test_probe_leaves_the_model_alone():
+    # BatchNorm in train mode updates its running stats in a forward; the probe uses clones.
+    case = use_cases.cnn()
+    model = case.model.train()
+    before = {k: v.clone() for k, v in model.state_dict().items()}
+
+    hk.plan(model, case.batches[0], case.likelihood)
+
+    after = model.state_dict()
+
+    assert all(torch.equal(before[k], after[k]) for k in before)
+    assert all(not m._forward_hooks for m in model.modules())
+
+
+class Twice(nn.Module):
+    """`fc` runs twice; `out` once."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc = nn.Linear(4, 4)
+        self.out = nn.Linear(4, 3)
+        self.unused = nn.Linear(4, 4)
+        self.scale = nn.Parameter(torch.ones(4))
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.out(self.fc(torch.tanh(self.fc(x))) * self.scale)
+
+
+def test_uncovered_reasons():
+    model = Twice().double()
+    x = torch.randn(3, 4, dtype=torch.float64)
+    p = hk.plan(model, (x, torch.tensor([0, 1, 2])), hk.Categorical())
+
+    assert list(p.layers) == ["out"]
+    assert p.uncovered == {
+        "scale": "no rule for Twice",
+        "fc.weight": "ran 2 times",
+        "fc.bias": "ran 2 times",
+        "unused.weight": "ran 0 times",
+        "unused.bias": "ran 0 times",
+    }
+
+
+def test_explicit_unknown_layer_says_what_to_pass():
+    case = use_cases.mlp()
+
+    with pytest.raises(hk.UnsupportedLayerError, match=r"'nope'.*Sequential.*'0', '2'"):
+        hk.plan(case.model, case.batches[0], case.likelihood, layers=["nope"])
+
+
+def test_from_hessian_refuses_mc():
+    case = use_cases.mlp()
+
+    def hessian(f, y):
+        p = f.softmax(-1)
+        return torch.diag_embed(p) - p[:, :, None] * p[:, None, :]
+
+    lik = hk.FromHessian(hessian)
+
+    with pytest.raises(hk.FactorError, match='fisher="exact"'):
+        hk.plan(case.model, case.batches[0], lik, fisher="mc")
+
+    assert hk.plan(case.model, case.batches[0], lik).fisher == "exact"
+
+
+def test_from_hessian_where_the_default_is_mc_says_what_to_pass():
+    case = use_cases.lm()
+
+    def hessian(f, y):
+        p = f.softmax(-1)
+        return torch.diag_embed(p) - p[..., :, None] * p[..., None, :]
+
+    with pytest.raises(hk.FactorError, match=r'fisher="exact".*200 backward passes'):
+        hk.plan(case.model, case.batches[0], hk.FromHessian(hessian), **case.kwargs())
+
+
+def test_empirical_without_targets_says_what_to_pass():
+    case = use_cases.mlp()
+    x, _ = case.batches[0]
+
+    with pytest.raises(
+        hk.FactorError, match=r'fisher="empirical" needs targets.*\(inputs, targets\)'
+    ):
+        hk.plan(case.model, (x, None), case.likelihood, fisher="empirical")
+
+    # Exact factors need none.
+    assert hk.plan(case.model, (x, None), case.likelihood).fisher == "exact"
+
+
+def test_option_refusals():
+    case = use_cases.mlp()
+    batch = case.batches[0]
+
+    with pytest.raises(ValueError, match="form"):
+        hk.plan(case.model, batch, case.likelihood, method="diagonal", form="expand")
+
+    with pytest.raises(ValueError, match="mc_samples"):
+        hk.plan(case.model, batch, case.likelihood, mc_samples=0)
+
+    with pytest.raises(hk.CaptureError, match="dict.*forward="):
+        hk.plan(case.model, batch, case.likelihood, forward=lambda m, x: {"logits": m(x)})
+
+
+def test_docstring_examples_run():
+    for module in (hessiankit.defaults, hessiankit.front):
+        result = doctest.testmod(module)
+
+        assert result.attempted >= 1, module
+        assert result.failed == 0, module
+
+
+def test_public_names():
+    for name in ["Batch", "LayerInfo", "Plan", "diagonal", "kfac", "plan"]:
+        assert name in hk.__all__
+
+    assert hk.__all__ == sorted(hk.__all__)

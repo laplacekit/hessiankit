@@ -4,17 +4,35 @@ title: "**hessiankit**"
 ---
 
 Hessian approximations for PyTorch models.
-Given a model, a batch, and the output factors of the loss Hessian, **hessiankit** computes the exact diagonal of the generalized Gauss-Newton (GGN) matrix and the Kronecker factors of KFAC, in both its expand and reduce forms.
+Given a model, its batches and a likelihood, **hessiankit** computes the exact diagonal of the generalized Gauss-Newton (GGN) matrix and the Kronecker factors of KFAC, in both its expand and reduce forms.
 It supports masks and per-example weights.
 The model runs forward once with module hooks, and the gradients come from plain autograd.
 It depends on `torch` alone.
+
+```python
+import torch
+from torch import nn
+
+import hessiankit as hk
+
+model = nn.Sequential(nn.Linear(10, 32), nn.ReLU(), nn.Linear(32, 3))
+batches = [(torch.randn(64, 10), torch.randint(0, 3, (64,))) for _ in range(4)]
+
+likelihood = hk.Categorical()
+
+result = hk.kfac(model, batches, likelihood)  # every layer, summed
+print(hk.plan(model, batches[0], likelihood))  # what was chosen, and why
+```
+
+One call picks the layers, the Fisher and the KFAC form from the likelihood and the shape of the output, and `hk.plan` says why.
+Underneath, `hk.compute` does one batch and leaves every choice to us ([By hand](quickstart/by_hand.py)).
 
 ## Laplace first
 
 We built **hessiankit** for the Laplace approximation.
 So whenever there is more than one way to do something, we pick the one that serves Laplace over the one that serves optimization or geometry research.
 We approximate the Hessian once, at the MAP estimate.
-Each call returns the exact sum over one batch, with the total weight of the examples that counted, and adding up the batches gives the sum over the whole dataset.
+We get the exact sum over the batches, with the total weight of the examples that counted.
 It's deterministic, and in float64 if you ask for it.
 The output-factor helpers give the GGN and the Fisher, which are positive semidefinite, so a posterior can invert them; an indefinite Hessian has to come through `hk.from_dense`.
 Scaling and inverting is left to the posterior.

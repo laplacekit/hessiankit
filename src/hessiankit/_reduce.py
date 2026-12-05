@@ -38,12 +38,21 @@ def check_weights(
     return w
 
 
-def check_output_mask(mask: Tensor, f: Tensor) -> tuple[Tensor, int]:
+def check_output_mask(
+    mask: Tensor, f: Tensor, event_axes: tuple[int, ...] | None = None
+) -> tuple[Tensor, int]:
     """The output mask and its number of positions `P`.
 
     The mask has one axis per axis of the output: the output's size on the batch and
     position axes, 1 on every event axis (`[N, 1, T]` for logits `[N, C, T]`, `[N, T, 1]` for
     `[N, T, C]`, `[N, 1]` for `[N, C]`). `P` is the product of its sizes after `N`.
+
+    Args:
+        mask: The output mask.
+        f: The output.
+        event_axes: The output's event axes, non-negative. Given, the mask must be size 1
+            exactly on them and full size on every other axis; `()` means every entry is a
+            position. `None` takes any mask of that form with at least one size-1 axis.
 
     Raises:
         FactorError: The mask is not boolean, or not of that form.
@@ -51,6 +60,11 @@ def check_output_mask(mask: Tensor, f: Tensor) -> tuple[Tensor, int]:
 
     if mask.dtype != torch.bool:
         raise FactorError(f"output_mask must be boolean; got dtype {mask.dtype}")
+
+    if event_axes is not None:
+        _check_event_axes(mask, f, event_axes)
+
+        return mask.detach(), math.prod(mask.shape[1:])
 
     fits = (
         mask.ndim == f.ndim
@@ -75,6 +89,43 @@ def check_output_mask(mask: Tensor, f: Tensor) -> tuple[Tensor, int]:
         )
 
     return mask.detach(), math.prod(mask.shape[1:])
+
+
+def _check_event_axes(mask: Tensor, f: Tensor, event_axes: tuple[int, ...]) -> None:
+    """Refuse a mask that is not size 1 exactly on `event_axes` and full size elsewhere."""
+
+    bad = [a for a in event_axes if not 1 <= a < f.ndim]
+
+    if bad:
+        raise FactorError(
+            f"event_axes {event_axes} must be axes 1 to {f.ndim - 1} of the output "
+            f"{list(f.shape)}; got {bad}"
+        )
+
+    want = [1 if a in event_axes else s for a, s in enumerate(f.shape)]
+
+    if mask.ndim != f.ndim:
+        raise FactorError(
+            f"output_mask of shape {list(mask.shape)} does not fit the output {list(f.shape)} "
+            f"with event_axes {event_axes}: pass a mask of shape {want}"
+        )
+
+    for axis in event_axes:
+        if mask.shape[axis] != 1:
+            raise FactorError(
+                f"output_mask of shape {list(mask.shape)} must be size 1 on its event axis "
+                f"{axis}; pass a mask of shape {want}"
+            )
+
+    for axis, (m, w) in enumerate(zip(mask.shape, want, strict=True)):
+        if m == w:
+            continue
+
+        raise FactorError(
+            f"output_mask of shape {list(mask.shape)} has size {m} on axis {axis}, which is "
+            f"not an event axis, so it must be the output's size {w}; pass a mask of shape "
+            f"{want}"
+        )
 
 
 def layer_masks(

@@ -10,8 +10,8 @@ Docs: [hessiankit.laplacekit.org](https://hessiankit.laplacekit.org).
 
 When there is more than one way to do something, <code><b>hessiankit</b></code> picks the one
 that serves the Laplace approximation. The Hessian is approximated once, at the MAP estimate.
-Each call returns the exact sum over one batch, and the caller adds the batches up. Results
-are deterministic and accumulate in float64 when asked. The helpers build the GGN and the
+`hk.compute` returns the exact sum over one batch, and `hk.kfac` and `hk.diagonal` add up
+the batches they are given; the caller owns the data loop. Results are deterministic and accumulate in float64 when asked. The helpers build the GGN and the
 Fisher, which are positive semidefinite; `hk.from_dense` takes an indefinite Hessian. The
 library returns raw sums and never inverts, scales or damps them, since the posterior does
 that. Masks, per-example weights, sequence outputs and large outputs are supported, and the
@@ -32,6 +32,48 @@ from torch import nn
 import hessiankit as hk
 
 model = nn.Sequential(nn.Linear(10, 32), nn.ReLU(), nn.Linear(32, 3))
+batches = [(torch.randn(64, 10), torch.randint(0, 3, (64,))) for _ in range(4)]
+likelihood = hk.Categorical()  # softmax cross-entropy
+
+result = hk.kfac(model, batches, likelihood)
+
+kron = result.kron["2"]
+print(kron.g.shape, kron.a.shape, kron.total_weight)  # KFAC: (g / W) ⊗ (a / W)
+
+print(hk.plan(model, batches[0], likelihood))  # what was chosen, and why
+```
+
+`hk.kfac` and `hk.diagonal` take the model, an iterable of `(inputs, targets)` batches (a
+`DataLoader` works) and a likelihood: `hk.Categorical`, `hk.Bernoulli`, `hk.Gaussian`, or
+`hk.FromHessian` for any other output Hessian. They return the sum over the batches.
+`hk.plan` runs one forward pass on a batch and prints the layers, the parameters left out,
+and every default with its reason. It computes no Hessian.
+
+The defaults depend only on the likelihood and the shape of the output:
+
+- Layers: every module with a rule (`nn.Linear`, `nn.Conv2d`) whose own parameters all
+  require grad, that runs once and shares no parameter. For a LoRA model these are the
+  adapters and the head. Every trainable parameter that is left out appears in
+  `result.uncovered` with the reason.
+- Fisher: exact when that takes at most `hk.EXACT_MAX_PASSES` (64) backward passes per
+  batch, else Monte Carlo with `hk.MC_SAMPLES` samples (1 for KFAC, 8 for the diagonal).
+- KFAC form: expand when the output has several positions per example (a loss per token
+  or pixel), reduce when it has one.
+- Masks: `position_mask=` (an attention mask, say) masks every layer with that many
+  positions. Void labels (`ignore_index`) mask the output.
+- Sums accumulate in float64, and the Monte Carlo generator is seeded, so the results are
+  reproducible.
+
+Every default can be overridden: `layers=`, `fisher=`, `mc_samples=`, `form=`. A model that
+doesn't return its output as a tensor takes `forward=`, e.g. `lambda m, x: m(**x).logits` for
+a Hugging Face model.
+
+### By hand
+
+`hk.compute` is the layer underneath. It takes one batch, the layers, and a function that
+turns the outputs into output factors, and leaves every choice to the caller:
+
+```python
 x = torch.randn(64, 10)
 
 
@@ -41,9 +83,8 @@ def factors(f):
 
 result = hk.compute(model, None, x, factors, layers=["0", "2"], diagonal=True, kfac="expand")
 
-diag, kron = result.diagonal["2"], result.kron["2"]
+diag = result.diagonal["2"]
 print(diag.weight / diag.total_weight)  # diagonal of the per-example average GGN
-print(kron.g.shape, kron.a.shape)  # its KFAC factors: (g / W) ⊗ (a / W)
 ```
 
 `compute` takes the model, its parameters (`None` uses the module's own), the inputs, and a
@@ -115,17 +156,21 @@ layer.
 - A parameter that is also used outside its layer's call (`FunctionalReuseError`). The
   layer-wise formulas would miss that use.
 - A model output that is not one tensor with the batch on dim 0 (`CaptureError`). `call=`
-  picks the tensor out.
+  picks the tensor out (`forward=` in the front door).
 - KFAC with negative signs (`FactorError`). KFAC needs a GGN or a Fisher.
 - An `output_mask` together with a layer whose positions differ from the output's and that
   has no entry in `masks` (`FactorError`). Which of its positions to keep is the caller's
   decision.
+- From the front door, a Fisher the likelihood can't give (`hk.FromHessian` with `"mc"`) or
+  `fisher="empirical"` on a batch without targets (`FactorError`). The message says what to
+  pass instead.
 
 ## Differences from Curvlinops
 
 On the cases `curvlinops` 3.0.1 supports, the KFAC factors are the same numbers, up to two
 stated scales: `a` is $N$ times its input covariance, and `MSELoss` has twice the Hessian of
 a unit Gaussian. Beyond those cases, <code><b>hessiankit</b></code> takes masks, per-example
-weights and any class axis. It has no data loop: it takes one batch and returns its sums. It
+weights and any class axis. It has no data loader or training loop: `compute` takes one batch, and the front door
+sums over the batches it is given. It
 also computes the exact GGN diagonal, at the cost of one backward pass of the batch per output
 factor.

@@ -273,7 +273,7 @@ def check_reuse(
     if layer.bias is not None:
         parts.append((layer.bias, d.sum((0, 1))))
 
-    seen = False
+    pairs = []
 
     for full, mine in parts:
         theirs = grads[full]
@@ -281,11 +281,16 @@ def check_reuse(
         if theirs is None:
             raise FunctionalReuseError(f"{full} has no gradient though {layer.name} ran")
 
-        theirs = theirs.detach().reshape(mine.shape).to(mine.dtype)
-        scale = torch.maximum(mine.norm(), theirs.norm())
-        seen = seen or bool(scale > 0)
+        pairs.append((full, mine, theirs.detach().reshape(mine.shape).to(mine.dtype)))
 
-        if scale > 0 and (mine - theirs).norm() > tol * scale:
+    # One scale for the whole layer: a bias whose gradient is zero up to rounding (the key
+    # bias of attention, which softmax ignores) is compared against the weight's too.
+    norms = [torch.maximum(mine.norm(), theirs.norm()) for _, mine, theirs in pairs]
+    scale = torch.stack(norms).max()
+    seen = bool(scale > 0)
+
+    for full, mine, theirs in pairs:
+        if seen and (mine - theirs).norm() > tol * scale:
             raise FunctionalReuseError(
                 f"{full}: autograd's gradient differs from the one built from the layer's "
                 f"input and output gradient; is it used outside {layer.name}'s call "

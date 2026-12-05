@@ -4,7 +4,7 @@
 # jupyter: python3
 # ---
 #
-# The [Basics](basics.py) page had one output per example.
+# The [By hand](by_hand.py) page had one output per example.
 # Here we take a model with several positions per example, a likelihood with an indefinite Hessian, and a model that doesn't return a plain tensor.
 #
 # ## Several positions

@@ -234,3 +234,27 @@ def test_wrong_rule_is_named_in_the_reuse_error():
 
     with pytest.raises(hk.FunctionalReuseError, match="0.weight.*the layer's rule"):
         hk.compute(model, None, x, exact, layers=["0"], diagonal=True, rules={nn.Linear: Flipped()})
+
+
+def test_reuse_check_takes_a_bias_whose_gradient_is_zero():
+    # Softmax ignores a shift per query, so the key bias of attention has gradient zero, up
+    # to rounding; the check compares against the layer's whole gradient, not the bias's.
+    import use_cases  # noqa: I001
+
+    case = use_cases.encoder()
+    x, _ = case.batches[0]
+
+    class Run(torch.nn.Module):
+        def __init__(self, model):
+            super().__init__()
+            self.m = model
+
+        def forward(self, x):
+            return self.m(x["ids"], x["mask"])
+
+    def factors(f):
+        return hk.categorical(f, kind="exact")
+
+    r = hk.compute(Run(case.model), None, x, factors, layers=["m.k"], diagonal=True)
+
+    assert r.diagonal["m.k"].bias.abs().max() < 1e-20

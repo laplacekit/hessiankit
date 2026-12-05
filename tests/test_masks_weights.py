@@ -413,3 +413,102 @@ def test_output_mask_class_first_equals_deleted(what):
         ref = part if ref is None else add(ref, part)
 
     assert_same(got, ref)
+
+
+class PixelNet(nn.Module):
+    """Linear(2, 3), tanh, Linear(3, 1) per pixel: `[N, H, W, 2]` to logits `[N, H, W]`."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(2, 3)
+        self.fc2 = nn.Linear(3, 1)
+
+    def forward(self, x):
+        return self.fc2(torch.tanh(self.fc1(x))).squeeze(-1)
+
+
+@pytest.mark.parametrize("what", WHAT)
+def test_bernoulli_mask_without_event_axis_equals_deleted(what):
+    # Bernoulli has no event axis, so its output mask has the output's full shape; with
+    # event_axes=() compute takes it, and the void pixels are as if never there. Example 2
+    # is void everywhere and drops.
+    torch.manual_seed(0)
+    model = PixelNet().to(DT)
+    x = torch.randn(3, 2, 2, 2, dtype=DT)
+    keep = torch.tensor([[[1, 0], [1, 1]], [[0, 1], [1, 0]], [[0, 0], [0, 0]]], dtype=torch.bool)
+    y = torch.randint(0, 2, (3, 2, 2)).to(DT).where(keep, -100.0)
+    lik = hk.Bernoulli(ignore_index=-100)
+
+    def factors_for(targets):
+        def factors(f):
+            return lik.factors(f, targets, fisher="exact", grouping=grouping(what))
+
+        return factors
+
+    mask = lik.output_mask(model(x), y)
+    got = run(what, model, x, ["fc1", "fc2"], factors_for(y), output_mask=mask, event_axes=())
+
+    ref = None
+
+    for n in range(2):
+        xn, yn = x[n][keep[n]][None], y[n][keep[n]][None]
+        part = run(what, model, xn, ["fc1", "fc2"], factors_for(yn))
+        ref = part if ref is None else add(ref, part)
+
+    assert_same(got, ref)
+
+
+def test_output_mask_refused_on_given_event_axes():
+    # [N, C, T] with the class axis 1: the mask must be size 1 there and full size elsewhere.
+    net = make("seq")
+    model = ClassFirst(net.model)
+    layers = ["inner.fc1", "inner.fc2"]
+    factors = exact("expand", class_dim=1)
+    full = torch.ones(5, 3, 3, dtype=torch.bool)
+
+    with pytest.raises(hk.FactorError, match="size 1 on its event axis 1"):
+        run("expand", model, net.x, layers, factors=factors, output_mask=full, event_axes=(1,))
+
+    with pytest.raises(hk.FactorError, match="size 1 on its event axis 2"):
+        run(
+            "expand",
+            model,
+            net.x,
+            layers,
+            factors=factors,
+            output_mask=MASK[:, None, :],
+            event_axes=(2,),
+        )
+
+    with pytest.raises(hk.FactorError, match="axis 1, which is not an event axis.*size 3"):
+        run(
+            "expand",
+            model,
+            net.x,
+            layers,
+            factors=factors,
+            output_mask=MASK[:, None, :],
+            event_axes=(),
+        )
+
+    with pytest.raises(hk.FactorError, match="event_axes"):
+        run(
+            "expand",
+            model,
+            net.x,
+            layers,
+            factors=factors,
+            output_mask=MASK[:, None, :],
+            event_axes=(3,),
+        )
+
+    # The right mask passes.
+    run(
+        "expand",
+        model,
+        net.x,
+        layers,
+        factors=factors,
+        output_mask=MASK[:, None, :],
+        event_axes=(1,),
+    )

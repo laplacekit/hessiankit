@@ -7,13 +7,16 @@ sums together with the total weight of the examples that counted. Masks and per-
 weights are supported. The model runs once through forward hooks; the gradients come from
 plain autograd.
 
-The entry point is `compute`. The output factors come from `categorical`, `bernoulli`,
-`gaussian` or `from_dense`, or from a likelihood object (`Categorical`, `Bernoulli`,
-`Gaussian`, `FromHessian`) that also knows the output's event axes and void labels.
-Layers without a built-in rule take a `LayerRule`.
+The front door is `kfac` and `diagonal`: the model, an iterable of batches and a likelihood
+(`Categorical`, `Bernoulli`, `Gaussian`, `FromHessian`), with the layers, the Fisher and the
+KFAC form picked from the likelihood and the output's shape. `plan` states those choices
+without computing. Underneath is `compute`, one batch with every choice made by hand; its
+output factors come from `categorical`, `bernoulli`, `gaussian` or `from_dense`. Layers
+without a built-in rule take a `LayerRule`.
 """
 
 from hessiankit.compute import KFACType, compute
+from hessiankit.defaults import EXACT_MAX_PASSES, MC_SAMPLES, LayerInfo, Plan
 from hessiankit.errors import (
     CaptureError,
     FactorError,
@@ -31,16 +34,19 @@ from hessiankit.factors import (
     from_dense,
     gaussian,
 )
+from hessiankit.front import Batch, diagonal, kfac, plan
 from hessiankit.likelihoods import Bernoulli, Categorical, FromHessian, Gaussian, Likelihood
 from hessiankit.results import LayerDiagonal, LayerKron, Result
 from hessiankit.rules import DEFAULT_RULES, Conv2dRule, LayerRule, LinearRule
 
 __all__ = [
+    "Batch",
     "Bernoulli",
     "CaptureError",
     "Categorical",
     "Conv2dRule",
     "DEFAULT_RULES",
+    "EXACT_MAX_PASSES",
     "FactorError",
     "Fisher",
     "FromHessian",
@@ -51,16 +57,22 @@ __all__ = [
     "KFACType",
     "Kind",
     "LayerDiagonal",
+    "LayerInfo",
     "LayerKron",
     "LayerRule",
     "Likelihood",
     "LinearRule",
+    "MC_SAMPLES",
     "OutputFactors",
+    "Plan",
     "Result",
     "UnsupportedLayerError",
     "bernoulli",
     "categorical",
     "compute",
+    "diagonal",
     "from_dense",
     "gaussian",
+    "kfac",
+    "plan",
 ]

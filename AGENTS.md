@@ -23,12 +23,16 @@ library never imports laplacekit.
   the repo.
 - `src/hessiankit/`: `errors.py` (exception types), `factors.py` (output
   factors), `rules.py` (layer rules and `DEFAULT_RULES`), `results.py`
-  (result types), `compute.py` (`compute`, the entry point). Modules with a
+  (result types), `likelihoods.py` (likelihood objects), `compute.py`
+  (`compute`, one batch by hand), `defaults.py` (the default rule and `Plan`),
+  `front.py` (`kfac`, `diagonal`, `plan`, the front door). Modules with a
   leading `_` hold internals: `_capture.py` (forward with hooks, backward per
   factor), `_reduce.py` (diagonal and KFAC reductions). `__init__.py` holds
   the docstring, the re-exports and `__all__`.
 - `tests/`: one file per topic. `tests/reference.py` builds dense references
-  with `torch.func`, independent of the package. Curvlinops is a test-only
+  with `torch.func`, independent of the package. `tests/use_cases.py` holds
+  pure-torch stand-ins for the use cases (classifiers, LoRA, encoder, LM,
+  segmentation, diffusion, reward model). Curvlinops is a test-only
   reference.
 - `bench/`: benchmarks, not in CI. `bench/diag_mnist.py --data <MNIST root>`
   times the diagonal and KFAC on laplacekit #17's MLP.

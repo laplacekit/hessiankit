@@ -4,7 +4,7 @@
 # jupyter: python3
 # ---
 #
-# We take a small classifier and a batch, and ask **hessiankit** for the exact diagonal of the GGN of its layers.
+# We take a small classifier and a few batches, and ask **hessiankit** for the KFAC factors of its layers in one call.
 
 # %%
 import torch
@@ -13,137 +13,71 @@ from torch import nn
 import hessiankit as hk
 
 torch.manual_seed(0)
-model = nn.Sequential(nn.Linear(6, 16), nn.ReLU(), nn.Linear(16, 3)).double()
-x = torch.randn(32, 6, dtype=torch.float64)
+model = nn.Sequential(nn.Linear(6, 16), nn.ReLU(), nn.Linear(16, 3))
+batches = [(torch.randn(32, 6), torch.randint(0, 3, (32,))) for _ in range(4)]
+likelihood = hk.Categorical()  # softmax cross-entropy
 
+result = hk.kfac(model, batches, likelihood)
 
-def factors(f):
-    return hk.categorical(f, kind="exact")
-
-
-result = hk.compute(model, None, x, factors, layers=["0", "2"], diagonal=True)
-
-diag = result.diagonal["2"]
-print(diag.weight.shape, diag.bias.shape, diag.total_weight)
+kron = result.kron["2"]
+print(kron.a.shape, kron.g.shape, kron.total_weight)
 
 # %% [markdown]
-# `compute` runs the model once, with hooks on the layers we name (their paths in `model.named_modules()`).
-# `factors` gets the model's outputs and returns their output factors (see [Output factors](factors.py)).
-# Passing `None` for the parameters uses the model's own; a dict of tensors overrides them.
-# The model is never changed, and its parameters don't need `requires_grad`.
+# `batches` can be any iterable of `(inputs, targets)`, a `DataLoader` say, and the result is the sum over all of them.
+# `total_weight` is the number of examples that went in, $W$, and the per-example average GGN of the last layer is approximated by $(G / W) \otimes (A / W)$.
 #
-# Each layer gets a `LayerDiagonal`: one entry per parameter, shaped like the weight and the bias.
-# They are sums over the batch.
-# `total_weight` is the number of examples that went in, and dividing by it gives the diagonal of the average GGN:
+# We didn't name any layer, nor say which Fisher or which KFAC form to use.
+# `hk.plan` tells us what was picked, and why:
 
 # %%
-mean_ggn = diag.weight / diag.total_weight
-print(mean_ggn[0])
+print(hk.plan(model, batches[0], likelihood))
 
 # %% [markdown]
-# Results add, so going over a dataset in batches is just a sum.
-# `hk.Result()` is the zero result:
+# Both `nn.Linear` layers are in, and each row gives its positions per example `T`, its number of parameters, and the sizes of its two factors.
+# With three classes, the exact Fisher takes three backward passes per batch, which is cheap, so we get it exactly.
+# With a vocabulary of 50,000 tokens it wouldn't be, and the plan would switch to Monte Carlo.
+# The output has one position per example, so KFAC takes its reduce form.
+# `plan` runs the model forward once and computes nothing else, so we can call it before an expensive run.
+#
+# Every choice can be overridden:
 
 # %%
-batches = torch.randn(4, 32, 6, dtype=torch.float64)
+result = hk.kfac(
+    model, batches, likelihood, layers=["2"], fisher="mc", mc_samples=4
+)
 
-total = hk.Result()
-for xb in batches:
-    total = total + hk.compute(
-        model, None, xb, factors, layers=["0", "2"], diagonal=True
-    )
-
-print(total.diagonal["2"].total_weight)
+print(list(result.kron), result.uncovered)
 
 # %% [markdown]
+# `uncovered` names each parameter we left out, with the reason.
+# The defaults leave parameters out too, and list them the same way: a `LayerNorm` has no rule, say, and the base layer under a LoRA adapter is frozen.
+#
 # ## A diagonal Laplace posterior
 #
-# The GGN of the summed loss is the sum we got, so with a Gaussian prior of precision $\tau$ the diagonal posterior precision is that sum plus $\tau$.
-# The posterior variance is one over it:
+# `hk.diagonal` takes the same arguments and gives the exact diagonal of the GGN.
+# With a Gaussian prior of precision $\tau$, the diagonal posterior precision is that sum plus $\tau$, and the posterior variance is one over it:
 
 # %%
-tau = 1.0
+diag = hk.diagonal(model, batches, likelihood)
 
+tau = 1.0
 variance = {
-    name: (d.weight + tau).reciprocal() for name, d in total.diagonal.items()
+    name: (d + tau).reciprocal() for name, d in diag.by_parameter().items()
 }
-print(variance["2"][0])
+print(variance["2.weight"][0])
 
 # %% [markdown]
 # ::: {.callout-note collapse="true" title="The math"}
-# For example $n$ with output $f_n$, let $J_n = \partial f_n / \partial \theta$ and let $v_{n,1}, \dots, v_{n,E}$ be the output factors, so that $\sum_e s_{n,e} v_{n,e} v_{n,e}^\top = H_n$ is the Hessian of the loss in $f_n$.
-# The GGN of the loss summed over the batch is
+# For example $n$ with output $f_n$, let $J_n = \partial f_n / \partial \theta$ and $H_n$ the Hessian of the loss in $f_n$.
+# The GGN of the loss summed over the data is $G = \sum_n J_n^\top H_n J_n$.
+# **hessiankit** writes $H_n = \sum_e v_{n,e} v_{n,e}^\top$ with output factors $v_{n,e}$ and runs one backward pass per factor.
+# There are as many factors as entries of $f_n$ that interact, the classes here, so the exact $H_n$ gets expensive for large outputs.
+# Monte Carlo replaces it by $g_n g_n^\top$ with $g_n$ the gradient of the loss at a label sampled from the model, which takes one backward pass per sample and has expectation $H_n$.
 #
-# $$
-# G = \sum_n J_n^\top H_n J_n = \sum_n \sum_e s_{n,e}\, (J_n^\top v_{n,e})(J_n^\top v_{n,e})^\top ,
-# $$
-#
-# and its diagonal is $\sum_n \sum_e s_{n,e}\, (J_n^\top v_{n,e})^2$, squared entry by entry.
-# Each $J_n^\top v_{n,e}$ is a per-example gradient.
-# For a linear layer with input $x_n$ and output gradient $d_{n,e}$, that gradient is $d_{n,e} x_n^\top$, so its square is $d_{n,e}^2 (x_n^2)^\top$.
-# One backward pass per factor gives every $d_{n,e}$ of the batch at once, and the hooks give $x_n$.
-#
+# KFAC approximates the block of $G$ of one layer by $G_\ell \otimes A_\ell$, from the layer's inputs and output gradients.
+# When the output has several positions (a loss per token or pixel), the expand form treats the positions as examples; when it has one, the reduce form sums the layer's positions first ([Eschenhagen et al., 2023](https://arxiv.org/abs/2311.00636)).
 # With a prior $\mathcal{N}(0, \tau^{-1} I)$, the Laplace posterior is $\mathcal{N}(\theta_\text{MAP}, (G + \tau I)^{-1})$.
-# Keeping only the diagonal of $G$ makes the inverse entry-wise.
 # :::
 #
-# ## How fast
-#
-# The plain way to get this diagonal is a per-example Jacobian from `torch.func`.
-# Here is an MLP for MNIST-sized inputs (784-256-128-10) with 256 random examples:
-
-# %%
-import time
-
-torch.manual_seed(0)
-mlp = nn.Sequential(
-    nn.Linear(784, 256),
-    nn.ReLU(),
-    nn.Linear(256, 128),
-    nn.ReLU(),
-    nn.Linear(128, 10),
-)
-X = torch.randn(256, 784)
-layers = ["0", "2", "4"]
-
-start = time.perf_counter()
-fast = hk.compute(mlp, None, X, factors, layers=layers, diagonal=True)
-t_hk = time.perf_counter() - start
-
-params = {k: v.detach() for k, v in mlp.named_parameters()}
-
-
-def output(p, xi):
-    return torch.func.functional_call(mlp, p, (xi.unsqueeze(0),))[0]
-
-
-def per_example(xi):
-    jac = torch.func.jacrev(output)(params, xi)
-    p = output(params, xi).softmax(-1)
-    H = torch.diag(p) - torch.outer(p, p)
-
-    return {
-        k: torch.einsum("k...,kl,l...->...", j, H, j) for k, j in jac.items()
-    }
-
-
-start = time.perf_counter()
-slow = {k: torch.zeros_like(v) for k, v in params.items()}
-
-for i in range(0, len(X), 32):  # 32 examples at a time, to bound the memory
-    for k, d in torch.func.vmap(per_example)(X[i : i + 32]).items():
-        slow[k] += d.sum(0)
-
-t_func = time.perf_counter() - start
-
-err = (fast.diagonal["0"].weight - slow["0.weight"]).norm() / slow[
-    "0.weight"
-].norm()
-print(
-    f"hessiankit {t_hk:.2f} s, torch.func {t_func:.2f} s, relative difference {err:.1e}"
-)
-
-# %% [markdown]
-# The two agree up to float32 rounding, and **hessiankit** takes a fraction of the time.
-# The Jacobian route builds a full `[10, P]` Jacobian for every example.
-# **hessiankit** runs one backward pass per factor for the whole batch, then one einsum per layer.
+# The defaults look only at the likelihood and the shape of the output.
+# Layers with several positions per example (tokens) take `position_mask=`, and models that don't return their output as a tensor take `forward=`; [By hand](by_hand.py) shows the layer underneath, where we make every choice ourselves.

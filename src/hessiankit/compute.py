@@ -40,6 +40,7 @@ def compute(
     weights: Tensor | None = None,
     masks: Mapping[str, Tensor] | None = None,
     output_mask: Tensor | None = None,
+    event_axes: tuple[int, ...] | None = None,
     dtype: torch.dtype | None = None,
     rules: Mapping[type[nn.Module], LayerRule] = DEFAULT_RULES,
     check_reuse: bool = True,
@@ -98,6 +99,10 @@ def compute(
             same row-major order, and it drops the examples with no unmasked position when
             the layer has one. With a position axis of size 1 shapes can't tell it from an
             event axis, so the mask must be 1 on every event axis.
+        event_axes: The output's event axes, non-negative, as a likelihood's `event_axes`
+            gives them. Given, `output_mask` must be size 1 exactly on these axes and of the
+            output's size on the others, which are its positions; `()` makes every entry a
+            position (`hk.Bernoulli`). `None` takes any mask of the form above.
         dtype: The dtype the sums accumulate in. Defaults to the output's.
         rules: Layer rules by module type, looked up by the exact type.
         check_reuse: Check, for each layer on the first output factor that reaches it, that
@@ -132,6 +137,57 @@ def compute(
             backward pass.
         ValueError: Nothing is requested, a layer is listed twice, `params` has a name
             the module doesn't have, or `chunk_bytes` is below 1.
+    """
+
+    def given(f: Tensor, positions: Mapping[str, int]) -> Masks:
+        return masks, output_mask, event_axes
+
+    return run(
+        module,
+        params,
+        inputs,
+        factors,
+        layers=layers,
+        call=call,
+        diagonal=diagonal,
+        kfac=kfac,
+        weights=weights,
+        masks_for=given,
+        dtype=dtype,
+        rules=rules,
+        check_reuse=check_reuse,
+        create_graph=create_graph,
+        chunk_bytes=chunk_bytes,
+    )
+
+
+Masks = tuple[Mapping[str, Tensor] | None, Tensor | None, tuple[int, ...] | None]
+"""`masks`, `output_mask` and `event_axes`, as `compute` takes them."""
+
+
+def run(
+    module: nn.Module,
+    params: Mapping[str, Tensor] | None,
+    inputs: Any,
+    factors: Callable[[Tensor], OutputFactors],
+    *,
+    layers: Sequence[str],
+    call: Callable[[Mapping[str, Tensor], Any], Tensor] | None,
+    diagonal: bool,
+    kfac: KFACType | None,
+    weights: Tensor | None,
+    masks_for: Callable[[Tensor, Mapping[str, int]], Masks],
+    dtype: torch.dtype | None,
+    rules: Mapping[type[nn.Module], LayerRule],
+    check_reuse: bool,
+    create_graph: bool,
+    chunk_bytes: int,
+) -> Result:
+    """`compute`, with the masks built from the output and each layer's positions `T`.
+
+    `masks_for(f, positions)` gets the output, detached, and `T` by layer path, and returns
+    what `compute` takes as `masks`, `output_mask` and `event_axes`. The front door uses it
+    to build masks that depend on the output's shape.
     """
 
     if not diagonal and kfac is None:
@@ -173,7 +229,14 @@ def compute(
 
         # Masks and weights, then the factors: everything is checked before any backward.
         w = check_weights(weights, n, dt, f.device)
-        om, positions = (None, 0) if output_mask is None else check_output_mask(output_mask, f)
+        masks, output_mask, event_axes = masks_for(
+            f.detach(), {name: x.shape[1] for name, x in xs.items()}
+        )
+        om, positions = (None, 0)
+
+        if output_mask is not None:
+            om, positions = check_output_mask(output_mask, f, event_axes)
+
         shapes = {name: (n, x.shape[1]) for name, x in xs.items()}
         ms = layer_masks(masks, om, positions, shapes, dt, f.device)
         counts = {name: counted(m, w) for name, m in ms.items()}
