@@ -1,0 +1,100 @@
+# AGENTS.md
+
+**hessiankit**: Hessian approximations for PyTorch models. It computes the exact
+GGN diagonal and the KFAC factors (expand and reduce), with masks and
+per-example weights, from module hooks and plain autograd. It depends on
+`torch` alone.
+
+**Laplace first.** When there is more than one way to do something, pick the
+one that serves the Laplace approximation over the one that serves optimization
+or geometry research. In practice: the approximation once, at the MAP, summed
+exactly over the whole dataset; deterministic, in float64 when asked; GGN and
+Fisher by default, so the result is positive semidefinite; the raw statistic,
+which the posterior inverts and scales; masks, per-example weights, sequence
+outputs and many outputs; differentiable when asked. The user is anyone
+fitting a Laplace approximation in PyTorch, laplacekit among them, and the
+library never imports laplacekit.
+
+## Where things are
+
+- The design, the plan and the execution ledger live outside this repo, in the
+  author's private planning directory. Read the design and the current plan
+  before changing behaviour. Never put design notes, plans or local paths in
+  the repo.
+- `src/hessiankit/`: `errors.py` (exception types), `factors.py` (output
+  factors), `rules.py` (layer rules and `DEFAULT_RULES`), `results.py`
+  (result types), `compute.py` (`compute`, the entry point). Modules with a
+  leading `_` hold internals: `_capture.py` (forward with hooks, backward per
+  factor), `_reduce.py` (diagonal and KFAC reductions). `__init__.py` holds
+  the docstring, the re-exports and `__all__`.
+- `tests/`: one file per topic. `tests/reference.py` builds dense references
+  with `torch.func`, independent of the package. Curvlinops is a test-only
+  reference.
+- `docs/`: Quarto site. `docs/quickstart/*.py` are percent-format scripts
+  that execute when the docs render. Commit `docs/_freeze/` with every docs
+  change.
+
+## Commands
+
+Always go through `uv` (never a global Python). The machine is CPU only.
+
+```bash
+make sync        # uv sync
+make check       # ruff check + format check, ty, pytest (the CI gate)
+make test TESTS=tests/test_package.py ARGS="-k public"
+make fix         # ruff fixes, then format
+make typecheck   # ty
+```
+
+## Rules
+
+- **torch only.** The one runtime dependency is `torch`. Use public torch API
+  only: `register_forward_hook`, `Tensor.register_hook`,
+  `torch.autograd.grad`, `torch.func.functional_call`, `torch.nn.functional`.
+  No import of a private name (`torch._*`, `torch.utils._*`) in `src/`; a
+  guard test enforces it.
+- **Words.** Say Hessian, GGN, Fisher, output factors. A guard test in
+  `tests/test_package.py` rejects the umbrella term for them in `src/` and the
+  README.
+- **No global state.** No registries keyed by names; rules are passed as a
+  mapping. No string dispatch beyond typed `Literal` options.
+- **Never mutate the model.** Remove hooks in `finally`, also on errors.
+- **Per-batch sums.** Results are per-batch sums plus `total_weight`. The
+  library never divides by it.
+- **Masks and weights.** A weight `k` equals the example repeated `k` times. A
+  masked position contributes nothing to any factor, to `T_n`, or to
+  `total_weight`; an example with no unmasked position does not count.
+- **Errors name what is wrong.** Raise a `HessiankitError` subclass that says
+  which layer, shape or option failed.
+- **Typing.** `ty` must be clean on `src`. Public names are typed; prefer
+  fixing types over suppressions, and justify any `# ty: ignore[...]`.
+- **Tests first.** Every change comes with tests that fail before it. Compare
+  against independent references (dense matrices from `torch.func`,
+  Curvlinops), not against the package's own helpers.
+- **Test machine.** torch tests on macOS can segfault at random; rerun once.
+  Run the full `make check` on a Linux machine before committing.
+
+## Style
+
+- Code: typed, frozen dataclasses. Generous blank lines between logical blocks
+  inside functions (after the docstring, between setup, computation and return,
+  around loops and if-blocks). Dense functions get sent back.
+- Docstrings: Google style, short and plain. No marketing words.
+- API reference, docstrings, README and this file: impersonal, direct, short
+  sentences.
+- Quickstart pages (`docs/quickstart/`): the author's voice ("we"), code first
+  and short, math only in a collapsed "The math" callout.
+- All prose: GitHub alerts (README) or Quarto callouts (docs) for notes; the
+  `---` dash sparingly. The name is **hessiankit** in prose: `**hessiankit**`
+  in the docs, `<code><b>hessiankit</b></code>` in the README. Code imports it
+  as `import hessiankit as hk`.
+
+## Releases
+
+Versions, tags, releases and PyPI are the author's. Never change `version` in
+`pyproject.toml`.
+
+## Git
+
+- Work on `main`. Code commits are fine. No `Co-Authored-By` trailer.
+- Push `main` to `origin` after each finished task.
