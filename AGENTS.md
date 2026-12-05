@@ -52,6 +52,7 @@ make docs        # quartodoc reference + Quarto render into docs/_site; frozen
                  # pages (docs/_freeze/) re-execute only when their source changed
 make docs-full   # clear docs/_freeze/ and re-execute every page
 make docs-serve  # live preview at localhost:4200 (PORT=... to change)
+make docs-pages  # Cloudflare's build: frozen outputs only, no torch, own .venv-docs
 ```
 
 ## Rules

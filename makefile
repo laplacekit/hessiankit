@@ -9,7 +9,7 @@ ARGS ?=
 # Port for `make docs-serve`; override with `make docs-serve PORT=...`.
 PORT ?= 4200
 
-.PHONY: sync test lint fix typecheck check docs-reference docs docs-full docs-serve clean
+.PHONY: sync test lint fix typecheck check docs-reference docs docs-full docs-serve docs-pages clean
 
 sync:
 	uv sync --group docs
@@ -52,6 +52,14 @@ docs: docs-reference docs/node_modules/.package-lock.json
 docs-full:
 	rm -rf docs/_freeze
 	$(MAKE) docs
+
+# Cloudflare's build (`make docs-pages`, then `npx wrangler deploy`). The pages render from
+# docs/_freeze/, so nothing executes and only the docs group is installed, without torch.
+# It gets its own venv, so a local run leaves .venv alone.
+docs-pages: export UV_PROJECT_ENVIRONMENT = $(CURDIR)/.venv-docs
+docs-pages:
+	uv sync --only-group docs --no-install-project
+	PYTHONPATH=src $(MAKE) docs UV="uv run --no-sync" QUARTO_PYTHON=$(CURDIR)/.venv-docs/bin/python
 
 # Live preview with reload, at http://localhost:$(PORT).
 docs-serve: docs-reference docs/node_modules/.package-lock.json

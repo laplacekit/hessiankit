@@ -1,0 +1,11 @@
+// Cloudflare Worker serving the docs site (docs/_site, built by `make docs-pages`) as static assets.
+{
+  "name": "hessiankit",
+  "compatibility_date": "2026-12-01",
+  "assets": {
+    "directory": "docs/_site",
+    "html_handling": "auto-trailing-slash",
+    "not_found_handling": "none"
+  },
+  "routes": [{ "pattern": "hessiankit.laplacekit.org", "custom_domain": true }]
+}
