@@ -2,6 +2,8 @@
 {
   "name": "hessiankit",
   "compatibility_date": "2026-12-01",
+  "workers_dev": false,
+  "preview_urls": true,
   "assets": {
     "directory": "docs/_site",
     "html_handling": "auto-trailing-slash",
