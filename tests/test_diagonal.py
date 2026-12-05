@@ -302,23 +302,12 @@ def test_layer_without_bias():
     torch.testing.assert_close(result.diagonal["0"].weight, dense["0.weight"], rtol=1e-10, atol=0)
 
 
-@pytest.mark.parametrize(
-    "kw",
-    [
-        dict(kfac="expand"),
-        dict(weights=torch.ones(5)),
-        dict(masks={"0": torch.ones(5, 1)}),
-        dict(output_mask=torch.ones(5, 3)),
-        dict(create_graph=True),
-    ],
-    ids=["kfac", "weights", "masks", "output_mask", "create_graph"],
-)
-def test_not_yet_implemented(kw):
+def test_create_graph_not_yet_implemented():
     net = make("mlp")
     factors, _ = exact("categorical")
 
     with pytest.raises(NotImplementedError):
-        hk.compute(net.model, None, net.x, factors, layers=["0"], diagonal=True, **kw)
+        hk.compute(net.model, None, net.x, factors, layers=["0"], diagonal=True, create_graph=True)
 
 
 def test_nothing_requested():

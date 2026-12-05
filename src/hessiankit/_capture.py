@@ -230,11 +230,15 @@ def backward(
 
 def check_reuse(
     layer: Layer, d: Tensor, x: Tensor, grads: Mapping[str, Tensor | None], tol: float
-) -> None:
+) -> bool:
     """Refuse a layer whose autograd gradient differs from the one rebuilt from the capture.
 
     The two differ when the layer's parameters are also used outside its call, which hooks
     can't see (`F.linear(h, fc.weight.t())`, or a weight tied to an unrequested module).
+
+    Returns:
+        Whether either gradient was nonzero. When both are zero (an output factor that
+        doesn't reach the layer) the check says nothing, and the caller tries the next factor.
     """
 
     n, t, groups, d_in = x.shape
@@ -245,6 +249,8 @@ def check_reuse(
     if layer.bias is not None:
         parts.append((layer.bias, d.sum((0, 1))))
 
+    seen = False
+
     for full, mine in parts:
         theirs = grads[full]
 
@@ -253,6 +259,7 @@ def check_reuse(
 
         theirs = theirs.reshape(mine.shape).to(mine.dtype)
         scale = torch.maximum(mine.norm(), theirs.norm())
+        seen = seen or bool(scale > 0)
 
         if scale > 0 and (mine - theirs).norm() > tol * scale:
             raise FunctionalReuseError(
@@ -260,6 +267,8 @@ def check_reuse(
                 f"input and output gradient; is it used outside {layer.name}'s call "
                 f"(functional reuse or a tied weight)?"
             )
+
+    return seen
 
 
 def _full(prefix: str, name: str) -> str:

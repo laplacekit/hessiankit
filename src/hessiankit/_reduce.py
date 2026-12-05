@@ -1,7 +1,151 @@
-"""Reductions from a layer's canonical form to per-batch sums."""
+"""Reductions from a layer's canonical form to per-batch sums, and their masks and weights.
+
+Per layer, with inputs `x [N, T, G, D_in]`, output gradients `d [N, T, D_out]`, a position
+mask `m [N, T]` of 0 and 1 and example weights `w [N]`: `T_n = sum_t m_nt`, and an example
+with `T_n = 0` counts with weight 0.
+"""
+
+import math
+from collections.abc import Mapping
+from typing import Literal
 
 import torch
 from torch import Tensor
+
+from hessiankit.errors import FactorError
+
+
+def check_weights(
+    weights: Tensor | None, n: int, dtype: torch.dtype, device: torch.device
+) -> Tensor:
+    """The example weights as `[N]` in `dtype`; ones when `None`.
+
+    Raises:
+        FactorError: The weights are not `[N]`, or some are negative.
+    """
+
+    if weights is None:
+        return torch.ones(n, dtype=dtype, device=device)
+
+    if weights.shape != (n,):
+        raise FactorError(f"weights must be [N] = [{n}]; got shape {tuple(weights.shape)}")
+
+    w = weights.detach().to(device=device, dtype=dtype)
+
+    if (w < 0).any():
+        raise FactorError("weights must not be negative")
+
+    return w
+
+
+def check_output_mask(mask: Tensor, f: Tensor) -> tuple[Tensor, int]:
+    """The output mask with singleton event axes appended, and its number of positions `P`.
+
+    The mask covers the output's leading axes, `[N, *positions]`, with the event axes
+    trailing; an event axis elsewhere is given as a singleton (`[N, 1, H, W]` for logits
+    `[N, C, H, W]`).
+
+    Raises:
+        FactorError: The mask is not boolean, or does not fit the output that way.
+    """
+
+    if mask.dtype != torch.bool:
+        raise FactorError(f"output_mask must be boolean; got dtype {mask.dtype}")
+
+    shape = tuple(mask.shape) + (1,) * (f.ndim - mask.ndim)
+    fits = (
+        1 <= mask.ndim <= f.ndim
+        and shape[0] == f.shape[0]
+        and all(m in (1, s) for m, s in zip(shape[1:], f.shape[1:], strict=True))
+    )
+
+    if not fits:
+        raise FactorError(
+            f"output_mask of shape {tuple(mask.shape)} does not fit the output "
+            f"{tuple(f.shape)}: it must be [N, *positions], the output's leading axes, with "
+            f"a singleton for an event axis that is not trailing ([N, 1, H, W] for logits "
+            f"[N, C, H, W])"
+        )
+
+    return mask.detach().reshape(shape), math.prod(mask.shape[1:])
+
+
+def layer_masks(
+    masks: Mapping[str, Tensor] | None,
+    output_mask: Tensor | None,
+    positions: int,
+    shapes: Mapping[str, tuple[int, int]],
+    dtype: torch.dtype,
+    device: torch.device,
+) -> dict[str, Tensor]:
+    """Each layer's position mask `[N, T]` of 0 and 1 in `dtype`.
+
+    A layer's entry in `masks` wins. Without one, the output mask is the mask of a layer with
+    `T = P`, and for a layer with `T = 1` it keeps the examples with an unmasked position.
+
+    Args:
+        masks: Masks by layer, `[N, T]` of bool or 0 and 1.
+        output_mask: The output mask from `check_output_mask`, or `None`.
+        positions: `P`, the output mask's number of positions.
+        shapes: `(N, T)` by layer.
+        dtype: The accumulation dtype.
+        device: The device of the sums.
+
+    Raises:
+        FactorError: An entry names no requested layer, has the wrong shape or values other
+            than 0 and 1; or a layer whose positions differ from the output's has no entry
+            while an output mask is given.
+    """
+
+    masks = dict(masks or {})
+    unknown = sorted(set(masks) - set(shapes))
+
+    if unknown:
+        raise FactorError(f"masks has entries for layers not requested: {unknown}")
+
+    out: dict[str, Tensor] = {}
+
+    for name, (n, t) in shapes.items():
+        if name in masks:
+            m = masks[name].detach()
+
+            if m.shape != (n, t):
+                raise FactorError(
+                    f"{name}: its mask must be [N, T] = [{n}, {t}] at the layer's positions; "
+                    f"got shape {tuple(m.shape)}"
+                )
+
+            if m.dtype != torch.bool and not ((m == 0) | (m == 1)).all():
+                raise FactorError(f"{name}: its mask must be boolean or hold only 0 or 1")
+
+            out[name] = m.to(device=device, dtype=dtype)
+
+        elif output_mask is None:
+            out[name] = torch.ones(n, t, dtype=dtype, device=device)
+
+        elif t == positions:
+            out[name] = output_mask.reshape(n, t).to(device=device, dtype=dtype)
+
+        elif t == 1:
+            kept = output_mask.reshape(n, -1).any(1, keepdim=True)
+            out[name] = kept.to(device=device, dtype=dtype)
+
+        else:
+            raise FactorError(
+                f"{name}: it has {t} positions per example and the output has {positions}, "
+                f"so output_mask can't say which of its positions to keep; pass "
+                f"masks={{{name!r}: ...}} of shape [N, {t}]"
+            )
+
+    return out
+
+
+def counted(m: Tensor, w: Tensor) -> tuple[Tensor, Tensor]:
+    """`T_n`, and the weights with 0 for each example that has no unmasked position."""
+
+    t = m.sum(1)
+
+    return t, torch.where(t > 0, w, torch.zeros_like(w))
 
 
 def diagonal_sum(
@@ -10,7 +154,7 @@ def diagonal_sum(
     """`sum_n ws_n (per-example gradient)^2` for one output factor.
 
     Args:
-        d: Output gradients `[N, T, D_out]`.
+        d: Output gradients `[N, T, D_out]`, zero at masked positions.
         x: Inputs `[N, T, G, D_in]`, without a bias column.
         ws: Weight times sign per example, `[N]`.
         groups: `G`.
@@ -44,3 +188,62 @@ def diagonal_sum(
     bias = torch.einsum("n,no->o", ws, d.sum(1) ** 2) if has_bias else None
 
     return weight.reshape(d_out, d_in), bias
+
+
+def kfac_a(
+    x: Tensor,
+    m: Tensor,
+    w: Tensor,
+    t: Tensor,
+    kfac: Literal["expand", "reduce"],
+    has_bias: bool,
+) -> Tensor:
+    """The input factor `A`, the bias column last.
+
+    Expand: `sum_n w_n / T_n sum_t m_nt x_nt x_nt^T`. Reduce: `sum_n w_n xbar_n xbar_n^T`,
+    `xbar_n` the mean of `x_nt` over the unmasked positions. A grouped layer's input is
+    averaged over its groups first, as in Curvlinops 3.0.1.
+
+    Args:
+        x: Inputs `[N, T, G, D_in]`, without a bias column.
+        m: Position mask `[N, T]`.
+        w: Weights `[N]`, 0 for the examples that don't count.
+        t: `T_n`, `[N]`.
+        kfac: `"expand"` or `"reduce"`.
+        has_bias: Whether to append the bias column.
+    """
+
+    x = x.mean(2)
+
+    if has_bias:
+        x = torch.cat([x, x.new_ones(*x.shape[:-1], 1)], -1)
+
+    per = 1 / t.clamp_min(1)
+
+    if kfac == "expand":
+        coef = (w * per).unsqueeze(1) * m
+
+        return torch.einsum("nt,nti,ntj->ij", coef, x, x)
+
+    mean = torch.einsum("nt,nti->ni", m, x) * per.unsqueeze(1)
+
+    return torch.einsum("n,ni,nj->ij", w, mean, mean)
+
+
+def kfac_g(d: Tensor, w: Tensor, kfac: Literal["expand", "reduce"]) -> Tensor:
+    """The output-gradient factor `G` of one output factor.
+
+    Expand: `sum_n w_n sum_t d_nt d_nt^T`. Reduce: `sum_n w_n (sum_t d_nt)(sum_t d_nt)^T`.
+
+    Args:
+        d: Output gradients `[N, T, D_out]`, zero at masked positions.
+        w: Weights `[N]`, 0 for the examples that don't count.
+        kfac: `"expand"` or `"reduce"`.
+    """
+
+    if kfac == "expand":
+        return torch.einsum("n,nto,ntp->op", w, d, d)
+
+    total = d.sum(1)
+
+    return torch.einsum("n,no,np->op", w, total, total)

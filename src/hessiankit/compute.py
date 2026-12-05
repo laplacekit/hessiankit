@@ -9,10 +9,18 @@ from torch.func import functional_call
 
 from hessiankit._capture import backward, forward, parameters, resolve
 from hessiankit._capture import check_reuse as reuse_check
-from hessiankit._reduce import diagonal_sum
+from hessiankit._reduce import (
+    check_output_mask,
+    check_weights,
+    counted,
+    diagonal_sum,
+    kfac_a,
+    kfac_g,
+    layer_masks,
+)
 from hessiankit.errors import CaptureError, FactorError
 from hessiankit.factors import OutputFactors
-from hessiankit.results import LayerDiagonal, Result
+from hessiankit.results import LayerDiagonal, LayerKron, Result
 from hessiankit.rules import DEFAULT_RULES, LayerRule
 
 KFACType = Literal["expand", "reduce"]
@@ -38,14 +46,25 @@ def compute(
     create_graph: bool = False,
     chunk_bytes: int = 2**28,
 ) -> Result:
-    """The exact GGN diagonal of the requested layers, summed over a batch.
+    """The exact GGN diagonal and the KFAC factors of the requested layers, summed over a batch.
 
     The model runs once, with forward hooks on the requested layers. Each output factor is
     then backpropagated, and each layer's rule turns its input and output gradient into the
-    canonical form the reductions use. With output factors `v_ne` and signs `s_ne`, the
-    diagonal of a layer's parameter is `sum_n sum_e s_ne (J_n^T v_ne)^2`, `J_n` the Jacobian
-    of example `n`'s output in that parameter. Results are sums; divide by `total_weight`
-    for the per-example average. Works under `torch.no_grad()` too.
+    canonical form the reductions use: inputs `x_nt` and output gradients `d_nte` at
+    positions `t`. With output factors `v_ne` and signs `s_ne`, the diagonal of a layer's
+    parameter is `sum_n w_n sum_e s_ne (J_n^T v_ne)^2`, `J_n` the Jacobian of example `n`'s
+    output in that parameter. The KFAC factors are, with `T_n` the unmasked positions of
+    example `n` and `xbar_n` the mean of its unmasked inputs,
+
+    - expand: `A = sum_n w_n / T_n sum_t m_nt x_nt x_nt^T`,
+      `G = sum_n w_n sum_t m_nt sum_e d_nte d_nte^T`;
+    - reduce: `A = sum_n w_n xbar_n xbar_n^T`,
+      `G = sum_n w_n sum_e (sum_t m_nt d_nte)(sum_t m_nt d_nte)^T`.
+
+    Results are sums; divide by `total_weight` for the per-example average. Masks and
+    weights follow two rules: a weight `k` is the example repeated `k` times, and a masked
+    position contributes nothing, to the sums, to `T_n` or to `total_weight` (an example with
+    no unmasked position does not count). Works under `torch.no_grad()` too.
 
     Args:
         module: The model. It is never changed, buffers included, and needs no
@@ -61,21 +80,29 @@ def compute(
             change. It must return one Tensor with the batch on dim 0. The default is
             `torch.func.functional_call(module, params, (inputs,))`.
         diagonal: Compute the exact GGN diagonal.
-        kfac: Not available yet.
-        weights: Not available yet.
-        masks: Not available yet.
-        output_mask: Not available yet.
+        kfac: Compute the KFAC factors, `"expand"` or `"reduce"`. Takes positive signs only.
+        weights: Example weights `[N]`, not negative. `None` weighs every example 1.
+        masks: Position masks by layer path, `[N, T]` of bool or 0 and 1 at the layer's
+            positions (1 keeps). A layer without an entry is unmasked, unless `output_mask`
+            is given.
+        output_mask: Boolean `[N, *positions]` over the output's positions: the output
+            without its event axes, which must trail (give an event axis elsewhere as a
+            singleton, `[N, 1, H, W]` for logits `[N, C, H, W]`). It zeroes the output
+            factors at masked positions. For a layer with no entry in `masks` it is also the
+            position mask when the layer has as many positions as the output (`T = P`), and
+            it drops the examples with no unmasked position when the layer has one.
         dtype: The dtype the sums accumulate in. Defaults to the output's.
         rules: Layer rules by module type, looked up by the exact type.
-        check_reuse: Check, on the first output factor, that each layer's autograd gradient
-            equals the one rebuilt from its input and output gradient. This catches a
-            parameter used outside its layer's call.
+        check_reuse: Check, for each layer on the first output factor that reaches it, that
+            its autograd gradient equals the one rebuilt from its input and output gradient.
+            This catches a parameter used outside its layer's call.
         create_graph: Not available yet.
         chunk_bytes: Upper bound on the bytes of per-example gradients held at once, for
-            layers with several positions per example.
+            the diagonal of layers with several positions per example.
 
     Returns:
-        A `Result` with a `LayerDiagonal` for each requested layer.
+        A `Result` with a `LayerDiagonal` (if `diagonal`) and a `LayerKron` (if `kfac`) for
+        each requested layer.
 
     Raises:
         UnsupportedLayerError: A path names no module, a layer has no rule, or its rule
@@ -85,27 +112,21 @@ def compute(
             different batch size than the output; or the model returns something other
             than a Tensor.
         FunctionalReuseError: A layer's parameter is also used outside its call.
-        FactorError: The batch is empty, or the factors don't fit the output.
-        NotImplementedError: `kfac`, `weights`, `masks`, `output_mask` or `create_graph`
-            is set.
+        FactorError: The batch is empty; the factors don't fit the output; KFAC got a
+            negative sign; the weights are not `[N]` or are negative; a mask has the wrong
+            shape or values, or names a layer not requested; or `output_mask` is given and
+            a layer with neither `T = P` nor `T = 1` has no entry in `masks`. All before any
+            backward pass.
+        NotImplementedError: `create_graph` is set.
         ValueError: Nothing is requested, a layer is listed twice, `params` has a name
             the module doesn't have, or `chunk_bytes` is below 1.
     """
 
-    later = {
-        "kfac": kfac is not None,
-        "weights": weights is not None,
-        "masks": masks is not None,
-        "output_mask": output_mask is not None,
-        "create_graph": create_graph,
-    }
+    if create_graph:
+        raise NotImplementedError("compute(create_graph=...) is not available yet")
 
-    for option, given in later.items():
-        if given:
-            raise NotImplementedError(f"compute({option}=...) is not available yet")
-
-    if not diagonal:
-        raise ValueError("nothing to compute; pass diagonal=True")
+    if not diagonal and kfac is None:
+        raise ValueError("nothing to compute; pass diagonal=True or kfac=...")
 
     if chunk_bytes < 1:
         raise ValueError(f"chunk_bytes must be at least 1; got {chunk_bytes}")
@@ -141,11 +162,37 @@ def compute(
 
             xs[layer.name] = x
 
+        # Masks and weights, then the factors: everything is checked before any backward.
+        w = check_weights(weights, n, dt, f.device)
+        om, positions = (None, 0) if output_mask is None else check_output_mask(output_mask, f)
+        shapes = {name: (n, x.shape[1]) for name, x in xs.items()}
+        ms = layer_masks(masks, om, positions, shapes, dt, f.device)
+        counts = {name: counted(m, w) for name, m in ms.items()}
+
         fac = factors(f.detach())
         _check_factors(fac, f)
 
+        if om is not None:
+            fac = fac.masked(om)
+
+        if kfac is not None and fac.signs is not None and bool((fac.signs < 0).any()):
+            raise FactorError(
+                "KFAC takes factors with positive signs only (a GGN or a Fisher); these have "
+                "negative signs, as from an indefinite Hessian"
+            )
+
+        a: dict[str, Tensor] = {}
+
+        if kfac is not None:
+            for layer in found:
+                t, wc = counts[layer.name]
+                has_bias = layer.bias is not None
+                a[layer.name] = kfac_a(xs[layer.name], ms[layer.name], wc, t, kfac, has_bias)
+
         weight: dict[str, Tensor] = {}
         bias: dict[str, Tensor] = {}
+        g: dict[str, Tensor] = {}
+        unchecked = {layer.name for layer in found} if check_reuse else set()
         tol = 1e-8 if f.dtype == torch.float64 else 1e-3
 
         for e in range(fac.num):
@@ -156,27 +203,43 @@ def compute(
                 s = fac.signs[e].to(device=f.device, dtype=dt)
 
             for layer in found:
-                d = layer.rule.grads(layer.module, run.grads[layer.name]).to(dt)
-                x = xs[layer.name]
+                name = layer.name
+                d = layer.rule.grads(layer.module, run.grads[name]).to(dt)
+                x = xs[name]
 
-                if e == 0 and check_reuse:
-                    reuse_check(layer, d, x, grads, tol)
+                if name in unchecked and reuse_check(layer, d, x, grads, tol):
+                    unchecked.discard(name)
 
-                w, b = diagonal_sum(d, x, s, x.shape[2], layer.bias is not None, chunk_bytes)
-                weight[layer.name] = weight[layer.name] + w if layer.name in weight else w
+                d = d * ms[name].unsqueeze(-1)
+                wc = counts[name][1]
 
-                if b is not None:
-                    bias[layer.name] = bias[layer.name] + b if layer.name in bias else b
+                if diagonal:
+                    has_bias = layer.bias is not None
+                    wd, bd = diagonal_sum(d, x, wc * s, x.shape[2], has_bias, chunk_bytes)
+                    weight[name] = weight[name] + wd if name in weight else wd
 
-    total = torch.tensor(float(n), dtype=dt, device=f.device)
-    out: dict[str, LayerDiagonal] = {}
+                    if bd is not None:
+                        bias[name] = bias[name] + bd if name in bias else bd
+
+                if kfac is not None:
+                    ge = kfac_g(d, wc, kfac)
+                    g[name] = g[name] + ge if name in g else ge
+
+    diagonals: dict[str, LayerDiagonal] = {}
+    krons: dict[str, LayerKron] = {}
 
     for layer in found:
-        shape = copies[layer.weight].shape
-        b = bias.get(layer.name)
-        out[layer.name] = LayerDiagonal(weight[layer.name].reshape(shape), b, total)
+        total = counts[layer.name][1].sum()
 
-    return Result(diagonal=out)
+        if diagonal:
+            shape = copies[layer.weight].shape
+            b = bias.get(layer.name)
+            diagonals[layer.name] = LayerDiagonal(weight[layer.name].reshape(shape), b, total)
+
+        if kfac is not None:
+            krons[layer.name] = LayerKron(a[layer.name], g[layer.name], total)
+
+    return Result(diagonal=diagonals, kron=krons)
 
 
 def _check_factors(fac: OutputFactors, f: Tensor) -> None:
