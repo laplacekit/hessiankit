@@ -104,8 +104,10 @@ since autograd carries the gradients through them.
 
 ## What is refused
 
-Anything outside the math raises before the first backward pass, naming the layer and the
-reason.
+Anything outside the math raises, naming the layer and the reason. Most checks run before any
+backward pass. Two need gradients and run during the first: the reuse check, on the first
+output factor that reaches a layer, and the check that the output reaches every requested
+layer.
 
 - A layer without a rule, or an input its rule can't handle (`UnsupportedLayerError`).
 - A layer that runs more than once in the forward pass, or shares a parameter with another

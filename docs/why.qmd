@@ -32,6 +32,8 @@ It never runs a data loop either: we give it one batch at a time and add the res
 | [Curvlinops](https://github.com/f-dangel/curvlinops) | Careful, tested numerics; KFAC expand and reduce; conventions written down. | The operator owns the data loop, and the loss is an `nn.Module`. No masks, no weights, and the class axis has to be dim 1. |
 | [nngeometry](https://github.com/tfjgeorge/nngeometry) | The representation (diagonal, KFAC, low rank) is apart from the code that computes it. | Per-example Jacobians: memory grows with examples times parameters times outputs. |
 | [laplace-torch](https://github.com/aleximmer/Laplace) | A front door with presets. | Several backends with different normalizations (a factor 2, sums against means). |
+| [PyHessian](https://github.com/amirgholami/PyHessian) | Matrix-free tools work on any architecture. | Hessian summaries only (spectra, traces), no structured blocks. |
+| [KFAC-JAX](https://github.com/google-deepmind/kfac-jax) | Finds the layers by tracing the graph, so functional layers are reached too. | Tracing, in the first release: hooks on modules work on any eager PyTorch model, so we use hooks. A functional layer, such as `F.linear` inside attention, has no module to hook and isn't reached. |
 
 That gives **hessiankit**'s design:
 
