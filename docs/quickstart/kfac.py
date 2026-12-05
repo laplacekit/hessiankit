@@ -1,0 +1,143 @@
+# %% [markdown]
+# ---
+# title: KFAC
+# jupyter: python3
+# ---
+#
+# KFAC approximates the GGN block of each layer by a Kronecker product $G \otimes A$: $A$ from the layer's inputs and $G$ from the gradients at its output.
+# We ask for it with `kfac=`, on a token model that maps `[N, T, D]` to logits `[N, T, C]`.
+
+# %%
+import torch
+from torch import nn
+
+import hessiankit as hk
+
+torch.manual_seed(0)
+model = nn.Sequential(nn.Linear(8, 16), nn.Tanh(), nn.Linear(16, 5)).double()
+x = torch.randn(64, 12, 8, dtype=torch.float64)  # [N, T, D]
+
+
+def factors(f):
+    return hk.categorical(f, kind="exact", grouping="columns")
+
+
+result = hk.compute(model, None, x, factors, layers=["0", "2"], kfac="expand")
+
+kron = result.kron["2"]
+print(kron.a.shape, kron.g.shape, kron.total_weight)
+
+# %% [markdown]
+# Each layer gets a `LayerKron`.
+# `a` is `[D_in + 1, D_in + 1]`: the bias is folded in as an input that is always 1, in the last row and column.
+# `g` is `[D_out, D_out]`.
+# Like the diagonal, both are sums over the batch, and `total_weight` is the number of examples that went in.
+# The per-example average of the GGN block is approximated by $(G/W) \otimes (A/W)$.
+#
+# `grouping="columns"` puts class $c$ of every token in one factor, so there are $C$ factors instead of $T \times C$.
+# That is what Curvlinops does for KFAC, and with it the factors here equal Curvlinops 3.0.1's.
+# The [conventions](../conventions.qmd) page has the formulas and the exact correspondence.
+#
+# ## Expand or reduce
+#
+# With several positions per example (tokens, pixels), there are two ways to form $A$ and $G$.
+# *Expand* treats every position as an example of its own.
+# *Reduce* first sums the output gradients over the positions and averages the inputs over them, then forms one outer product per example.
+
+# %%
+reduced = hk.compute(model, None, x, factors, layers=["0", "2"], kfac="reduce")
+
+for name in ["0", "2"]:
+    e, r = result.kron[name], reduced.kron[name]
+    g_ratio = (r.g.trace() / e.g.trace()).item()
+    a_ratio = (r.a.trace() / e.a.trace()).item()
+    print(f"layer {name}: G reduce/expand {g_ratio:.1f}, A {a_ratio:.2f}")
+
+# %% [markdown]
+# Reduce's $G$ is about $T = 12$ times expand's, since the gradients of the tokens add up before the outer product.
+# Its $A$ is smaller, since the average of the inputs is shorter than the inputs.
+# With one position per example, the two are the same.
+#
+# ::: {.callout-note collapse="true" title="The math"}
+# For a layer with input $x_{n,t}$ (a 1 appended for the bias) and output gradient $d_{n,t,e}$ at position $t$ of example $n$ along output factor $e$, expand gives
+#
+# $$
+# A = \sum_n \frac{1}{T} \sum_t x_{n,t} x_{n,t}^\top , \qquad
+# G = \sum_n \sum_t \sum_e d_{n,t,e}\, d_{n,t,e}^\top ,
+# $$
+#
+# and reduce gives, with $\bar x_n = \frac{1}{T} \sum_t x_{n,t}$,
+#
+# $$
+# A = \sum_n \bar x_n \bar x_n^\top , \qquad
+# G = \sum_n \sum_e \Big(\sum_t d_{n,t,e}\Big) \Big(\sum_t d_{n,t,e}\Big)^\top .
+# $$
+#
+# With $N$ examples, the GGN block of the loss summed over the batch is approximated by $N\, (G/N) \otimes (A/N)$.
+# :::
+#
+# ## Over a dataset
+#
+# Results add, as with the diagonal.
+# Here with the empirical Fisher, whose factors need the labels of each batch:
+
+# %%
+batches = [
+    (torch.randn(32, 12, 8, dtype=torch.float64), torch.randint(0, 5, (32, 12)))
+    for _ in range(4)
+]
+
+total = hk.Result()
+for xb, yb in batches:
+
+    def empirical(f, yb=yb):
+        return hk.categorical(f, kind="empirical", targets=yb)
+
+    total = total + hk.compute(
+        model, None, xb, empirical, layers=["0", "2"], kfac="expand"
+    )
+
+print(total.kron["2"].total_weight)
+
+# %% [markdown]
+# `compute` calls `empirical` before it returns, so it sees the current `yb` either way.
+# The default argument `yb=yb` pins it anyway, in case the function is kept and called later.
+#
+# ## A Kronecker Laplace posterior
+#
+# With $N$ data points and a prior $\mathcal{N}(0, \tau^{-1} I)$, the posterior precision of a layer is $N (G/W) \otimes (A/W) + \tau I$.
+# The eigendecompositions $A/W = Q_A \Lambda_A Q_A^\top$ and $G/W = Q_G \Lambda_G Q_G^\top$ diagonalize it: its eigenvalues are $N \lambda^G_i \lambda^A_j + \tau$ with eigenvectors $q^G_i \otimes q^A_j$, so the full matrix is never formed.
+# We take the last layer, with the weight and bias side by side as one `[D_out, D_in + 1]` matrix:
+
+# %%
+tau = 1.0
+kron = total.kron["2"]
+n_data = kron.total_weight
+
+lam_a, q_a = torch.linalg.eigh(kron.a / kron.total_weight)
+lam_g, q_g = torch.linalg.eigh(kron.g / kron.total_weight)
+precision = n_data * torch.outer(lam_g, lam_a) + tau  # [D_out, D_in + 1]
+
+# Posterior variance of each entry of [W, b]: the diagonal of the inverse.
+variance = (q_g**2) @ precision.reciprocal() @ (q_a**2).T
+print(variance.shape)
+
+# %% [markdown]
+# A small check against the dense matrix, which is cheap for this layer:
+
+# %%
+dense = n_data * torch.kron(kron.g, kron.a) / kron.total_weight**2
+dense = dense + tau * torch.eye(dense.shape[0], dtype=dense.dtype)
+dense_variance = torch.linalg.inv(dense).diagonal().reshape(variance.shape)
+print(torch.allclose(variance, dense_variance))
+
+# %% [markdown]
+# Samples come the same way: draw $Z$ of shape `[D_out, D_in + 1]` from a standard normal, divide it by the square root of the eigenvalues, and rotate back with $Q_G$ on the left and $Q_A^\top$ on the right.
+
+# %%
+layer = model[2]
+mean = torch.cat([layer.weight, layer.bias[:, None]], 1).detach()
+
+z = torch.randn(4, *precision.shape, dtype=torch.float64)
+samples = mean + q_g @ (z / precision.sqrt()) @ q_a.T
+print(samples.shape)  # 4 samples of [W, b]

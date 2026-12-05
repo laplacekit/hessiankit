@@ -96,7 +96,7 @@ print(g_outer[0])
 # With `grouping="full"` (the default) every token and class gets its own factor, so there are $T \times C$ of them, each nonzero at one token only.
 # `grouping="columns"` sums each class's factor over the tokens, which leaves $C$ factors.
 # That is cheaper, and it is what Curvlinops does for KFAC, but it is exact only when the tokens don't interact in the model.
-# The reductions handle padding tokens and void pixels; the "Masks and weights" page (coming later) shows how.
+# The reductions handle padding tokens and void pixels; [Masks and weights](masks.py) shows how.
 
 # %%
 seq = torch.randn(4, 3, 10, dtype=torch.float64)  # [N, C, T]
