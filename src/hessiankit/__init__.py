@@ -8,6 +8,7 @@ weights are supported. The model runs once through forward hooks; the gradients 
 plain autograd.
 """
 
+from hessiankit.compute import KFACType, compute
 from hessiankit.errors import (
     CaptureError,
     FactorError,
@@ -24,6 +25,7 @@ from hessiankit.factors import (
     from_dense,
     gaussian,
 )
+from hessiankit.results import LayerDiagonal, LayerKron, Result
 from hessiankit.rules import DEFAULT_RULES, Conv2dRule, LayerRule, LinearRule
 
 __all__ = [
@@ -34,13 +36,18 @@ __all__ = [
     "FunctionalReuseError",
     "Grouping",
     "HessiankitError",
+    "KFACType",
     "Kind",
+    "LayerDiagonal",
+    "LayerKron",
     "LayerRule",
     "LinearRule",
     "OutputFactors",
+    "Result",
     "UnsupportedLayerError",
     "bernoulli",
     "categorical",
+    "compute",
     "from_dense",
     "gaussian",
 ]

@@ -1,0 +1,253 @@
+"""The capture engine: one forward with hooks on the requested layers, then backward passes."""
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+from torch import Tensor, nn
+from torch.utils.hooks import RemovableHandle
+
+from hessiankit.errors import CaptureError, FunctionalReuseError, UnsupportedLayerError
+from hessiankit.rules import LayerRule
+
+
+@dataclass(frozen=True)
+class Layer:
+    """A requested layer: its path, module, rule and full parameter names."""
+
+    name: str
+    module: nn.Module
+    rule: LayerRule
+    weight: str
+    bias: str | None
+
+
+@dataclass(frozen=True)
+class Forward:
+    """What the forward pass left: the output, each layer's input, and a slot for gradients.
+
+    The tensor hooks on the layers' outputs write into `grads` during each backward pass.
+    """
+
+    output: Tensor
+    inputs: Mapping[str, Tensor]
+    grads: dict[str, Tensor]
+
+
+def resolve(
+    module: nn.Module, layers: Sequence[str], rules: Mapping[type[nn.Module], LayerRule]
+) -> list[Layer]:
+    """Look up the requested layers and their rules; refuse what can't be captured."""
+
+    modules = dict(module.named_modules(remove_duplicate=False))
+    found: list[Layer] = []
+    owner: dict[int, str] = {}
+
+    for name in layers:
+        if any(layer.name == name for layer in found):
+            raise ValueError(f"layers lists {name!r} twice")
+
+        if name not in modules:
+            raise UnsupportedLayerError(f"{name}: no such module in {type(module).__name__}")
+
+        sub = modules[name]
+        rule = rules.get(type(sub))
+
+        if rule is None:
+            raise UnsupportedLayerError(
+                f"{name}: no rule for {type(sub).__name__}; pass one through "
+                f"rules={{**hk.DEFAULT_RULES, {type(sub).__name__}: ...}}"
+            )
+
+        own = dict(sub.named_parameters(recurse=False))
+        extra = sorted(set(own) - {"weight", "bias"})
+
+        if "weight" not in own or extra:
+            raise UnsupportedLayerError(
+                f"{name}: a layer needs a weight and at most a bias as its own parameters; "
+                f"got {sorted(own)}"
+            )
+
+        for pname, p in own.items():
+            full = _full(name, pname)
+
+            if id(p) in owner:
+                raise CaptureError(f"{full} is tied to {owner[id(p)]}; request only one of them")
+
+            owner[id(p)] = full
+
+        bias = _full(name, "bias") if "bias" in own else None
+        found.append(Layer(name, sub, rule, _full(name, "weight"), bias))
+
+    return found
+
+
+def parameters(
+    module: nn.Module, params: Mapping[str, Tensor] | None, layers: Sequence[Layer]
+) -> tuple[dict[str, Tensor], dict[str, Tensor]]:
+    """Every parameter for the call, and the requested ones as differentiable copies.
+
+    Names that share one parameter in the module (tied weights) get one tensor: the first
+    override among them, else the module's own.
+    """
+
+    live = dict(module.named_parameters(remove_duplicate=False))
+    params = dict(params or {})
+    unknown = sorted(set(params) - set(live))
+
+    if unknown:
+        raise ValueError(f"params has names the module doesn't have: {unknown}")
+
+    aliases: dict[int, list[str]] = {}
+
+    for name, p in live.items():
+        aliases.setdefault(id(p), []).append(name)
+
+    wanted = {layer.weight for layer in layers} | {layer.bias for layer in layers if layer.bias}
+    call: dict[str, Tensor] = {}
+    copies: dict[str, Tensor] = {}
+
+    for names in aliases.values():
+        given = [params[n] for n in names if n in params]
+        value = (given[0] if given else live[names[0]]).detach()
+
+        if wanted & set(names):
+            value = value.requires_grad_(True)
+
+        for n in names:
+            call[n] = value
+
+            if n in wanted:
+                copies[n] = value
+
+    return call, copies
+
+
+def forward(
+    module: nn.Module,
+    call: Callable[[Mapping[str, Tensor], Any], Any],
+    params: Mapping[str, Tensor],
+    inputs: Any,
+    layers: Sequence[Layer],
+) -> Forward:
+    """Run `call` once with forward hooks on the requested layers.
+
+    Each hook saves the layer's input and registers a tensor hook on its output, which
+    records the gradient there in every later backward pass. A tensor hook gives the
+    gradient of the output as the layer returned it, also when a later op changes it in
+    place. The forward hooks are removed before this returns or raises.
+    """
+
+    calls = {layer.name: 0 for layer in layers}
+    saved: dict[str, Tensor] = {}
+    grads: dict[str, Tensor] = {}
+    handles: list[RemovableHandle] = []
+
+    def hook_for(name: str) -> Callable[[nn.Module, tuple[Any, ...], Any], None]:
+        def hook(_: nn.Module, args: tuple[Any, ...], out: Any) -> None:
+            calls[name] += 1
+
+            if calls[name] > 1:
+                return
+
+            if not args or not isinstance(args[0], Tensor):
+                raise CaptureError(f"{name}: needs its input as the first positional tensor")
+
+            if not isinstance(out, Tensor):
+                raise CaptureError(f"{name}: returned {type(out).__name__}, not a Tensor")
+
+            saved[name] = args[0].detach()
+
+            if out.requires_grad:
+                out.register_hook(lambda g: grads.__setitem__(name, g.detach()))
+
+        return hook
+
+    try:
+        for layer in layers:
+            handles.append(layer.module.register_forward_hook(hook_for(layer.name)))
+
+        output = call(params, inputs)
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    if not isinstance(output, Tensor):
+        raise CaptureError(
+            f"the model returned {type(output).__name__}; it must return one Tensor with the "
+            f"batch on dim 0 (pass `call` to pick it out)"
+        )
+
+    for name, count in calls.items():
+        if count != 1:
+            raise CaptureError(f"{name} ran {count} times in the forward pass; it must run once")
+
+    return Forward(output, saved, grads)
+
+
+def backward(
+    run: Forward, vector: Tensor, copies: Mapping[str, Tensor], layers: Sequence[Layer], last: bool
+) -> dict[str, Tensor | None]:
+    """Backpropagate one output factor; return autograd's gradient of each requested parameter.
+
+    The tensor hooks fill `run.grads` with each layer's output gradient. A layer whose hook
+    did not fire is not reached by the output.
+    """
+
+    unreached = [layer.name for layer in layers]
+
+    if run.output.requires_grad:
+        run.grads.clear()
+        names = list(copies)
+        grads = torch.autograd.grad(
+            run.output,
+            [copies[n] for n in names],
+            grad_outputs=vector,
+            retain_graph=not last,
+            allow_unused=True,
+        )
+        unreached = [layer.name for layer in layers if layer.name not in run.grads]
+
+        if not unreached:
+            return dict(zip(names, grads, strict=True))
+
+    raise CaptureError(f"the outputs don't depend on {', '.join(unreached)}")
+
+
+def check_reuse(
+    layer: Layer, d: Tensor, x: Tensor, grads: Mapping[str, Tensor | None], tol: float
+) -> None:
+    """Refuse a layer whose autograd gradient differs from the one rebuilt from the capture.
+
+    The two differ when the layer's parameters are also used outside its call, which hooks
+    can't see (`F.linear(h, fc.weight.t())`, or a weight tied to an unrequested module).
+    """
+
+    n, t, groups, d_in = x.shape
+    d_out = d.shape[-1]
+    rebuilt = torch.einsum("ntgo,ntgi->goi", d.reshape(n, t, groups, -1), x)
+    parts = [(layer.weight, rebuilt.reshape(d_out, d_in))]
+
+    if layer.bias is not None:
+        parts.append((layer.bias, d.sum((0, 1))))
+
+    for full, mine in parts:
+        theirs = grads[full]
+
+        if theirs is None:
+            raise FunctionalReuseError(f"{full} has no gradient though {layer.name} ran")
+
+        theirs = theirs.reshape(mine.shape).to(mine.dtype)
+        scale = torch.maximum(mine.norm(), theirs.norm())
+
+        if scale > 0 and (mine - theirs).norm() > tol * scale:
+            raise FunctionalReuseError(
+                f"{full}: autograd's gradient differs from the one built from the layer's "
+                f"input and output gradient; is it used outside {layer.name}'s call "
+                f"(functional reuse or a tied weight)?"
+            )
+
+
+def _full(prefix: str, name: str) -> str:
+    return f"{prefix}.{name}" if prefix else name

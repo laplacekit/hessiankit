@@ -6,15 +6,15 @@ class HessiankitError(Exception):
 
 
 class UnsupportedLayerError(HessiankitError):
-    """No rule covers a layer's type or its input shape."""
+    """A layer path names no module, or no rule covers the layer's type or its input shape."""
 
 
 class CaptureError(HessiankitError):
     """A requested layer could not be captured.
 
-    The layer is missing from the model, runs other than once in the forward pass, shares
-    its parameters with another layer, or is not reached by the output. Also raised when
-    the model returns something other than a tensor.
+    The layer runs other than once in the forward pass, shares its parameters with another
+    requested layer, sees a different batch size than the output, or is not reached by the
+    output. Also raised when the model returns something other than a tensor.
     """
 
 

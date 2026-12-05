@@ -59,6 +59,8 @@ website:
               href: quickstart/basics.py
             - text: Output factors
               href: quickstart/factors.py
+            - text: Exact diagonal
+              href: quickstart/diagonal.py
 
 metadata-files:
   - reference/_sidebar.yml
@@ -95,6 +97,17 @@ quartodoc:
     file: reference/_sidebar.yml
     title: Reference
   sections:
+    - title: Compute
+      desc: One forward, one backward pass per output factor, and the reductions.
+      contents:
+        - compute
+        - KFACType
+    - title: Results
+      desc: Per-batch sums that add, with the total weight of the examples that counted.
+      contents:
+        - Result
+        - LayerDiagonal
+        - LayerKron
     - title: Output factors
       desc: Vectors at the model output whose outer products sum to the loss Hessian.
       contents:
