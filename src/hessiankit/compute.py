@@ -48,7 +48,8 @@ def compute(
     for the per-example average. Works under `torch.no_grad()` too.
 
     Args:
-        module: The model. It is never changed and needs no `requires_grad`.
+        module: The model. It is never changed, buffers included, and needs no
+            `requires_grad`.
         params: Parameters by full dotted name (as `named_parameters(remove_duplicate=False)`
             gives them), overriding the module's own. `None` uses the module's.
         inputs: What the model takes.
@@ -56,8 +57,9 @@ def compute(
             output factors `[E, N, *output_shape]`.
         layers: Module paths of the layers to compute for, as `named_modules` gives them.
         call: Runs the model as `call(params, inputs)`, `params` holding every parameter
-            name of the module. It must return one Tensor with the batch on dim 0. The
-            default is `torch.func.functional_call(module, params, (inputs,))`.
+            and buffer name of the module. The buffers are clones, so the module's own never
+            change. It must return one Tensor with the batch on dim 0. The default is
+            `torch.func.functional_call(module, params, (inputs,))`.
         diagonal: Compute the exact GGN diagonal.
         kfac: Not available yet.
         weights: Not available yet.

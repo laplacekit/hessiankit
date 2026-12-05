@@ -1,3 +1,5 @@
+from copy import deepcopy
+
 import pytest
 import torch
 from nets import make
@@ -325,3 +327,51 @@ def test_nothing_requested():
 
     with pytest.raises(ValueError, match="diagonal"):
         hk.compute(net.model, None, net.x, factors, layers=["0"])
+
+
+def test_buffers_never_updated():
+    torch.manual_seed(0)
+    model = nn.Sequential(nn.Linear(6, 5), nn.BatchNorm1d(5), nn.ReLU(), nn.Linear(5, 3))
+    model = model.to(DT).train()
+    x = torch.randn(8, 6, dtype=DT)
+    before = {k: v.clone() for k, v in model.named_buffers()}
+
+    def check_buffers():
+        for k, v in model.named_buffers():
+            assert torch.equal(v, before[k]), k
+
+    hk.compute(
+        model, None, x, lambda f: hk.categorical(f, kind="exact"), layers=["0"], diagonal=True
+    )
+    check_buffers()
+    assert model.get_buffer("1.num_batches_tracked").item() == 0
+
+    result = hk.compute(
+        model, None, x, lambda f: hk.categorical(f, kind="exact"), layers=["3"], diagonal=True
+    )
+    check_buffers()
+    assert model.training
+
+    # Reference in the same (train) mode on a copy: the Jacobian of the whole batch's output
+    # in the last layer's parameters.
+    copy = deepcopy(model)
+    bn = copy[1]
+    # Batch statistics without the running buffers: the same train-mode output, and nothing
+    # for `jacrev` to update in place.
+    bn.track_running_stats = False
+    bn.running_mean = bn.running_var = bn.num_batches_tracked = None
+    theta = {k: v.detach() for k, v in copy.named_parameters()}
+
+    def out(p):
+        return torch.func.functional_call(copy, {**theta, **p}, (x,))
+
+    with torch.no_grad():
+        h = nll_hessian("categorical", out({}))
+
+    last = {k: theta[k] for k in ("3.weight", "3.bias")}
+    jac = torch.func.jacrev(out)(last)
+
+    for k, part in (("3.weight", "weight"), ("3.bias", "bias")):
+        j = jac[k].reshape(8, 3, -1)  # [N, K, P]
+        ref = torch.einsum("nkp,nkl,nlp->p", j, h, j).reshape(theta[k].shape)
+        torch.testing.assert_close(getattr(result.diagonal["3"], part), ref, rtol=1e-10, atol=1e-14)

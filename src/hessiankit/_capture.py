@@ -86,10 +86,11 @@ def resolve(
 def parameters(
     module: nn.Module, params: Mapping[str, Tensor] | None, layers: Sequence[Layer]
 ) -> tuple[dict[str, Tensor], dict[str, Tensor]]:
-    """Every parameter for the call, and the requested ones as differentiable copies.
+    """Every parameter and buffer for the call, and the requested parameters as copies.
 
     Names that share one parameter in the module (tied weights) get one tensor: the first
-    override among them, else the module's own.
+    override among them, else the module's own. Buffers are detached clones, shared the same
+    way, so a forward that updates them (BatchNorm in train mode) leaves the module alone.
     """
 
     live = dict(module.named_parameters(remove_duplicate=False))
@@ -99,16 +100,11 @@ def parameters(
     if unknown:
         raise ValueError(f"params has names the module doesn't have: {unknown}")
 
-    aliases: dict[int, list[str]] = {}
-
-    for name, p in live.items():
-        aliases.setdefault(id(p), []).append(name)
-
     wanted = {layer.weight for layer in layers} | {layer.bias for layer in layers if layer.bias}
     call: dict[str, Tensor] = {}
     copies: dict[str, Tensor] = {}
 
-    for names in aliases.values():
+    for names in _aliases(live).values():
         given = [params[n] for n in names if n in params]
         value = (given[0] if given else live[names[0]]).detach()
 
@@ -121,7 +117,24 @@ def parameters(
             if n in wanted:
                 copies[n] = value
 
+    buffers = dict(module.named_buffers(remove_duplicate=False))
+
+    for names in _aliases(buffers).values():
+        clone = buffers[names[0]].detach().clone()
+        call.update(dict.fromkeys(names, clone))
+
     return call, copies
+
+
+def _aliases(tensors: Mapping[str, Tensor]) -> dict[int, list[str]]:
+    """Names grouped by the tensor they refer to."""
+
+    groups: dict[int, list[str]] = {}
+
+    for name, t in tensors.items():
+        groups.setdefault(id(t), []).append(name)
+
+    return groups
 
 
 def forward(

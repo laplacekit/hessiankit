@@ -118,7 +118,7 @@ except hk.CaptureError as error:
 
 # %% [markdown]
 # `call` picks the tensor out.
-# It gets every parameter of the model by name and the inputs, and runs the model with them:
+# It gets every parameter and buffer of the model by name, and the inputs, and runs the model with them:
 
 
 # %%
