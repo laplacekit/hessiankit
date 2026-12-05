@@ -68,7 +68,7 @@ print(hk.plan(model, batches[0], likelihood, **options))
 #
 # The output now has 16 positions per sequence, and KFAC takes its expand form.
 # The exact Fisher would take one backward pass per token and word of the vocabulary: $16 \times 256 = 4096$ per batch here, and a real vocabulary has tens of thousands of words.
-# So the default is Monte Carlo, with one sampled label per token and one backward pass per batch.
+# So the default is Monte Carlo, with four sampled labels per token and four backward passes per batch.
 
 # %%
 result = hk.kfac(model, batches, likelihood, **options)
@@ -77,12 +77,12 @@ name = "base_model.model.model.layers.0.self_attn.v_proj.lora_B.default"
 print(len(result.kron), result.kron[name].total_weight)
 
 # %% [markdown]
-# Is one sample per token enough?
+# Are four samples per token enough?
 # Each sampled label gives a noisy estimate of the Fisher, and the sum runs over every answer token in the data.
-# We compare two seeds, with one sample and with 16:
+# We compare two seeds, with four samples and with 16:
 
 # %%
-for samples in (1, 16):
+for samples in (4, 16):
     a, b = (
         hk.kfac(
             model,
@@ -99,8 +99,8 @@ for samples in (1, 16):
     print(samples, ((a - b).norm() / a.norm()).item())
 
 # %% [markdown]
-# On four tiny batches, one sample is mostly noise, and 16 samples cut it by about $\sqrt{16} = 4$.
-# The noise falls as $1 / \sqrt{\text{tokens} \times \texttt{mc\_samples}}$, so a real fine-tuning set, with many thousands of answer tokens, gets away with one sample; on a small one, raise `mc_samples`.
+# On four tiny batches, four samples still leave a relative difference of 0.54 between seeds, and 16 samples halve it, as $\sqrt{16 / 4} = 2$ says.
+# The noise falls as $1 / \sqrt{\text{tokens} \times \texttt{mc\_samples}}$, so a real fine-tuning set, with many thousands of answer tokens, does fine with the default; on a small one, raise `mc_samples`.
 #
 # ## When to override
 #

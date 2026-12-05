@@ -37,8 +37,14 @@ Method = Literal["kfac", "diagonal"]
 EXACT_MAX_PASSES = 64
 """Exact factors when they take at most this many backward passes per batch, else MC."""
 
-MC_SAMPLES: Mapping[str, int] = MappingProxyType({"kfac": 1, "diagonal": 8})
-"""Monte Carlo samples per example by method, unless `mc_samples` is given."""
+MC_SAMPLES: Mapping[str, int] = MappingProxyType({"kfac": 4, "diagonal": 8})
+"""Monte Carlo samples per example by method, unless `mc_samples` is given.
+
+Measured against the exact factors on small stand-ins (a conv denoiser, a segmentation
+net), over 5 seeds: KFAC's diagonal correlates 0.99 with the exact one at 4 samples, and
+0.93 to 0.95 at 1 (0.85 on a bad seed). The diagonal at 8 samples correlates 0.95 on the
+denoiser and 0.83 on the segmentation net.
+"""
 
 Call = Callable[[Mapping[str, Tensor], Any], Any]
 

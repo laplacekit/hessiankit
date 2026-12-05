@@ -57,7 +57,7 @@ print(hk.plan(model, batches[0], likelihood, forward=upsampled))
 
 # %% [markdown]
 # `class_dim=1` says the classes are on axis 1 of `[N, 4, 32, 32]`, so the output has 1024 positions per image.
-# Exact factors would take one backward pass per pixel and class, 4096 per batch, so the Fisher is Monte Carlo: one sampled label per pixel, one backward pass per batch.
+# Exact factors would take one backward pass per pixel and class, 4096 per batch, so the Fisher is Monte Carlo: four sampled labels per pixel, four backward passes per batch.
 # `ignore_index=255` masks the void pixels in the output: their output factors are zero, so they add nothing to any $G$ or to the diagonal.
 #
 # The head's layers work at $8 \times 8$, not at the $32 \times 32$ of the output, so a void pixel doesn't map to one of their positions.
@@ -87,7 +87,7 @@ print(result.kron["decode_head.classifier"].total_weight)
 #
 # - To keep the positions that feed only void pixels out of $A$ too, give each layer its own mask; see the next section.
 # - Labels at the logits' resolution ($8 \times 8$, nearest) instead: drop the upsampling from `forward`, and the layers at $8 \times 8$ get the void mask exactly (`output` in the plan). The likelihood is then over the coarse labels.
-# - `hk.kfac` and `hk.diagonal` take one backward pass per pixel and class when exact, 4096 per batch here, so both pick Monte Carlo, with 1 and 8 samples per pixel. Pass `fisher="exact"` if you can afford it.
+# - `hk.kfac` and `hk.diagonal` take one backward pass per pixel and class when exact, 4096 per batch here, so both pick Monte Carlo, with 4 and 8 samples per pixel. Pass `fisher="exact"` if you can afford it.
 #
 # ### A finer mask
 #

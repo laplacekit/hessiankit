@@ -243,7 +243,27 @@ def test_no_layer_error_hints_by_reason():
 
     assert "once per forward" in str(error.value)
 
-    # Weight sharing or a looped block: the hint also says to leave the reused modules out.
+    # Every layer with a rule ran twice: an empty layers= can't help, and compute refuses a
+    # layer that runs twice too, so the hint says to restructure the forward.
+    assert "layers=" not in str(error.value)
+    assert "neither hk.kfac nor hk.compute" in str(error.value)
+
+    # A reused layer next to a frozen one: layers= with the frozen one helps.
+    class Shared(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.frozen = nn.Linear(6, 6)
+            self.shared = nn.Linear(6, 1)
+            self.frozen.requires_grad_(False)
+            self.frozen.bias.requires_grad_(True)
+
+        def forward(self, x):
+            h = self.frozen(x)
+            return self.shared(h[:, 0]) - self.shared(h[:, 1])
+
+    with pytest.raises(hk.FactorError, match="ran 2 times") as error:
+        hk.kfac(Shared().to(DT), [batch], hk.Bernoulli())
+
     assert "layers= without the reused modules" in str(error.value)
 
     norm = nn.Sequential(nn.LayerNorm(6)).to(DT)

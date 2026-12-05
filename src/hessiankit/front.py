@@ -76,11 +76,20 @@ def _no_layer_hint(reasons: Iterable[str]) -> str:
     hints = []
 
     if any(r.startswith("ran ") for r in reasons):
-        hints.append(
+        hint = (
             "A layer must run once per forward: call the model once per batch, with the two "
-            "sides of a pair as positions [N, 2, ...], say, or pass layers= without the "
-            "reused modules"
+            "sides of a pair as positions [N, 2, ...], say"
         )
+
+        if all(r.startswith(("ran ", "no rule")) for r in reasons):
+            hint += (
+                ". A layer that runs several times in one forward (weight sharing, a looped "
+                "block) can be computed by neither hk.kfac nor hk.compute"
+            )
+        else:
+            hint += ", or pass layers= without the reused modules"
+
+        hints.append(hint)
 
     if any(r.startswith("no rule") for r in reasons):
         hints.append("Pass rules= with a LayerRule for the missing layer types")

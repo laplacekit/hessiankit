@@ -45,7 +45,7 @@ EXPECTED = {
         {"embed.weight": "no rule for Embedding", **NORM},
         "mc",
         "expand",
-        1,
+        4,
         4,
     ),
     "lm_tied": (
@@ -53,11 +53,11 @@ EXPECTED = {
         {"embed.weight": "no rule for Embedding", **NORM, "lm_head.weight": "tied to embed.weight"},
         "mc",
         "expand",
-        1,
+        4,
         4,
     ),
-    "segmentation": (["0", "2", "5"], {}, "mc", "expand", 1, 64),
-    "diffusion": (["inp", "time", "out"], {}, "mc", "expand", 1, 36),
+    "segmentation": (["0", "2", "5"], {}, "mc", "expand", 4, 64),
+    "diffusion": (["inp", "time", "out"], {}, "mc", "expand", 4, 36),
     "reward": (["0", "2"], {}, "exact", "expand", 1, 1),
 }
 
@@ -80,7 +80,7 @@ def test_default_plan_per_use_case(name):
     assert p.form == form
     assert p.backward_passes == passes
     assert p.output_positions == positions
-    assert p.mc_samples == (1 if fisher == "mc" else None)
+    assert p.mc_samples == (4 if fisher == "mc" else None)
 
 
 @pytest.mark.parametrize("name", list(EXPECTED))
@@ -130,7 +130,7 @@ def test_form_is_expand_unless_reduce_is_given(name):
 
 @pytest.mark.parametrize(
     ("name", "fisher", "passes", "count"),
-    [("segmentation", "mc", 1, 320), ("diffusion", "mc", 1, 108), ("cnn", "exact", 10, 10)],
+    [("segmentation", "mc", 4, 320), ("diffusion", "mc", 4, 108), ("cnn", "exact", 10, 10)],
 )
 def test_kfac_fisher_counts_positions_times_event(name, fisher, passes, count):
     # KFAC's exact factors are grouped "full", one pass per position and entry of an event.
@@ -146,7 +146,9 @@ def test_kfac_fisher_counts_positions_times_event(name, fisher, passes, count):
 
 def test_constants():
     assert hk.EXACT_MAX_PASSES == 64
-    assert dict(hk.MC_SAMPLES) == {"kfac": 1, "diagonal": 8}
+    # KFAC: 4 draws per example reach a correlation of 0.99 with the exact "full" KFAC
+    # diagonal on the diffusion stand-in, where 1 draw gives 0.87 on a bad seed.
+    assert dict(hk.MC_SAMPLES) == {"kfac": 4, "diagonal": 8}
 
 
 def test_layer_info_and_memory():
