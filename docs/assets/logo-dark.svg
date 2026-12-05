@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+<style>.ink{fill:#E6EDF3}.d0{fill:#22A884}.d1{fill:#7AD151}.d2{fill:#FDE725}</style>
+<rect class="d0" x="0" y="0" width="36" height="36" rx="7"/>
+<rect class="ink" x="46" y="0" width="36" height="36" rx="7"/>
+<rect class="ink" x="92" y="0" width="36" height="36" rx="7"/>
+<rect class="ink" x="0" y="46" width="36" height="36" rx="7"/>
+<rect class="d1" x="46" y="46" width="36" height="36" rx="7"/>
+<rect class="ink" x="92" y="46" width="36" height="36" rx="7"/>
+<rect class="ink" x="0" y="92" width="36" height="36" rx="7"/>
+<rect class="ink" x="46" y="92" width="36" height="36" rx="7"/>
+<rect class="d2" x="92" y="92" width="36" height="36" rx="7"/>
+</svg>

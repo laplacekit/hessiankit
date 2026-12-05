@@ -1,6 +1,6 @@
 /*-- scss:defaults --*/
 
-// Dark mode: light ink on slate. Links and laplacekit's name use lighter tints
+// Dark mode: light ink on slate. Links and the two names use lighter tints
 // than in light mode, which would be too dark on slate.
 $hk-color-scheme: dark;
 $hk-bg: #1F2937;
@@ -8,6 +8,7 @@ $hk-fg: #E6EDF3;
 $hk-muted: #9CA3AF;
 $hk-link: #A59CF6;
 $hk-link-hover: #C6C0FA;
+$hk-brand: #4FD0A8;
 $hk-laplacekit: #F27BA6;
 $hk-border: #374151;
 // Code blocks sit one step above the page.

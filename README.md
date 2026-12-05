@@ -1,4 +1,9 @@
-# hessiankit
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/wordmark-dark.svg">
+    <img alt="hessiankit" src="docs/assets/wordmark-light.svg" width="330">
+  </picture>
+</p>
 
 <code><b>hessiankit</b></code> computes the exact GGN diagonal and the KFAC factors of a PyTorch
 model, from module hooks and plain autograd, with masks and per-example weights. It is built

@@ -1,5 +1,12 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="32" height="32">
-<!-- A 3x3 matrix with its diagonal set off. -->
-<style>.d{fill:#1F2937}.o{fill:#CBD2DC}@media (prefers-color-scheme:dark){.d{fill:#E6EDF3}.o{fill:#4B5563}}</style>
-<rect class="d" x="0" y="0" width="40" height="40" rx="7"/><rect class="o" x="44" y="0" width="40" height="40" rx="7"/><rect class="o" x="88" y="0" width="40" height="40" rx="7"/><rect class="o" x="0" y="44" width="40" height="40" rx="7"/><rect class="d" x="44" y="44" width="40" height="40" rx="7"/><rect class="o" x="88" y="44" width="40" height="40" rx="7"/><rect class="o" x="0" y="88" width="40" height="40" rx="7"/><rect class="o" x="44" y="88" width="40" height="40" rx="7"/><rect class="d" x="88" y="88" width="40" height="40" rx="7"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="32" height="32">
+<style>.ink{fill:#1F2937}.d0{fill:#25848E}.d1{fill:#2FB47C}.d2{fill:#9BD93C}@media (prefers-color-scheme:dark){.ink{fill:#E6EDF3}.d0{fill:#22A884}.d1{fill:#7AD151}.d2{fill:#FDE725}}</style>
+<rect class="d0" x="0" y="0" width="9" height="9" rx="1.75"/>
+<rect class="ink" x="11.5" y="0" width="9" height="9" rx="1.75"/>
+<rect class="ink" x="23" y="0" width="9" height="9" rx="1.75"/>
+<rect class="ink" x="0" y="11.5" width="9" height="9" rx="1.75"/>
+<rect class="d1" x="11.5" y="11.5" width="9" height="9" rx="1.75"/>
+<rect class="ink" x="23" y="11.5" width="9" height="9" rx="1.75"/>
+<rect class="ink" x="0" y="23" width="9" height="9" rx="1.75"/>
+<rect class="ink" x="11.5" y="23" width="9" height="9" rx="1.75"/>
+<rect class="d2" x="23" y="23" width="9" height="9" rx="1.75"/>
 </svg>

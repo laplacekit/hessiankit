@@ -33,6 +33,15 @@ website:
   page-footer:
     center: "Docs for coding agents: [llms.txt](https://hessiankit.laplacekit.org/llms.txt)"
   navbar:
+    # The wordmark is the logo and the name in one SVG, so the text title is off.
+    title: false
+    logo:
+      light:
+        path: assets/wordmark-light.svg
+        alt: hessiankit
+      dark:
+        path: assets/wordmark-dark.svg
+        alt: hessiankit
     left:
       - text: Home
         href: index.qmd

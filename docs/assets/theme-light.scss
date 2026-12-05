@@ -1,13 +1,15 @@
 /*-- scss:defaults --*/
 
-// Light mode: slate text on white, indigo links. `$hk-laplacekit` is laplacekit's
-// own colour, for its name in prose only (brand.scss).
+// Light mode: slate text on white, indigo links. `$hk-brand` is hessiankit's
+// colour, for its name in prose and the active sidebar marker only;
+// `$hk-laplacekit` is laplacekit's own, for its name in prose only (brand.scss).
 $hk-color-scheme: light;
 $hk-bg: #FFFFFF;
 $hk-fg: #1F2937;
 $hk-muted: #4B5563;
 $hk-link: #4B3FC0;
 $hk-link-hover: #3A2F99;
+$hk-brand: #1A7F72;
 $hk-laplacekit: #A3307A;
 $hk-border: #E5E7EB;
 $hk-surface: #F5F7FA;

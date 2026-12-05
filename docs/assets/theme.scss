@@ -370,8 +370,9 @@ code.sourceCode[data-shiki] span {
   color: $hk-fg;
 }
 
+// The active page's marker is in hessiankit's colour; its text stays a link.
 .sidebar-navigation .sidebar-item a.sidebar-link.active {
-  border-left-color: $hk-link;
+  border-left-color: $hk-brand;
   color: $hk-link;
   font-weight: 600;
 }

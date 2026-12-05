@@ -1,6 +1,6 @@
 ---
 pagetitle: hessiankit
-title: "**hessiankit**"
+title: "![](assets/logo.svg){.brand-mark .light-content}![](assets/logo-dark.svg){.brand-mark .dark-content}**hessiankit**"
 ---
 
 Hessian approximations for PyTorch models.
