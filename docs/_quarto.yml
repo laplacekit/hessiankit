@@ -57,6 +57,8 @@ website:
           contents:
             - text: Basics
               href: quickstart/basics.py
+            - text: Output factors
+              href: quickstart/factors.py
 
 metadata-files:
   - reference/_sidebar.yml
@@ -93,6 +95,16 @@ quartodoc:
     file: reference/_sidebar.yml
     title: Reference
   sections:
+    - title: Output factors
+      desc: Vectors at the model output whose outer products sum to the loss Hessian.
+      contents:
+        - OutputFactors
+        - categorical
+        - bernoulli
+        - gaussian
+        - from_dense
+        - Kind
+        - Grouping
     - title: Errors
       desc: What **hessiankit** raises. Every error is a `HessiankitError`.
       contents:

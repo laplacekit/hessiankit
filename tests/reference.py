@@ -1,0 +1,74 @@
+"""Independent references for the tests: dense Hessians through `torch.func`."""
+
+import math
+
+import torch
+from torch import Tensor
+
+
+def nll(kind_name: str, f: Tensor, **kw) -> Tensor:
+    """Per-example negative log-likelihood of `f` (`[N, *output_shape]`), shape `[N]`.
+
+    Missing targets are zeros; they do not change the Hessian of any of the three.
+    """
+
+    targets = kw.get("targets")
+
+    if kind_name == "categorical":
+        class_dim = kw.get("class_dim", -1) % f.ndim
+        logp = f.log_softmax(class_dim)
+
+        if targets is None:
+            targets = torch.zeros(f.shape[:class_dim] + f.shape[class_dim + 1 :], dtype=torch.long)
+
+        picked = logp.gather(class_dim, targets.long().unsqueeze(class_dim)).squeeze(class_dim)
+
+        return -picked.reshape(f.shape[0], -1).sum(-1)
+
+    if kind_name == "bernoulli":
+        y = torch.zeros_like(f) if targets is None else targets.to(f.dtype)
+        per = torch.nn.functional.binary_cross_entropy_with_logits(f, y, reduction="none")
+
+        return per.reshape(f.shape[0], -1).sum(-1)
+
+    if kind_name == "gaussian":
+        y = torch.zeros_like(f) if targets is None else targets.to(f.dtype)
+        sigma = torch.as_tensor(kw.get("sigma", 1.0), dtype=f.dtype)
+        per = 0.5 * (y - f) ** 2 / sigma**2
+
+        return per.reshape(f.shape[0], -1).sum(-1)
+
+    raise ValueError(kind_name)
+
+
+def nll_hessian(kind_name: str, f: Tensor, **kw) -> Tensor:
+    """Per-example Hessian of the negative log-likelihood in `f`, shape `[N, K, K]`.
+
+    Each example's Hessian comes from `torch.func.hessian` of its own scalar loss.
+    """
+
+    n = f.shape[0]
+    k = math.prod(f.shape[1:])
+    hessians = []
+
+    for i in range(n):
+        sub = {
+            key: (value[i : i + 1] if key == "targets" and value is not None else value)
+            for key, value in kw.items()
+        }
+
+        def loss(fi: Tensor, sub: dict = sub) -> Tensor:
+            return nll(kind_name, fi.unsqueeze(0), **sub).sum()
+
+        hessians.append(torch.func.hessian(loss)(f[i].detach()).reshape(k, k))
+
+    return torch.stack(hessians)
+
+
+def outer_sum(fac) -> Tensor:
+    """`sum_e s_e v_e v_e^T` per example, shape `[N, K, K]`."""
+
+    v = fac.vectors.reshape(fac.vectors.shape[0], fac.vectors.shape[1], -1)
+    signs = torch.ones(v.shape[:2], dtype=v.dtype) if fac.signs is None else fac.signs
+
+    return torch.einsum("en,enk,enl->nkl", signs.to(v.dtype), v, v)

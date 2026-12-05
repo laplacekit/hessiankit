@@ -1,0 +1,141 @@
+# %% [markdown]
+# ---
+# title: Output factors
+# jupyter: python3
+# ---
+#
+# **hessiankit** never sees the loss.
+# It takes output factors instead: vectors at the model's output whose outer products sum to the Hessian of the loss in the output.
+# Later, each factor is pushed backward through the model, and that gives the GGN.
+#
+# Let's take a 3-class classifier with four examples.
+
+# %%
+import torch
+
+import hessiankit as hk
+
+torch.manual_seed(0)
+f = torch.randn(4, 3, dtype=torch.float64)  # logits [N, C]
+
+fac = hk.categorical(f, kind="exact")
+print(fac.num, tuple(fac.vectors.shape))
+
+# %% [markdown]
+# That's three factors for each example, one per class, stacked in front of the logits' shape.
+# Their outer products sum to the Hessian of the cross-entropy in the logits.
+# We can check that against `torch.func.hessian`:
+
+
+# %%
+def nll(fi, yi):
+    return torch.nn.functional.cross_entropy(fi, yi, reduction="sum")
+
+
+y = torch.tensor([0, 2, 1, 1])
+H = torch.func.vmap(torch.func.hessian(nll))(f, y)  # [N, C, C]
+
+outer = torch.einsum("enk,enl->nkl", fac.vectors, fac.vectors)
+print(torch.allclose(outer, H))
+
+# %% [markdown]
+# ::: {.callout-note collapse="true" title="The math"}
+# Write the negative log-likelihood of one example as $L(f)$, with $f$ the model's output, and $H = \nabla_f^2 L$.
+# Output factors are vectors $v_1, \dots, v_E$ with
+#
+# $$
+# H = \sum_{e=1}^{E} v_e v_e^\top .
+# $$
+#
+# For the softmax with probabilities $p$, $H = \operatorname{diag}(p) - p p^\top$, and the factors are $v_c = \sqrt{p_c}\,(e_c - p)$.
+# The GGN of a parameter block $\theta$ is $J^\top H J$ with $J = \partial f / \partial \theta$, so
+#
+# $$
+# J^\top H J = \sum_e (J^\top v_e)(J^\top v_e)^\top ,
+# $$
+#
+# and each $J^\top v_e$ is one backward pass.
+# The MC Fisher replaces $H$ by $(e_{\tilde y} - p)(e_{\tilde y} - p)^\top$ with $\tilde y \sim p$, whose mean is $H$.
+# The empirical Fisher uses the observed $y$ instead, which gives the outer product of the gradient.
+# :::
+#
+# ## Three kinds
+#
+# `kind="exact"` gives the Hessian.
+# `kind="mc"` draws labels from the model and gives the MC Fisher, one factor per draw.
+# `kind="empirical"` uses the targets and gives the empirical Fisher, one factor per example.
+
+# %%
+gen = torch.Generator().manual_seed(0)
+mc = hk.categorical(f, kind="mc", generator=gen, mc_samples=10_000)
+emp = hk.categorical(f, kind="empirical", targets=y)
+
+print(mc.num, emp.num)
+
+mc_outer = torch.einsum("enk,enl->nkl", mc.vectors, mc.vectors)
+print(torch.linalg.norm(mc_outer - H) / torch.linalg.norm(H))
+
+# %% [markdown]
+# The MC estimate is unbiased, so with more samples it gets closer to the exact Hessian.
+# Pass a generator to get the same draws every time.
+# `hk.bernoulli` and `hk.gaussian` take the same arguments.
+# `hk.gaussian` also takes `sigma`, a number or a tensor with one value per output:
+
+# %%
+sigma = torch.tensor([0.5, 1.0, 2.0], dtype=torch.float64)
+gauss = hk.gaussian(f, kind="exact", sigma=sigma)
+
+g_outer = torch.einsum("enk,enl->nkl", gauss.vectors, gauss.vectors)
+print(g_outer[0])
+
+# %% [markdown]
+# ## Several positions
+#
+# A sequence model gives logits `[N, C, T]`, a class per token.
+# `class_dim` says where the classes are.
+# With `grouping="full"` (the default) every token and class gets its own factor, so there are $T \times C$ of them, each nonzero at one token only.
+# `grouping="columns"` sums each class's factor over the tokens, which leaves $C$ factors.
+# That is cheaper, and it is what Curvlinops does for KFAC, but it is exact only when the tokens don't interact in the model.
+
+# %%
+seq = torch.randn(4, 3, 10, dtype=torch.float64)  # [N, C, T]
+
+full = hk.categorical(seq, kind="exact", class_dim=1)
+cols = hk.categorical(seq, kind="exact", class_dim=1, grouping="columns")
+print(full.num, cols.num)
+
+# %% [markdown]
+# Padding tokens should not count.
+# `masked` multiplies every factor by a mask that broadcasts to the output's shape, so here the mask keeps a size-one class axis:
+
+# %%
+lengths = torch.tensor([10, 7, 4, 9])
+keep = torch.arange(10) < lengths[:, None]  # [N, T]
+
+masked = full.masked(keep[:, None, :])  # [N, 1, T]
+print(masked.vectors[:, 2, :, 4:].abs().max())  # example 2 ends after 4 tokens
+
+# %% [markdown]
+# ## Your own likelihood
+#
+# For any other likelihood, compute its Hessian in the output and pass it to `hk.from_dense`.
+# Here is the Student-t with $\nu = 3$ degrees of freedom.
+# Its Hessian is negative for large residuals, so some factors carry the sign $-1$:
+
+# %%
+nu = 3.0
+
+
+def student_t(fi, yi):
+    return 0.5 * (nu + 1) * torch.log1p((yi - fi) ** 2 / nu).sum()
+
+
+mean = torch.randn(4, 2, dtype=torch.float64)  # [N, K]
+target = mean + torch.tensor([[0.1, 3.0]], dtype=torch.float64)
+
+H_t = torch.func.vmap(torch.func.hessian(student_t))(mean, target)  # [N, K, K]
+own = hk.from_dense(H_t, (2,))
+print(own.signs)
+
+own_outer = torch.einsum("en,enk,enl->nkl", own.signs, own.vectors, own.vectors)
+print(torch.allclose(own_outer, H_t))

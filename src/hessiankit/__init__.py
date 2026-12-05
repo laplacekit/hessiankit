@@ -15,11 +15,27 @@ from hessiankit.errors import (
     HessiankitError,
     UnsupportedLayerError,
 )
+from hessiankit.factors import (
+    Grouping,
+    Kind,
+    OutputFactors,
+    bernoulli,
+    categorical,
+    from_dense,
+    gaussian,
+)
 
 __all__ = [
     "CaptureError",
     "FactorError",
     "FunctionalReuseError",
+    "Grouping",
     "HessiankitError",
+    "Kind",
+    "OutputFactors",
     "UnsupportedLayerError",
+    "bernoulli",
+    "categorical",
+    "from_dense",
+    "gaussian",
 ]

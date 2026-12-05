@@ -1,0 +1,395 @@
+"""Output factors: vectors at the model output whose outer products sum to the loss Hessian.
+
+For an example with output `f` (shape `output_shape`) and negative log-likelihood `L`, the
+factors `v_e` and signs `s_e` satisfy `sum_e s_e v_e v_e^T = H`, with `H` the Hessian of `L`
+in `f` (`kind="exact"`), a Monte Carlo estimate of it (`kind="mc"`), or the outer product of
+the gradient (`kind="empirical"`). Backpropagating each `v_e` through the model gives the GGN
+or Fisher.
+
+`grouping` says how the exact factors of an output with several positions (tokens, pixels)
+are grouped:
+
+- `"full"`: one factor per position and column of the square root of `H`, nonzero at that
+  position only. Exact for every reduction.
+- `"columns"`: column `c` of every position's square root in one factor. Fewer factors; the
+  grouping Curvlinops 3.0.1 uses for KFAC, exact only when positions don't interact.
+"""
+
+import math
+from dataclasses import dataclass
+from typing import Literal, get_args
+
+import torch
+from torch import Tensor
+
+from hessiankit.errors import FactorError
+
+Kind = Literal["exact", "mc", "empirical"]
+"""Which matrix the factors stand for: the Hessian, its MC estimate, or the empirical Fisher."""
+
+Grouping = Literal["full", "columns"]
+"""How exact factors of several positions are grouped.
+
+`"full"` gives one factor per position and column, nonzero at that position only; it is
+exact for every reduction. `"columns"` puts column `c` of every position in one factor, as
+Curvlinops 3.0.1 does for KFAC; it gives fewer factors and is exact only when positions
+don't interact in the model.
+"""
+
+
+@dataclass(frozen=True)
+class OutputFactors:
+    """Vectors at the model output whose signed outer products sum to the output Hessian.
+
+    Attributes:
+        vectors: `[E, N, *output_shape]`, `E` factors for each of the `N` examples.
+        signs: `[E, N]` of +1 or -1, or `None` when every sign is +1. Signs below zero come
+            from an indefinite Hessian (see `from_dense`).
+    """
+
+    vectors: Tensor
+    signs: Tensor | None = None
+
+    def __post_init__(self) -> None:
+        if self.vectors.ndim < 2:
+            raise FactorError(
+                f"vectors must be [E, N, *output_shape]; got shape {tuple(self.vectors.shape)}"
+            )
+
+        if self.signs is not None and self.signs.shape != self.vectors.shape[:2]:
+            raise FactorError(
+                f"signs must be [E, N] = {tuple(self.vectors.shape[:2])}; "
+                f"got shape {tuple(self.signs.shape)}"
+            )
+
+    @property
+    def num(self) -> int:
+        """The number of factors per example, `E`."""
+
+        return self.vectors.shape[0]
+
+    def masked(self, mask: Tensor) -> "OutputFactors":
+        """Multiply every factor by `mask`.
+
+        Args:
+            mask: Boolean or float, broadcastable to `[N, *output_shape]`. Zeros drop those
+                outputs from the Hessian; floats scale the factors.
+
+        Returns:
+            New factors with the same signs.
+
+        Raises:
+            FactorError: The mask does not broadcast to `[N, *output_shape]`.
+        """
+
+        target = self.vectors.shape[1:]
+
+        try:
+            fits = torch.broadcast_shapes(mask.shape, target) == target
+        except RuntimeError:
+            fits = False
+
+        if not fits:
+            raise FactorError(
+                f"mask of shape {tuple(mask.shape)} does not broadcast to "
+                f"[N, *output_shape] = {tuple(target)}; add singleton axes where it is constant"
+            )
+
+        return OutputFactors(self.vectors * mask.to(self.vectors.dtype), self.signs)
+
+
+def _check_options(f: Tensor, kind: str, grouping: str, mc_samples: int) -> None:
+    """Raise on an unknown option or an output without a batch axis and an output axis."""
+
+    if kind not in get_args(Kind):
+        raise ValueError(f"kind must be one of {get_args(Kind)}; got {kind!r}")
+
+    if grouping not in get_args(Grouping):
+        raise ValueError(f"grouping must be one of {get_args(Grouping)}; got {grouping!r}")
+
+    if mc_samples < 1:
+        raise ValueError(f"mc_samples must be at least 1; got {mc_samples}")
+
+    if f.ndim < 2:
+        raise FactorError(
+            f"f must be [N, ...] with the batch axis first and at least one output axis; "
+            f"got shape {tuple(f.shape)}"
+        )
+
+
+def _need_targets(targets: Tensor | None, shape: torch.Size, what: str) -> Tensor:
+    """Return `targets` after checking it is there and has `shape`."""
+
+    if targets is None:
+        raise FactorError(f'kind="empirical" needs targets ({what} of shape {tuple(shape)})')
+
+    if targets.shape != shape:
+        raise FactorError(
+            f"targets must be {what} of shape {tuple(shape)}; got shape {tuple(targets.shape)}"
+        )
+
+    return targets.detach()
+
+
+def _from_sqrt(s: Tensor, grouping: Grouping) -> Tensor:
+    """Turn per-position square roots into factors.
+
+    Args:
+        s: `[N, *pos, C, K]`, with `s s^T` the Hessian at each position.
+        grouping: See `Grouping`.
+
+    Returns:
+        `[E, N, *pos, C]`, with `E = K` for `"columns"` and `E = P K` (`P` positions,
+        position-major) for `"full"`.
+    """
+
+    if grouping == "columns":
+        return s.movedim(-1, 0).contiguous()
+
+    n, c, k = s.shape[0], s.shape[-2], s.shape[-1]
+    pos = s.shape[1:-2]
+    p = math.prod(pos)
+
+    flat = s.reshape(n, p, c, k)
+    eye = torch.eye(p, dtype=s.dtype, device=s.device)
+    v = torch.einsum("tu,nuck->tknuc", eye, flat)
+
+    return v.reshape(p * k, n, *pos, c)
+
+
+def categorical(
+    f: Tensor,
+    *,
+    kind: Kind,
+    targets: Tensor | None = None,
+    generator: torch.Generator | None = None,
+    mc_samples: int = 1,
+    class_dim: int = -1,
+    grouping: Grouping = "full",
+) -> OutputFactors:
+    """Factors of the softmax cross-entropy loss.
+
+    The exact square root has column `c` equal to `sqrt(p_c) (e_c - p)`. An MC draw is
+    `(onehot(y) - p) / sqrt(S)` with `y` drawn from `p`, and the empirical factor is
+    `onehot(y) - p` at the targets.
+
+    Args:
+        f: Logits `[N, ...]`, the class axis at `class_dim`, any other axes positions.
+        kind: `"exact"`, `"mc"` or `"empirical"`.
+        targets: Class indices of `f`'s shape without the class axis. Needed for
+            `"empirical"`.
+        generator: Random generator for `"mc"`. Labels are drawn with `torch.multinomial`
+            over the logits flattened to `[(N, *positions), C]`, in that order.
+        mc_samples: Number of draws `S` for `"mc"`.
+        class_dim: The class axis of `f`.
+        grouping: How exact factors of several positions are grouped.
+
+    Returns:
+        Factors `[E, N, *f.shape[1:]]`: `E = positions x C` for exact `"full"`, `E = C` for
+        exact `"columns"`, `E = S` for `"mc"`, `E = 1` for `"empirical"`.
+
+    Raises:
+        ValueError: Unknown `kind` or `grouping`, or `mc_samples < 1`.
+        FactorError: `f` has no output axis, `class_dim` is the batch axis, or the targets
+            are missing, of the wrong shape or type, or out of range.
+    """
+
+    _check_options(f, kind, grouping, mc_samples)
+    cd = class_dim % f.ndim
+
+    if cd == 0:
+        raise FactorError("class_dim must not be the batch axis (0)")
+
+    p = f.detach().movedim(cd, -1).softmax(-1)
+    c = p.shape[-1]
+
+    if kind == "exact":
+        sp = p.sqrt()
+        s = torch.diag_embed(sp) - p.unsqueeze(-1) * sp.unsqueeze(-2)
+        v = _from_sqrt(s, grouping)
+
+    elif kind == "mc":
+        flat = p.reshape(-1, c)
+        draws = []
+
+        for _ in range(mc_samples):
+            y = torch.multinomial(flat, 1, generator=generator).squeeze(-1)
+            onehot = torch.nn.functional.one_hot(y, c).to(p.dtype).reshape(p.shape)
+            draws.append((onehot - p) / math.sqrt(mc_samples))
+
+        v = torch.stack(draws)
+
+    else:
+        shape = f.shape[:cd] + f.shape[cd + 1 :]
+        y = _need_targets(targets, shape, "class indices")
+
+        if y.is_floating_point() or y.is_complex() or y.dtype == torch.bool:
+            raise FactorError(f"targets must be integer class indices; got dtype {y.dtype}")
+
+        if y.numel() and (y.min() < 0 or y.max() >= c):
+            raise FactorError(f"targets must be in the range [0, {c}); got {y.min()}..{y.max()}")
+
+        v = (torch.nn.functional.one_hot(y.long(), c).to(p.dtype) - p).unsqueeze(0)
+
+    return OutputFactors(v.movedim(-1, cd + 1))
+
+
+def bernoulli(
+    f: Tensor,
+    *,
+    kind: Kind,
+    targets: Tensor | None = None,
+    generator: torch.Generator | None = None,
+    mc_samples: int = 1,
+    grouping: Grouping = "full",
+) -> OutputFactors:
+    """Factors of the sigmoid binary cross-entropy loss.
+
+    The exact square root is `sqrt(p (1 - p))` on the diagonal. An MC draw is
+    `(y - p) / sqrt(S)` with `y ~ Bernoulli(p)`, and the empirical factor is `y - p` at the
+    targets.
+
+    Args:
+        f: Logits `[N, ..., K]`. The last axis holds the columns, the others positions.
+        kind: `"exact"`, `"mc"` or `"empirical"`.
+        targets: Labels in `[0, 1]` of `f`'s shape (soft labels are fine). Needed for
+            `"empirical"`.
+        generator: Random generator for `"mc"`.
+        mc_samples: Number of draws `S` for `"mc"`.
+        grouping: How exact factors of several positions are grouped.
+
+    Returns:
+        Factors `[E, *f.shape]`.
+
+    Raises:
+        ValueError: Unknown `kind` or `grouping`, or `mc_samples < 1`.
+        FactorError: `f` has no output axis, or the targets are missing or of the wrong
+            shape.
+    """
+
+    _check_options(f, kind, grouping, mc_samples)
+    p = torch.sigmoid(f.detach())
+
+    if kind == "exact":
+        v = _from_sqrt(torch.diag_embed((p * (1 - p)).sqrt()), grouping)
+
+    elif kind == "mc":
+        draws = [
+            (torch.bernoulli(p, generator=generator) - p) / math.sqrt(mc_samples)
+            for _ in range(mc_samples)
+        ]
+        v = torch.stack(draws)
+
+    else:
+        y = _need_targets(targets, f.shape, "labels")
+        v = (y.to(p.dtype) - p).unsqueeze(0)
+
+    return OutputFactors(v)
+
+
+def gaussian(
+    f: Tensor,
+    *,
+    kind: Kind,
+    sigma: float | Tensor = 1.0,
+    targets: Tensor | None = None,
+    generator: torch.Generator | None = None,
+    mc_samples: int = 1,
+    grouping: Grouping = "full",
+) -> OutputFactors:
+    """Factors of the Gaussian negative log-likelihood, whose Hessian is `diag(1 / sigma^2)`.
+
+    The exact square root is `1 / sigma` on the diagonal. An MC draw is
+    `eps / (sigma sqrt(S))` with `eps ~ N(0, I)`, and the empirical factor is
+    `(y - f) / sigma^2` at the targets.
+
+    Args:
+        f: Predicted means `[N, ..., K]`. The last axis holds the columns, the others
+            positions.
+        kind: `"exact"`, `"mc"` or `"empirical"`.
+        sigma: Standard deviation, positive: a number or a tensor broadcastable to `f`
+            (one per output, say).
+        targets: Targets of `f`'s shape. Needed for `"empirical"`.
+        generator: Random generator for `"mc"`.
+        mc_samples: Number of draws `S` for `"mc"`.
+        grouping: How exact factors of several positions are grouped.
+
+    Returns:
+        Factors `[E, *f.shape]`.
+
+    Raises:
+        ValueError: Unknown `kind` or `grouping`, or `mc_samples < 1`.
+        FactorError: `f` has no output axis, `sigma` is not positive or does not broadcast
+            to `f`, or the targets are missing or of the wrong shape.
+    """
+
+    _check_options(f, kind, grouping, mc_samples)
+    f = f.detach()
+    sd = torch.as_tensor(sigma, dtype=f.dtype, device=f.device).detach()
+
+    try:
+        fits = torch.broadcast_shapes(sd.shape, f.shape) == f.shape
+    except RuntimeError:
+        fits = False
+
+    if not fits:
+        raise FactorError(
+            f"sigma of shape {tuple(sd.shape)} does not broadcast to f of shape {tuple(f.shape)}"
+        )
+
+    if not (sd > 0).all():
+        raise FactorError("sigma must be positive")
+
+    if kind == "exact":
+        v = _from_sqrt(torch.diag_embed((1 / sd).expand(f.shape)), grouping)
+
+    elif kind == "mc":
+        draws = [
+            torch.randn(f.shape, generator=generator, dtype=f.dtype, device=f.device)
+            / (sd * math.sqrt(mc_samples))
+            for _ in range(mc_samples)
+        ]
+        v = torch.stack(draws)
+
+    else:
+        y = _need_targets(targets, f.shape, "targets")
+        v = ((y.to(f.dtype) - f) / sd**2).unsqueeze(0)
+
+    return OutputFactors(v)
+
+
+def from_dense(hessian: Tensor, output_shape: tuple[int, ...]) -> OutputFactors:
+    """Factors of any per-example output Hessian, through its eigendecomposition.
+
+    With `H = Q diag(lambda) Q^T`, factor `e` is `sqrt(|lambda_e|) q_e` with sign
+    `sign(lambda_e)` (+1 for a zero eigenvalue), so indefinite Hessians work too.
+
+    Args:
+        hessian: `[N, K, K]`, symmetric, with `K = prod(output_shape)`.
+        output_shape: The shape of one example's output.
+
+    Returns:
+        Factors `[K, N, *output_shape]` with signs `[K, N]`.
+
+    Raises:
+        FactorError: `hessian` is not `[N, K, K]` or `K` does not match `output_shape`.
+    """
+
+    h = hessian.detach()
+
+    if h.ndim != 3 or h.shape[1] != h.shape[2]:
+        raise FactorError(f"hessian must be [N, K, K]; got shape {tuple(h.shape)}")
+
+    k = h.shape[1]
+
+    if math.prod(output_shape) != k:
+        raise FactorError(
+            f"output_shape {tuple(output_shape)} has {math.prod(output_shape)} entries, "
+            f"but the hessian is {k} x {k}"
+        )
+
+    lam, q = torch.linalg.eigh(h)
+    v = (q * lam.abs().sqrt().unsqueeze(-2)).permute(2, 0, 1)
+    signs = torch.where(lam < 0, -1.0, 1.0).to(h.dtype).T
+
+    return OutputFactors(v.reshape(k, h.shape[0], *output_shape), signs.contiguous())
