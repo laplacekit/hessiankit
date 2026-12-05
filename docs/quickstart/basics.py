@@ -13,7 +13,7 @@ from torch import nn
 import hessiankit as hk
 
 torch.manual_seed(0)
-model = nn.Sequential(nn.Linear(6, 16), nn.ReLU(), nn.Linear(16, 3))
+model = nn.Sequential(nn.Linear(6, 16), nn.ReLU(), nn.Linear(16, 3)).eval()
 batches = [(torch.randn(32, 6), torch.randint(0, 3, (32,))) for _ in range(4)]
 likelihood = hk.Categorical()  # softmax cross-entropy
 
@@ -24,6 +24,7 @@ print(kron.a.shape, kron.g.shape, kron.total_weight)
 
 # %% [markdown]
 # `batches` can be any iterable of `(inputs, targets)`, a `DataLoader` say, and the result is the sum over all of them.
+# The model is in eval mode: **hessiankit** runs it as it is, and in training mode batch statistics would couple the examples and dropout would make the result random.
 # `total_weight` is the number of examples that went in, $W$, and the per-example average GGN of the last layer is approximated by $(G / W) \otimes (A / W)$.
 #
 # We didn't name any layer, nor say which Fisher or which KFAC form to use.
@@ -37,7 +38,8 @@ print(hk.plan(model, batches[0], likelihood))
 # With three classes, the exact Fisher takes three backward passes per batch, which is cheap, so we get it exactly.
 # With a vocabulary of 50,000 tokens it wouldn't be, and the plan would switch to Monte Carlo.
 # KFAC takes its expand form, the default for every model; [Expand or reduce](kfac.py#expand-or-reduce) shows the other one.
-# `plan` runs the model forward once and computes nothing else, so we can call it before an expensive run.
+# `plan` runs the model forward once, and backward once to see which layers the output depends on; it computes no Hessian, so we can call it before an expensive run.
+# It also adds a note when the model is in training mode.
 #
 # Every choice can be overridden:
 

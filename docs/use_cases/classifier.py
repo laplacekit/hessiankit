@@ -69,6 +69,6 @@ print(torch.allclose(head.weight, weight), torch.allclose(head.bias, bias))
 # ## When to override
 #
 # - Only the last layer, as in last-layer Laplace: `layers=["8"]`.
-# - More than 64 classes switch the Fisher to Monte Carlo with four samples per example; pass `mc_samples=` for more, or `fisher="exact"` to pay for every class.
+# - More than 64 classes switch the Fisher to Monte Carlo, with four samples per example for KFAC and 32 for the diagonal; pass `mc_samples=` for more, or `fisher="exact"` to pay for every class.
 # - Frozen layers are left out by default. To leave out trainable ones, list the layers you want.
 # - `form="reduce"` averages each convolution's pixels before the outer product, which is cheaper. It is opt-in, since it can cancel to zero when positions enter the output with opposite signs ([Reward models](reward.py)).

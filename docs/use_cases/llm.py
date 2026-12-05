@@ -64,9 +64,10 @@ print(hk.plan(model, batches[0], likelihood, **options))
 
 # %% [markdown]
 # We shift the labels, not the logits: label $t$ is token $t + 1$, so the logits keep one position per token, the same as the adapters.
-# Then the `-100` labels mask the adapters' positions too, and `plan` says `position_mask and output`: padding and prompt tokens add nothing to any factor.
+# `plan` says `position_mask and output`: the padding is deleted from every adapter, and the `-100` labels leave the prompt tokens out of each $A$.
+# The prompt tokens keep their output gradients, since they feed the answer through attention, so $G$ is that of the loss over the answer tokens.
 #
-# The output now has 16 positions per sequence, and KFAC takes its expand form.
+# The output now has 16 positions per sequence, and KFAC takes expand, the default.
 # The exact Fisher would take one backward pass per token and word of the vocabulary: $16 \times 256 = 4096$ per batch here, and a real vocabulary has tens of thousands of words.
 # So the default is Monte Carlo, with four sampled labels per token and four backward passes per batch.
 
@@ -99,11 +100,11 @@ for samples in (4, 16):
     print(samples, ((a - b).norm() / a.norm()).item())
 
 # %% [markdown]
-# On four tiny batches, four samples still leave a relative difference of 0.54 between seeds, and 16 samples halve it, as $\sqrt{16 / 4} = 2$ says.
+# On four tiny batches, four samples still leave a relative difference of 0.43 between seeds, and 16 samples halve it, as $\sqrt{16 / 4} = 2$ says.
 # The noise falls as $1 / \sqrt{\text{tokens} \times \texttt{mc\_samples}}$, so a real fine-tuning set, with many thousands of answer tokens, does fine with the default; on a small one, raise `mc_samples`.
 #
 # ## When to override
 #
 # - Few answer tokens: `mc_samples=16`, say, at 16 backward passes per batch.
-# - If the forward slices the logits (`logits[:, :-1]`) instead, the output has one position fewer than the adapters, and `plan` shows `position_mask` for them: the prompt tokens then count in each $A$. Shift the labels instead, as here.
+# - If the forward slices the logits (`logits[:, :-1]`) instead, the output has one position fewer than the adapters, and `plan` shows `position_mask` for them: the prompt tokens then count in each $A$, though $G$ stays the same. Shift the labels instead, as here.
 # - Full fine-tuning instead of LoRA: the defaults take every `nn.Linear`. An output layer tied to the embedding (`tie_word_embeddings=True`) shares its weight, so it is left out and listed under `uncovered`, with the embedding and the norms. An untied `lm_head` is taken, and its $G$ is $V \times V$: about 20 GB in float64 for $V = 50{,}000$. The memory line of `plan` shows it; pass `layers=` without the head to leave it out.

@@ -15,7 +15,7 @@ from torch import nn
 import hessiankit as hk
 
 torch.manual_seed(0)
-scorer = nn.Sequential(nn.Linear(6, 32), nn.Tanh(), nn.Linear(32, 1))
+scorer = nn.Sequential(nn.Linear(6, 32), nn.Tanh(), nn.Linear(32, 1)).eval()
 
 
 def difference(m, x):

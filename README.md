@@ -11,11 +11,12 @@ Docs: [hessiankit.laplacekit.org](https://hessiankit.laplacekit.org).
 When there is more than one way to do something, <code><b>hessiankit</b></code> picks the one
 that serves the Laplace approximation. The Hessian is approximated once, at the MAP estimate.
 `hk.compute` returns the exact sum over one batch, and `hk.kfac` and `hk.diagonal` add up
-the batches they are given; the caller owns the data loop. Results are deterministic and accumulate in float64 when asked. The helpers build the GGN and the
-Fisher, which are positive semidefinite; `hk.from_dense` takes an indefinite Hessian. The
-library returns raw sums and never inverts, scales or damps them, since the posterior does
-that. Masks, per-example weights, sequence outputs and large outputs are supported, and the
-results are differentiable when asked, for marginal-likelihood training.
+the batches they are given; the caller owns the data loop. Results are deterministic and
+accumulate in float64 when asked. The helpers build the GGN and the Fisher, which are
+positive semidefinite; `hk.from_dense` takes an indefinite Hessian. The library returns raw
+sums and never inverts, scales or damps them, since the posterior does that. Masks,
+per-example weights, sequence outputs and large outputs are supported, and the results are
+differentiable when asked, for marginal-likelihood training.
 
 ## Install
 
@@ -31,7 +32,7 @@ from torch import nn
 
 import hessiankit as hk
 
-model = nn.Sequential(nn.Linear(10, 32), nn.ReLU(), nn.Linear(32, 3))
+model = nn.Sequential(nn.Linear(10, 32), nn.ReLU(), nn.Linear(32, 3)).eval()
 batches = [(torch.randn(64, 10), torch.randint(0, 3, (64,))) for _ in range(4)]
 likelihood = hk.Categorical()  # softmax cross-entropy
 
@@ -46,28 +47,36 @@ print(hk.plan(model, batches[0], likelihood))  # what was chosen, and why
 `hk.kfac` and `hk.diagonal` take the model, an iterable of `(inputs, targets)` batches (a
 `DataLoader` works) and a likelihood: `hk.Categorical`, `hk.Bernoulli`, `hk.Gaussian`, or
 `hk.FromHessian` for any other output Hessian. They return the sum over the batches.
-`hk.plan` runs one forward pass on a batch and prints the layers, the parameters left out,
-and every default with its reason. It computes no Hessian.
+`hk.plan` runs one forward pass on a batch, and one backward pass of the output's sum to find
+the layers the output depends on. It prints the layers, the parameters left out, and every
+default with its reason. It computes no Hessian.
+
+Call `model.eval()` first. The model runs in the mode it is in, and in training mode batch
+statistics couple the examples and dropout makes the result random; `hk.plan` adds a note
+when some module is in training mode.
 
 The defaults depend only on the likelihood and the shape of the output:
 
 - Layers: every module with a rule (`nn.Linear`, `nn.Conv2d`) whose own parameters all
-  require grad, that runs once and shares no parameter. For a LoRA model these are the
-  adapters and the head. Every trainable parameter that is left out appears in
-  `result.uncovered` with the reason.
-- Fisher: exact when that takes at most `hk.EXACT_MAX_PASSES` (64) backward passes per
-  batch, one per output position and class, else Monte Carlo with `hk.MC_SAMPLES` samples
-  (4 for KFAC, 32 for the diagonal). Exact and Monte Carlo target the same matrix, so the
-  result doesn't change meaning at the threshold.
+  require grad, that runs once, that the output depends on, and that shares no parameter.
+  For a LoRA model these are the adapters and the head. Every trainable parameter that is
+  left out appears in `result.uncovered` with the reason.
+- Fisher: exact when that takes at most `hk.EXACT_MAX_PASSES` (64) backward passes on the
+  first batch, one per output position and class, else Monte Carlo with `hk.MC_SAMPLES`
+  samples (4 for KFAC, 32 for the diagonal). Exact and Monte Carlo target the same matrix,
+  so the result doesn't change meaning at the threshold.
 - KFAC form: expand. Reduce, which sums each layer's output gradients over its positions,
   is cheaper but opt-in (`form="reduce"`): it cancels to zero when positions enter the
   output with opposite signs, as the two answers of a reward model's pair do.
-- Masks: `position_mask=` (an attention mask, say) masks every layer with that many
-  positions. Void labels (`ignore_index`) mask the output, and every layer with as many
-  positions as the output. A layer with other positions (a downsampled convolution under
-  void pixels) keeps all its positions of every example with an unmasked output, so only
-  its KFAC `A` counts positions that a void output depends on. `hk.plan` shows the mask of
-  each layer; `hk.compute(masks=...)` takes a finer one.
+- Masks: `position_mask=` (an attention mask, say) deletes the padded positions of every
+  layer with that many positions. Void labels (`ignore_index`) zero the output factors at
+  their positions and leave those positions out of KFAC's `A` of every layer with as many
+  positions as the output. Output gradients at hidden layers stay, since a position
+  without a loss can still feed the kept outputs (attention, a 3x3 convolution): the
+  diagonal is exact for the loss over the kept positions. A layer with other positions (a
+  downsampled convolution under void pixels) counts all its positions of every example
+  with an unmasked output in `A`. `hk.plan` shows the mask of each layer;
+  `hk.compute(masks=...)` takes a finer one.
 - Sums accumulate in float64, and the Monte Carlo generator is seeded, so the results are
   reproducible.
 
@@ -102,44 +111,48 @@ any output Hessian. Results add with `+`, so a dataset is a loop over batches.
 
 ## Conventions
 
-Every result is a sum over a batch, together with `total_weight`, $W = \sum_n w_n$ over the
-examples that counted. The library never divides by $W$.
+Every result is a sum over a batch, together with `total_weight`, `W = Σ_n w_n` over the
+examples that counted. The library never divides by `W`.
 
-For a layer, $x_{n,t}$ is the input at position $t$ of example $n$ (a patch for a
-convolution, with a 1 appended for the bias), $d_{n,t,e}$ the gradient at the layer output
-from output factor $e$, $s_{n,e}$ the factor's sign, $m_{n,t}$ the mask, $w_n$ the weight,
-and $T_n = \sum_t m_{n,t}$.
+For a layer, `x_nt` is the input at position `t` of example `n` (a patch for a
+convolution, with a 1 appended for the bias), `d_nte` the gradient at the layer output from
+output factor `e`, `s_ne` the factor's sign, `m_nt` the mask, `w_n` the weight, and
+`T_n = Σ_t m_nt`.
 
-The exact diagonal, for every entry of the weight and the bias:
+The exact diagonal, for every entry of the weight and the bias, squared entry by entry:
 
-```math
-\operatorname{diag} = \sum_n w_n \sum_e s_{n,e} \Big( \sum_t m_{n,t}\, d_{n,t,e}\, x_{n,t}^\top \Big)^2 .
+```text
+diag = Σ_n w_n Σ_e s_ne (Σ_t m_nt d_nte x_ntᵀ)²
 ```
 
 KFAC, expand:
 
-```math
-A = \sum_n \frac{w_n}{T_n} \sum_t m_{n,t}\, x_{n,t} x_{n,t}^\top , \qquad
-G = \sum_n w_n \sum_t m_{n,t} \sum_e d_{n,t,e} d_{n,t,e}^\top .
+```text
+A = Σ_n (w_n / T_n) Σ_t m_nt x_nt x_ntᵀ
+G = Σ_n w_n Σ_t m_nt Σ_e d_nte d_nteᵀ
 ```
 
-KFAC, reduce, with $\bar x_n$ the mean of $x_{n,t}$ over the unmasked positions:
+KFAC, reduce, with `x̄_n` the mean of `x_nt` over the unmasked positions:
 
-```math
-A = \sum_n w_n \bar x_n \bar x_n^\top , \qquad
-G = \sum_n w_n \sum_e \Big( \sum_t m_{n,t} d_{n,t,e} \Big) \Big( \sum_t m_{n,t} d_{n,t,e} \Big)^\top .
+```text
+A = Σ_n w_n x̄_n x̄_nᵀ
+G = Σ_n w_n Σ_e (Σ_t m_nt d_nte) (Σ_t m_nt d_nte)ᵀ
 ```
 
-The per-example average GGN block of a layer is approximated by $(G / W) \otimes (A / W)$.
+The per-example average GGN block of a layer is approximated by `(G / W) ⊗ (A / W)`.
 
 Masks and weights follow two rules, and the tests check both:
 
-- A weight $k$ gives the same sums as the example repeated $k$ times.
-- A masked position contributes nothing: not to the sums, not to $T_n$, not to $W$. An
+- A weight `k` gives the same sums as the example repeated `k` times.
+- A masked position contributes nothing: not to the sums, not to `T_n`, not to `W`. An
   example with no unmasked position does not count.
 
-`output_mask` masks positions of the output (padding tokens, void pixels) and carries over to
-the layers with as many positions as the output. `masks` gives a layer its own mask.
+`masks` gives a layer its own mask, which deletes positions, as padding should be.
+`output_mask` masks positions of the output (void labels): it zeroes their output factors,
+and leaves them out of `A`, `T_n` and `W` of the layers with as many positions as the
+output. It keeps their output gradients (`m_nt = 1` in the diagonal and `G`), since a
+position without a loss can still feed the kept outputs. The diagonal is then exact for the
+loss over the kept positions.
 
 ## Supported layers
 
@@ -175,9 +188,8 @@ layer.
 ## Differences from Curvlinops
 
 On the cases `curvlinops` 3.0.1 supports, the KFAC factors are the same numbers, up to two
-stated scales: `a` is $N$ times its input covariance, and `MSELoss` has twice the Hessian of
+stated scales: `a` is `N` times its input covariance, and `MSELoss` has twice the Hessian of
 a unit Gaussian. Beyond those cases, <code><b>hessiankit</b></code> takes masks, per-example
-weights and any class axis. It has no data loader or training loop: `compute` takes one batch, and the front door
-sums over the batches it is given. It
-also computes the exact GGN diagonal, at the cost of one backward pass of the batch per output
-factor.
+weights and any class axis. It has no data loader or training loop: `compute` takes one
+batch, and the front door sums over the batches it is given. It also computes the exact GGN
+diagonal, at the cost of one backward pass of the batch per output factor.

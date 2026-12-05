@@ -41,8 +41,12 @@ print(result.kron["2"].total_weight)
 # Shapes alone can't tell which axis holds the classes when two axes have the same size, so `compute` refuses a mask without that singleton.
 #
 # The mask zeroes the output factors at void pixels, so nothing is backpropagated from them.
-# Both layers here have one position per output pixel, so it is also their position mask: a void pixel adds nothing to $A$ and doesn't count as a position of its image.
+# Both layers here have one position per output pixel, so a void pixel also adds nothing to their $A$ and doesn't count as a position of its image.
 # Image 5 has no pixel left, so it drops out, and `total_weight` is 5.
+#
+# The mask doesn't zero the output gradients of the layers, though.
+# A void pixel has no loss, but the 3x3 convolution's output there still feeds the head at the labelled pixels next to it, and dropping that would drop real terms of the GGN.
+# So $G$ and the diagonal are those of the loss over the labelled pixels.
 #
 # For the 1x1 head this is the same as running a linear layer on the kept pixels alone:
 
@@ -121,7 +125,9 @@ for name in ["0", "2"]:
 
 # %% [markdown]
 # This holds for the token model because its tokens don't interact.
-# For a model where they do, such as attention, the masked tokens still change the others through the forward pass; the mask only keeps them out of the sums.
+# Where they do, as in attention, a token without a loss can still change the kept ones, and `output_mask` keeps its output gradients in $G$ and the diagonal, as for the void pixels above.
+# Padding should go entirely, so we pass it in `masks`, which deletes positions of a layer, output gradients included.
+# The front door's `position_mask` does this for every layer with as many positions as the attention mask.
 #
 # ## Weights
 #
@@ -158,6 +164,7 @@ print(weighted.kron["2"].total_weight, copies.kron["2"].total_weight)
 #
 # reduce averages $x_{n,t}$ over the unmasked positions into $\bar x_n$ and sums $m_{n,t} d_{n,t,e}$ over $t$ before the outer product, and the diagonal is $\sum_n w_n \sum_e s_{n,e} \big(\sum_t m_{n,t}\, d_{n,t,e} x_{n,t}^\top\big)^2$.
 # An example with $T_n = 0$ gets $w_n = 0$, and $W = \sum_n w_n$.
+# In $G$ and the diagonal, $m_{n,t}$ comes from `masks` only; a mask taken from `output_mask` is 1 there.
 # The [conventions](../conventions.qmd) page has all of them in one place.
 # :::
 #

@@ -54,7 +54,7 @@ forward = lambda m, x: m(x["x"], x["t"])  # noqa: E731
 print(hk.plan(model, batches[0], likelihood, forward=forward))
 
 # %% [markdown]
-# `event_dim=1` says the channels of a pixel form one event, so the output has 256 positions per image and KFAC takes its expand form.
+# `event_dim=1` says the channels of a pixel form one event, so the output has 256 positions per image, and KFAC takes expand, the default.
 # Exact factors would take one backward pass per pixel and channel, 256 per batch, so the Fisher is Monte Carlo: four sampled noises per pixel, four backward passes per batch.
 # The time embedding sees one position per image while the convolutions see 256; each layer gets the positions it has.
 
@@ -94,6 +94,7 @@ print(f"exact KFAC vs exact diagonal: {corr(exact, ggn):.3f}")
 # %% [markdown]
 # With four samples per pixel, the default matches the exact KFAC on this layer (a correlation of 1.000 to three digits).
 # The exact KFAC and the exact diagonal correlate at 0.73, and that gap is KFAC's own approximation: when only the diagonal is needed, `hk.diagonal` gives it exactly.
+# How much of a gap depends on how the exact factors are grouped; the [conventions](../conventions.qmd#grouping-of-exact-factors) compare the two groupings on this model.
 #
 # ::: {.callout-note collapse="true" title="The math"}
 # With the loss $\frac{1}{2 \sigma^2} \lVert \epsilon - \hat\epsilon_\theta(x_t, t) \rVert^2$ per image, the Hessian in the output is $I / \sigma^2$, so the GGN is $\sigma^{-2} \sum_n J_n^\top J_n$.

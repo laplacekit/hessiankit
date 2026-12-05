@@ -15,7 +15,7 @@ For a requested layer and example $n$ of a batch of $N$:
 | $x_{n,t}$ | The layer's input at $t$: the input vector, or the unfolded patch for a convolution, with a 1 appended when the layer has a bias. |
 | $d_{n,t,e}$ | The gradient at the layer's output at $t$, after backpropagating output factor $e$. |
 | $v_{n,e}$, $s_{n,e}$ | Output factors and their signs: $\sum_e s_{n,e} v_{n,e} v_{n,e}^\top = H_n$, the output Hessian of the loss. |
-| $m_{n,t}$ | The layer's position mask, 1 to keep and 0 to drop. All ones without masks. |
+| $m_{n,t}$ | The layer's position mask, 1 to keep and 0 to drop. All ones without masks. In $G$ and the diagonal, a mask derived from `output_mask` is all ones (see [Masks and weights](#masks-and-weights)). |
 | $w_n$ | The example weight, not negative. All ones without weights. |
 | $T_n$ | $\sum_t m_{n,t}$, the unmasked positions of example $n$. |
 
@@ -37,7 +37,7 @@ $$
 $$
 
 squared entry by entry, the bias part being the last column.
-This is the diagonal of $\sum_n w_n J_n^\top H_n J_n$ when the factors are exact and `grouping="full"`.
+This is the diagonal of $\sum_n w_n J_n^\top H_n J_n$ when the factors are exact and `grouping="full"`, with $H_n$ the Hessian of the loss over the kept output positions.
 The diagonal of the per-example average GGN is $\operatorname{diag} / W$.
 
 ## KFAC
@@ -83,19 +83,23 @@ Any other shape raises `FactorError`.
 When a position axis has size 1, as in `[N, C, 1]`, shapes can't tell it from the event axis: a mask `[N, C, 1]` passes the check and is read as if the class axis held positions.
 So the mask must have size 1 on the event axis, `[N, 1, 1]` here.
 
-The output mask
+A position the output mask removes has no loss, so its output factors are zero.
+A hidden layer's activation at that position can still feed the kept outputs, through attention or through the next 3x3 convolution.
+Its output gradient $d_{n,t,e}$ is then part of $J_n^\top v_{n,e}$, and zeroing it would drop real terms of the GGN.
+So the output mask
 
 1. zeroes the output factors at masked positions;
-2. is the position mask of each layer with $T = P$ and no entry in `masks`, taking the layer's positions to be the output's, in the same row-major order (true when the layer keeps the output's layout, such as a 1x1 convolution head or a token-wise linear layer);
-3. drops the examples with no unmasked position, for each layer with $T = 1$ and no entry in `masks`;
+2. is the position mask of each layer with $T = P$ and no entry in `masks` in $A$, $T_n$ and $W$, taking the layer's positions to be the output's, in the same row-major order (true when the layer keeps the output's layout, such as a 1x1 convolution head or a token-wise linear layer), and leaves $d_{n,t,e}$ alone, so $m_{n,t} = 1$ in $G$ and the diagonal;
+3. drops the examples with no unmasked position from $W$, for each layer with $T = 1$ and no entry in `masks`;
 4. raises `FactorError` for any other layer without an entry in `masks`.
 
-An entry in `masks` always wins over rules 2 to 4.
+With exact factors grouped `"full"`, the diagonal is then the exact GGN diagonal of the loss over the kept positions, and $G$ is that loss's.
+An entry in `masks` always wins over rules 2 to 4, and it deletes positions: they leave $A$, $G$, the diagonal, $T_n$ and $W$, as padding should.
 
 The front door (`hk.kfac`, `hk.diagonal`) builds `masks` itself, so it never hits rule 4.
-`position_mask=` gives the mask of each layer with as many positions as it has, and when the output has that many positions too, it masks the output as well.
-A layer left for rule 4, such as a downsampled convolution in a segmentation net with void pixels, gets an entry that keeps all its positions of every example with an unmasked output.
-Its $G$ and diagonal are still exact, since the factors are zero at void outputs; only its $A$ counts positions that void outputs depend on.
+`position_mask=` deletes the masked positions of each layer with as many positions as it has, and when the output has that many positions too, it masks the output as well.
+Void labels (`ignore_index`) go through the output mask, so they follow rules 1 to 3.
+A layer left for rule 4, such as a downsampled convolution in a segmentation net with void pixels, counts all its positions of every example with an unmasked output in $A$ and $T_n$.
 `hk.plan` shows the mask of each layer ("examples with a kept output" for this case), and `compute` with `masks={...}` takes a finer one.
 
 ## Grouping of exact factors

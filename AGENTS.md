@@ -22,24 +22,32 @@ One call per approximation, over an iterable of `(inputs, targets)` batches:
 ```python
 import hessiankit as hk
 
+model.eval()  # batch statistics and dropout would make the result wrong
 likelihood = hk.Categorical()  # or Bernoulli, Gaussian, FromHessian
 print(hk.plan(model, next(iter(batches)), likelihood))  # first: what it will do
 result = hk.kfac(model, batches, likelihood)  # or hk.diagonal(...)
 kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
 ```
 
-- **Print `hk.plan` first.** It runs one forward pass and lists the layers,
-  every trainable parameter left out (`uncovered`, with the reason), the
-  Fisher, the KFAC form and the mask of each layer. It computes no Hessian.
+- **Call `model.eval()` first.** The model runs in the mode it is in; in
+  training mode batch statistics couple the examples and dropout is random.
+  `hk.plan` adds a note when some module is in training mode.
+- **Print `hk.plan` first.** It runs one forward pass, and one backward pass
+  of the output's sum to find the layers the output depends on, and lists the
+  layers, every trainable parameter left out (`uncovered`, with the reason),
+  the Fisher, the KFAC form and the mask of each layer. It computes no Hessian.
 - **Pick the likelihood from the loss.** Cross-entropy: `hk.Categorical`, with
   `class_dim=1` for `[N, C, H, W]` logits and `ignore_index` for void labels
   (`-100` tokens, `255` pixels). Binary: `hk.Bernoulli`. Squared error:
   `hk.Gaussian(sigma, event_dim)`. Anything else: `hk.FromHessian`.
 - **Hugging Face models** take `forward=lambda m, x: m(**x).logits` (the
   call must return one tensor, batch first), and padded batches take
-  `position_mask=lambda x: x["attention_mask"]`. For a causal LM, shift the
-  labels (label `t` is token `t + 1`), not the logits, so the output keeps one
-  position per token and the `-100` labels mask the layers too.
+  `position_mask=lambda x: x["attention_mask"]`, which deletes the padded
+  positions. For a causal LM, shift the labels (label `t` is token `t + 1`),
+  not the logits, so the output keeps one position per token and the `-100`
+  labels leave the prompt out of each layer's `A`. Void labels never zero a
+  hidden layer's output gradients: a prompt token feeds the answer through
+  attention, so `G` and the diagonal keep its terms.
 - **Overrides:** `layers=`, `fisher=` (`"exact"`, `"mc"`, `"empirical"`),
   `mc_samples=`, `form=` (`"expand"`, the default, or `"reduce"`). Reduce is
   cheaper but cancels to zero when positions enter the output with opposite
@@ -48,12 +56,14 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   `hk.compute` (one batch, by hand) with `masks=`.
 - **Exact or Monte Carlo:** exact factors take one backward pass per output
   position and class (or entry of an event), and the default switches to
-  Monte Carlo above `hk.EXACT_MAX_PASSES` (64). Both target the same matrix.
+  Monte Carlo above `hk.EXACT_MAX_PASSES` (64), counted on the first batch.
+  Both target the same matrix.
   `hk.compute` with factors grouped `"columns"` gives Curvlinops' exact KFAC,
   which differs when positions interact (attention).
 - **Uncovered:** layers without a rule (`nn.Embedding`, norms,
-  `nn.MultiheadAttention`, GPT-2's `Conv1D`), frozen layers, tied weights and
-  layers that run more than once. Trainable ones are reported, never dropped
+  `nn.MultiheadAttention`, GPT-2's `Conv1D`), frozen layers, tied weights,
+  layers that run more than once and layers the output doesn't depend on (an
+  auxiliary head). Trainable ones are reported, never dropped
   silently. A `LayerRule` passed through `rules=` covers a new layer type.
 - The docs' "Use cases" pages (classifier, encoder with LoRA, LLM,
   segmentation, diffusion, reward model) show each case end to end.
@@ -121,7 +131,11 @@ make docs-pages  # Cloudflare's build: frozen outputs only, no torch, own .venv-
   library never divides by it.
 - **Masks and weights.** A weight `k` equals the example repeated `k` times. A
   masked position contributes nothing to any factor, to `T_n`, or to
-  `total_weight`; an example with no unmasked position does not count.
+  `total_weight`; an example with no unmasked position does not count. Masks
+  derived from the output mask (void labels) touch only KFAC's `A`, `T_n` and
+  the example count, never the output gradients `d`: a position without a
+  loss can still feed the kept outputs. Explicit `masks` and `position_mask`
+  delete positions, `d` included.
 - **Errors name what is wrong.** Raise a `HessiankitError` subclass that says
   which layer, shape or option failed.
 - **Typing.** `ty` must be clean on `src`. Public names are typed; prefer
