@@ -345,6 +345,11 @@ def make_plan(
     for name in chosen:
         sub = modules[name]
         rule = rules[type(sub)]
+        ran = run.counts.get(id(sub), 0)
+
+        if ran != 1:
+            raise CaptureError(f"{name} ran {ran} times in the forward pass; it must run once")
+
         x = rule.inputs(sub, run.inputs[id(sub)])
         weight = sub.get_parameter("weight")
         bias = dict(sub.named_parameters(recurse=False)).get("bias")

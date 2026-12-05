@@ -322,3 +322,12 @@ def test_public_names():
         assert name in hk.__all__
 
     assert hk.__all__ == sorted(hk.__all__)
+
+
+def test_explicit_layer_that_runs_other_than_once_is_refused():
+    model = Twice().double()
+    batch = (torch.randn(3, 4, dtype=torch.float64), torch.tensor([0, 1, 2]))
+
+    for name, count in (("unused", 0), ("fc", 2)):
+        with pytest.raises(hk.CaptureError, match=f"{name} ran {count} times"):
+            hk.plan(model, batch, hk.Categorical(), layers=[name])
