@@ -69,6 +69,24 @@ def _unpack(batch: Any, i: int) -> tuple[Any, Tensor | None, Tensor | None]:
     return batch[0], batch[1], batch[2] if len(batch) == 3 else None
 
 
+def _no_layer_hint(reasons: Iterable[str]) -> str:
+    """What to do when the default takes no layer, from the reasons it left them out."""
+
+    reasons = list(reasons)
+    hints = []
+
+    if any(r.startswith("ran ") for r in reasons):
+        hints.append(
+            "A layer must run once per forward: call the model once per batch, with the two "
+            "sides of a pair as positions [N, 2, ...], say"
+        )
+
+    if any(r.startswith("no rule") for r in reasons):
+        hints.append("Pass rules= with a LayerRule for the missing layer types")
+
+    return ". ".join(hints) or "Pass layers=... with layers that have a rule"
+
+
 def _front(
     method: Method,
     model: nn.Module,
@@ -115,7 +133,7 @@ def _front(
     if not plan.layers:
         raise FactorError(
             "no layer to compute for; every trainable parameter is uncovered: "
-            f"{dict(plan.uncovered)}. Pass layers=..., or rules= for the missing layer types"
+            f"{dict(plan.uncovered)}. {_no_layer_hint(plan.uncovered.values())}"
         )
 
     grouping = "columns" if method == "kfac" else "full"

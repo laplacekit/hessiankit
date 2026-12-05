@@ -230,6 +230,28 @@ def test_errors_say_what_to_pass():
         hk.kfac(case.model, case.batches, case.likelihood, position_mask=lambda x: x[:, 0])
 
 
+def test_no_layer_error_hints_by_reason():
+    torch.manual_seed(0)
+    scorer = nn.Sequential(nn.Linear(6, 8), nn.Tanh(), nn.Linear(8, 1)).to(DT)
+    batch = (torch.randn(4, 2, 6, dtype=DT), torch.randint(0, 2, (4, 1)).to(DT))
+
+    def twice(m, x):
+        return m(x[:, 0]) - m(x[:, 1])
+
+    with pytest.raises(hk.FactorError, match="ran 2 times") as error:
+        hk.kfac(scorer, [batch], hk.Bernoulli(), forward=twice)
+
+    assert "once per forward" in str(error.value)
+    assert "layers=" not in str(error.value)
+
+    norm = nn.Sequential(nn.LayerNorm(6)).to(DT)
+
+    with pytest.raises(hk.FactorError, match="no rule for LayerNorm") as error:
+        hk.kfac(norm, [(batch[0][:, 0], None)], hk.Gaussian())
+
+    assert "rules=" in str(error.value)
+
+
 def test_model_is_untouched_and_create_graph_passes_through():
     case = use_cases.cnn()
     model = case.model.train()
