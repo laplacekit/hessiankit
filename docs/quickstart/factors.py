@@ -96,6 +96,7 @@ print(g_outer[0])
 # With `grouping="full"` (the default) every token and class gets its own factor, so there are $T \times C$ of them, each nonzero at one token only.
 # `grouping="columns"` sums each class's factor over the tokens, which leaves $C$ factors.
 # That is cheaper, and it is what Curvlinops does for KFAC, but it is exact only when the tokens don't interact in the model.
+# The reductions handle padding tokens and void pixels; the "Masks and weights" page (coming later) shows how.
 
 # %%
 seq = torch.randn(4, 3, 10, dtype=torch.float64)  # [N, C, T]
@@ -103,17 +104,6 @@ seq = torch.randn(4, 3, 10, dtype=torch.float64)  # [N, C, T]
 full = hk.categorical(seq, kind="exact", class_dim=1)
 cols = hk.categorical(seq, kind="exact", class_dim=1, grouping="columns")
 print(full.num, cols.num)
-
-# %% [markdown]
-# Padding tokens should not count.
-# `masked` multiplies every factor by a mask that broadcasts to the output's shape, so here the mask keeps a size-one class axis:
-
-# %%
-lengths = torch.tensor([10, 7, 4, 9])
-keep = torch.arange(10) < lengths[:, None]  # [N, T]
-
-masked = full.masked(keep[:, None, :])  # [N, 1, T]
-print(masked.vectors[:, 2, :, 4:].abs().max())  # example 2 ends after 4 tokens
 
 # %% [markdown]
 # ## Your own likelihood

@@ -69,18 +69,28 @@ class OutputFactors:
         return self.vectors.shape[0]
 
     def masked(self, mask: Tensor) -> "OutputFactors":
-        """Multiply every factor by `mask`.
+        """Zero the factors where `mask` is False.
+
+        This zeroes output-side factors only. It is not the padding mask of the reductions:
+        a masked position still counts toward the number of positions and the total
+        weight. Padding and void outputs go to `compute(masks=..., output_mask=...)`.
 
         Args:
-            mask: Boolean or float, broadcastable to `[N, *output_shape]`. Zeros drop those
-                outputs from the Hessian; floats scale the factors.
+            mask: Boolean, broadcastable to `[N, *output_shape]`.
 
         Returns:
             New factors with the same signs.
 
         Raises:
-            FactorError: The mask does not broadcast to `[N, *output_shape]`.
+            FactorError: The mask is not boolean or does not broadcast to
+                `[N, *output_shape]`.
         """
+
+        if mask.dtype != torch.bool:
+            raise FactorError(
+                f"mask must be boolean; got dtype {mask.dtype}. A float mask would scale each "
+                "outer product by its square; per-example weights belong to the reductions"
+            )
 
         target = self.vectors.shape[1:]
 
@@ -190,11 +200,17 @@ def categorical(
 
     Raises:
         ValueError: Unknown `kind` or `grouping`, or `mc_samples < 1`.
-        FactorError: `f` has no output axis, `class_dim` is the batch axis, or the targets
-            are missing, of the wrong shape or type, or out of range.
+        FactorError: `f` has no output axis, `class_dim` is out of range or the batch axis,
+            or the targets are missing, of the wrong shape or type, or out of range.
     """
 
     _check_options(f, kind, grouping, mc_samples)
+    if not -f.ndim <= class_dim < f.ndim:
+        raise FactorError(
+            f"class_dim {class_dim} is out of range for f of shape {tuple(f.shape)} "
+            f"(valid: {-f.ndim} to {f.ndim - 1})"
+        )
+
     cd = class_dim % f.ndim
 
     if cd == 0:

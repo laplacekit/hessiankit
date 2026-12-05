@@ -15,7 +15,9 @@ def nll(kind_name: str, f: Tensor, **kw) -> Tensor:
     targets = kw.get("targets")
 
     if kind_name == "categorical":
-        class_dim = kw.get("class_dim", -1) % f.ndim
+        class_dim = kw.get("class_dim", -1)
+        assert -f.ndim <= class_dim < f.ndim, class_dim
+        class_dim %= f.ndim
         logp = f.log_softmax(class_dim)
 
         if targets is None:

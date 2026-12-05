@@ -230,16 +230,24 @@ def test_masked_zeroes_positions():
     torch.testing.assert_close(h, ref * keep[:, None, :, None, None] * keep[:, None, None, None])
 
 
-def test_masked_float_and_signs():
+def test_masked_keeps_signs():
     torch.manual_seed(0)
     a = torch.randn(2, 3, 3, dtype=DT)
     fac = hk.from_dense(a + a.mT, (3,))
-    w = torch.tensor([0.0, 0.5, 1.0], dtype=DT)
+    keep = torch.tensor([True, False, True])
 
-    out = fac.masked(w)
+    out = fac.masked(keep)
 
-    torch.testing.assert_close(out.vectors, fac.vectors * w)
+    torch.testing.assert_close(out.vectors, fac.vectors * keep)
     assert out.signs is fac.signs
+
+
+@pytest.mark.parametrize("dtype", [torch.float64, torch.float32, torch.long])
+def test_masked_non_boolean_raises(dtype):
+    fac = hk.categorical(torch.randn(4, 3, dtype=DT), kind="exact")
+
+    with pytest.raises(hk.FactorError, match="boolean"):
+        fac.masked(torch.ones(4, 1, dtype=dtype))
 
 
 def test_masked_bad_shape_raises():
@@ -283,6 +291,20 @@ def test_categorical_bad_targets_raise():
 
     with pytest.raises(hk.FactorError, match="range"):
         hk.categorical(f, kind="empirical", targets=torch.tensor([0, 1, 2, 3]))
+
+
+@pytest.mark.parametrize("class_dim", [3, 5, -4, -6])
+def test_categorical_out_of_range_class_dim_raises(class_dim):
+    f = torch.randn(4, 3, 6, dtype=DT)
+
+    with pytest.raises(hk.FactorError, match="class_dim"):
+        hk.categorical(f, kind="exact", class_dim=class_dim)
+
+
+@pytest.mark.parametrize("class_dim", [0, -3])
+def test_categorical_batch_class_dim_raises(class_dim):
+    with pytest.raises(hk.FactorError, match="batch axis"):
+        hk.categorical(torch.randn(4, 3, 6, dtype=DT), kind="exact", class_dim=class_dim)
 
 
 def test_gaussian_bad_sigma_raises():
