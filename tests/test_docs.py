@@ -1,3 +1,4 @@
+import importlib.util
 import pathlib
 import re
 import subprocess
@@ -74,7 +75,13 @@ def test_navbar_pages_exist():
     navbar = config()["website"]["navbar"]
     pages = [href for href in hrefs(navbar["left"] + navbar["right"]) if local(href)]
 
-    assert [item["text"] for item in navbar["left"]] == ["Home", "Quickstart", "Why", "Reference"]
+    assert [item["text"] for item in navbar["left"]] == [
+        "Home",
+        "Quickstart",
+        "Use cases",
+        "Why",
+        "Reference",
+    ]
     assert [href for href in pages if not (DOCS / href).is_file()] == []
 
 
@@ -87,8 +94,23 @@ def test_quickstart_pages_in_sidebar_and_rendered():
     assert "quickstart/*.py" in config()["project"]["render"]
 
 
-@pytest.mark.parametrize("page", sorted((DOCS / "quickstart").glob("*.py")), ids=lambda p: p.name)
-def test_quickstart_front_matter(page):
+USE_CASES = ["classifier", "encoder", "llm", "segmentation", "diffusion", "reward"]
+
+
+def test_use_case_pages_in_their_sidebar_and_rendered():
+    sidebars = {s["id"]: s for s in config()["website"]["sidebar"]}
+    pages = hrefs(sidebars["use-cases"]["contents"])
+
+    assert pages == [f"use_cases/{name}.py" for name in USE_CASES]
+    assert {p.stem for p in (DOCS / "use_cases").glob("*.py")} == set(USE_CASES)
+    assert "use_cases/*.py" in config()["project"]["render"]
+
+
+PAGES = sorted([*(DOCS / "quickstart").glob("*.py"), *(DOCS / "use_cases").glob("*.py")])
+
+
+@pytest.mark.parametrize("page", PAGES, ids=lambda p: f"{p.parent.name}/{p.name}")
+def test_page_front_matter(page):
     lines = page.read_text().splitlines()
 
     assert lines[:2] == ["# %% [markdown]", "# ---"]
@@ -111,3 +133,21 @@ def test_no_curvature_word():
 def test_no_home_paths():
     # The frozen outputs are committed too, so they must not carry a local path.
     assert [p for p in docs_files() if HOME_PATH.search(p.read_text())] == []
+
+
+def test_agents_md_leads_to_the_front_door():
+    text = (ROOT / "AGENTS.md").read_text()
+    section = text.split("## Using hessiankit", 1)[1].split("\n## ", 1)[0]
+
+    for name in ("hk.plan", "hk.kfac", "hk.diagonal", "uncovered", "forward=", "position_mask="):
+        assert name in section
+
+
+def test_llms_txt_starts_an_agent_at_the_front_door():
+    spec = importlib.util.spec_from_file_location("llms_txt", DOCS / "llms_txt.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    start = " ".join(module.START)
+
+    for name in ("hk.plan", "hk.kfac", "hk.diagonal", "Use cases"):
+        assert name in start

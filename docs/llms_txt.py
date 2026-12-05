@@ -18,6 +18,14 @@ import yaml
 DOCS = Path(__file__).parent
 ROOT = DOCS.parent
 
+# Where a coding agent should start, under the description.
+START = [
+    "Start with Basics: `print(hk.plan(model, batch, likelihood))` shows what",
+    "`hk.kfac(model, batches, likelihood)` or `hk.diagonal(...)` will compute,",
+    "and why. Use cases has one page per kind of model (classifier, encoder",
+    "with LoRA, LLM, segmentation, diffusion, reward model).",
+]
+
 
 def quarto_titles(site: Path) -> dict[str, str]:
     """Page titles from Quarto's own `llms.txt`, keyed by URL."""
@@ -34,7 +42,7 @@ def build(config: dict, reference: dict, site: Path, description: str) -> str:
 
     base = config["website"]["site-url"].rstrip("/")
     titles = quarto_titles(site)
-    lines = ["# hessiankit", "", f"> {description}", ""]
+    lines = ["# hessiankit", "", f"> {description}", "", *START, ""]
 
     def link(href: str, text: str | None, sidebar_title: str) -> str:
         page = Path(href).with_suffix(".llms.md").as_posix()

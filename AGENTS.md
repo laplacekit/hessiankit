@@ -15,6 +15,43 @@ outputs and many outputs; differentiable when asked. The user is anyone
 fitting a Laplace approximation in PyTorch, laplacekit among them, and the
 library never imports laplacekit.
 
+## Using hessiankit
+
+One call per approximation, over an iterable of `(inputs, targets)` batches:
+
+```python
+import hessiankit as hk
+
+likelihood = hk.Categorical()  # or Bernoulli, Gaussian, FromHessian
+print(hk.plan(model, batches[0], likelihood))  # first: what the call will do
+result = hk.kfac(model, batches, likelihood)  # or hk.diagonal(...)
+kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
+```
+
+- **Print `hk.plan` first.** It runs one forward pass and lists the layers,
+  every trainable parameter left out (`uncovered`, with the reason), the
+  Fisher, the KFAC form and the mask of each layer. It computes no Hessian.
+- **Pick the likelihood from the loss.** Cross-entropy: `hk.Categorical`, with
+  `class_dim=1` for `[N, C, H, W]` logits and `ignore_index` for void labels
+  (`-100` tokens, `255` pixels). Binary: `hk.Bernoulli`. Squared error:
+  `hk.Gaussian(sigma, event_dim)`. Anything else: `hk.FromHessian`.
+- **Hugging Face models** take `forward=lambda m, x: m(**x).logits` (the
+  call must return one tensor, batch first), and padded batches take
+  `position_mask=lambda x: x["attention_mask"]`. For a causal LM, shift the
+  labels (label `t` is token `t + 1`), not the logits, so the output keeps one
+  position per token and the `-100` labels mask the layers too.
+- **Overrides:** `layers=`, `fisher=` (`"exact"`, `"mc"`, `"empirical"`),
+  `mc_samples=`, `form=` (`"expand"`, `"reduce"`). Pass `form="expand"` for
+  a reward model that scores both answers of a pair as positions: the default
+  reduce form cancels them, and the head's `G` is zero. For a finer mask per
+  layer, call `hk.compute` (one batch, by hand) with `masks=`.
+- **Uncovered:** layers without a rule (`nn.Embedding`, norms,
+  `nn.MultiheadAttention`, GPT-2's `Conv1D`), frozen layers, tied weights and
+  layers that run more than once. Trainable ones are reported, never dropped
+  silently. A `LayerRule` passed through `rules=` covers a new layer type.
+- The docs' "Use cases" pages (classifier, encoder with LoRA, LLM,
+  segmentation, diffusion, reward model) show each case end to end.
+
 ## Where things are
 
 - The design, the plan and the execution ledger live outside this repo, in the
@@ -36,11 +73,13 @@ library never imports laplacekit.
   reference.
 - `bench/`: benchmarks, not in CI. `bench/diag_mnist.py --data <MNIST root>`
   times the diagonal and KFAC on laplacekit #17's MLP.
-- `docs/`: Quarto site. `docs/quickstart/*.py` are percent-format scripts
-  that execute when the docs render. Commit `docs/_freeze/` with every docs
-  change. A new page goes into `project: render` and its sidebar in
-  `docs/_quarto.yml`; a new module gets its own section under `quartodoc`.
-  `tests/test_docs.py` checks the sidebar links and front matter.
+- `docs/`: Quarto site. `docs/quickstart/*.py` and `docs/use_cases/*.py` are
+  percent-format scripts that execute when the docs render; the use-case
+  pages build tiny random Hugging Face models (`transformers`, `peft`, in the
+  docs group). Commit `docs/_freeze/` with every docs change. A new page goes
+  into `project: render` and its sidebar in `docs/_quarto.yml`; a new module
+  gets its own section under `quartodoc`. `tests/test_docs.py` checks the
+  sidebar links and front matter.
 
 ## Commands
 

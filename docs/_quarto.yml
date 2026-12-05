@@ -7,6 +7,7 @@ project:
     - why.qmd
     - conventions.qmd
     - quickstart/*.py
+    - use_cases/*.py
     - reference/*.qmd
   # Re-highlight the code blocks with Shiki (`npm ci --prefix docs` first).
   post-render: node shiki/highlight.mjs
@@ -37,6 +38,8 @@ website:
         href: index.qmd
       - text: Quickstart
         href: quickstart/basics.py
+      - text: Use cases
+        href: use_cases/classifier.py
       - text: Why
         href: why.qmd
       - text: Reference
@@ -79,6 +82,23 @@ website:
         # The formulas of every page, the diagonal's and KFAC's alike.
         - text: Conventions
           href: conventions.qmd
+    # One page per use case of laplacekit, on tiny random models.
+    - id: use-cases
+      title: Use cases
+      style: floating
+      contents:
+        - text: Classifiers
+          href: use_cases/classifier.py
+        - text: Encoders with LoRA
+          href: use_cases/encoder.py
+        - text: LLMs
+          href: use_cases/llm.py
+        - text: Segmentation
+          href: use_cases/segmentation.py
+        - text: Diffusion models
+          href: use_cases/diffusion.py
+        - text: Reward models
+          href: use_cases/reward.py
 
 metadata-files:
   - reference/_sidebar.yml

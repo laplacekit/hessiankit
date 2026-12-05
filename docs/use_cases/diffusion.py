@@ -1,0 +1,91 @@
+# %% [markdown]
+# ---
+# title: Diffusion models
+# jupyter: python3
+# ---
+#
+# **laplacekit** puts a Laplace approximation on a diffusion model's denoiser and carries a variance for every pixel through the sampling loop.
+# The denoiser predicts the noise in a noisy image, with a squared-error loss, so its likelihood is a Gaussian over the channels of every pixel.
+
+# %%
+import torch
+import torch.nn.functional as F
+from torch import nn
+
+import hessiankit as hk
+
+torch.manual_seed(0)
+
+
+class Denoiser(nn.Module):
+    """Predicts the noise in x_t [N, 1, 16, 16] at time t [N]."""
+
+    def __init__(self, width=16):
+        super().__init__()
+        self.time = nn.Linear(1, width)
+        self.inp = nn.Conv2d(1, width, 3, padding=1)
+        self.mid = nn.Conv2d(width, width, 3, padding=1)
+        self.out = nn.Conv2d(width, 1, 3, padding=1)
+
+    def forward(self, x, t):
+        h = F.silu(self.inp(x) + self.time(t[:, None])[:, :, None, None])
+        return self.out(F.silu(self.mid(h)))
+
+
+model = Denoiser().eval()
+alpha_bar = torch.linspace(0.999, 0.01, 1000)
+
+
+def batch(n=16):
+    """Noisy images at random times, and the noise to predict."""
+
+    x0 = torch.rand(n, 1, 16, 16)
+    t = torch.randint(0, 1000, (n,))
+    a = alpha_bar[t][:, None, None, None]
+    noise = torch.randn_like(x0)
+    x_t = a.sqrt() * x0 + (1 - a).sqrt() * noise
+    return {"x": x_t, "t": t / 1000}, noise
+
+
+batches = [batch() for _ in range(4)]
+likelihood = hk.Gaussian(sigma=1.0, event_dim=1)
+forward = lambda m, x: m(x["x"], x["t"])  # noqa: E731
+
+print(hk.plan(model, batches[0], likelihood, forward=forward))
+
+# %% [markdown]
+# `event_dim=1` says the channels of a pixel form one event, so the output has 256 positions per image and KFAC takes its expand form.
+# One channel means one backward pass per batch, and the Fisher is exact.
+# The time embedding sees one position per image while the convolutions see 256; each layer gets the positions it has.
+
+# %%
+kron = hk.kfac(model, batches, likelihood, forward=forward)
+diag = hk.diagonal(model, batches, likelihood, forward=forward)
+
+print(kron.kron["out"].a.shape, kron.kron["out"].g.shape)
+
+# %% [markdown]
+# A check: the diagonal of KFAC's $(G \otimes A) / W$ should follow the exact diagonal.
+# For the middle convolution:
+
+# %%
+k = kron.kron["mid"]
+kfac_diag = torch.outer(k.g.diagonal(), k.a.diagonal()) / k.total_weight
+exact = diag.diagonal["mid"]
+exact = torch.cat([exact.weight.flatten(1), exact.bias[:, None]], dim=1)
+
+print(torch.corrcoef(torch.stack([kfac_diag.flatten(), exact.flatten()]))[0, 1])
+
+# %% [markdown]
+# The two agree closely, entry by entry.
+#
+# ::: {.callout-note collapse="true" title="The math"}
+# With the loss $\frac{1}{2 \sigma^2} \lVert \epsilon - \hat\epsilon_\theta(x_t, t) \rVert^2$ per image, the Hessian in the output is $I / \sigma^2$, so the GGN is $\sigma^{-2} \sum_n J_n^\top J_n$.
+# The usual DDPM loss $\lVert \epsilon - \hat\epsilon \rVert^2$ is that with $\sigma^2 = 1/2$.
+# :::
+#
+# ## When to override
+#
+# - A different $\sigma$ or a loss weight per time step: `sigma=` takes a tensor that broadcasts against the output, and a batch can carry per-example weights as its third entry.
+# - A Hugging Face `diffusers` UNet returns an object: `forward=lambda m, x: m(x["x"], x["t"]).sample`. Its convolutions and `nn.Linear` layers have rules; its norms don't, and `plan` lists them under `uncovered`.
+# - Last-layer Laplace, as in **laplacekit**'s diffusion page: `layers=["out"]`.

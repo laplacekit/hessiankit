@@ -54,11 +54,12 @@ docs-full:
 	$(MAKE) docs
 
 # Cloudflare's build (`make docs-pages`, then `npx wrangler deploy`). The pages render from
-# docs/_freeze/, so nothing executes and only the docs group is installed, without torch.
+# docs/_freeze/, so nothing executes and only the docs group is installed. It skips torch,
+# which peft (for the use-case pages) pulls in: over a gigabyte that nothing here imports.
 # It gets its own venv, so a local run leaves .venv alone.
 docs-pages: export UV_PROJECT_ENVIRONMENT = $(CURDIR)/.venv-docs
 docs-pages:
-	uv sync --only-group docs --no-install-project
+	uv sync --only-group docs --no-install-project --no-install-package torch
 	PYTHONPATH=src $(MAKE) docs UV="uv run --no-sync" QUARTO_PYTHON=$(CURDIR)/.venv-docs/bin/python
 
 # Live preview with reload, at http://localhost:$(PORT).
