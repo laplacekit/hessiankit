@@ -302,14 +302,6 @@ def test_layer_without_bias():
     torch.testing.assert_close(result.diagonal["0"].weight, dense["0.weight"], rtol=1e-10, atol=0)
 
 
-def test_create_graph_not_yet_implemented():
-    net = make("mlp")
-    factors, _ = exact("categorical")
-
-    with pytest.raises(NotImplementedError):
-        hk.compute(net.model, None, net.x, factors, layers=["0"], diagonal=True, create_graph=True)
-
-
 def test_nothing_requested():
     net = make("mlp")
     factors, _ = exact("categorical")

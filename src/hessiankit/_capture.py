@@ -84,13 +84,20 @@ def resolve(
 
 
 def parameters(
-    module: nn.Module, params: Mapping[str, Tensor] | None, layers: Sequence[Layer]
+    module: nn.Module,
+    params: Mapping[str, Tensor] | None,
+    layers: Sequence[Layer],
+    keep_graph: bool = False,
 ) -> tuple[dict[str, Tensor], dict[str, Tensor]]:
     """Every parameter and buffer for the call, and the requested parameters as copies.
 
     Names that share one parameter in the module (tied weights) get one tensor: the first
     override among them, else the module's own. Buffers are detached clones, shared the same
     way, so a forward that updates them (BatchNorm in train mode) leaves the module alone.
+
+    The parameters are detached, and the requested ones made to require grad. With
+    `keep_graph`, a parameter that requires grad is used as it is, so what the call computes
+    stays differentiable in it.
     """
 
     live = dict(module.named_parameters(remove_duplicate=False))
@@ -106,10 +113,13 @@ def parameters(
 
     for names in _aliases(live).values():
         given = [params[n] for n in names if n in params]
-        value = (given[0] if given else live[names[0]]).detach()
+        value = given[0] if given else live[names[0]]
 
-        if wanted & set(names):
-            value = value.requires_grad_(True)
+        if not (keep_graph and value.requires_grad):
+            value = value.detach()
+
+            if wanted & set(names):
+                value = value.requires_grad_(True)
 
         for n in names:
             call[n] = value
@@ -143,14 +153,19 @@ def forward(
     params: Mapping[str, Tensor],
     inputs: Any,
     layers: Sequence[Layer],
+    keep_graph: bool = False,
 ) -> Forward:
     """Run `call` once with forward hooks on the requested layers.
 
     Each hook saves the layer's input and registers a tensor hook on its output, which
     records the gradient there in every later backward pass. A tensor hook gives the
     gradient of the output as the layer returned it, also when a later op changes it in
-    place. The forward hooks are removed before this returns or raises.
+    place. The forward hooks are removed before this returns or raises. Inputs and
+    gradients are saved detached, unless `keep_graph`.
     """
+
+    def keep(t: Tensor) -> Tensor:
+        return t if keep_graph else t.detach()
 
     calls = {layer.name: 0 for layer in layers}
     saved: dict[str, Tensor] = {}
@@ -170,10 +185,10 @@ def forward(
             if not isinstance(out, Tensor):
                 raise CaptureError(f"{name}: returned {type(out).__name__}, not a Tensor")
 
-            saved[name] = args[0].detach()
+            saved[name] = keep(args[0])
 
             if out.requires_grad:
-                out.register_hook(lambda g: grads.__setitem__(name, g.detach()))
+                out.register_hook(lambda g: grads.__setitem__(name, keep(g)))
 
         return hook
 
@@ -200,12 +215,18 @@ def forward(
 
 
 def backward(
-    run: Forward, vector: Tensor, copies: Mapping[str, Tensor], layers: Sequence[Layer], last: bool
+    run: Forward,
+    vector: Tensor,
+    copies: Mapping[str, Tensor],
+    layers: Sequence[Layer],
+    last: bool,
+    create_graph: bool = False,
 ) -> dict[str, Tensor | None]:
     """Backpropagate one output factor; return autograd's gradient of each requested parameter.
 
     The tensor hooks fill `run.grads` with each layer's output gradient. A layer whose hook
-    did not fire is not reached by the output.
+    did not fire is not reached by the output. With `create_graph`, the backward pass is
+    recorded, so the gradients are differentiable, and the graph is kept for the next pass.
     """
 
     unreached = [layer.name for layer in layers]
@@ -217,7 +238,8 @@ def backward(
             run.output,
             [copies[n] for n in names],
             grad_outputs=vector,
-            retain_graph=not last,
+            retain_graph=create_graph or not last,
+            create_graph=create_graph,
             allow_unused=True,
         )
         unreached = [layer.name for layer in layers if layer.name not in run.grads]
@@ -241,6 +263,7 @@ def check_reuse(
         doesn't reach the layer) the check says nothing, and the caller tries the next factor.
     """
 
+    d, x = d.detach(), x.detach()
     n, t, groups, d_in = x.shape
     d_out = d.shape[-1]
     rebuilt = torch.einsum("ntgo,ntgi->goi", d.reshape(n, t, groups, -1), x)
@@ -257,7 +280,7 @@ def check_reuse(
         if theirs is None:
             raise FunctionalReuseError(f"{full} has no gradient though {layer.name} ran")
 
-        theirs = theirs.reshape(mine.shape).to(mine.dtype)
+        theirs = theirs.detach().reshape(mine.shape).to(mine.dtype)
         scale = torch.maximum(mine.norm(), theirs.norm())
         seen = seen or bool(scale > 0)
 

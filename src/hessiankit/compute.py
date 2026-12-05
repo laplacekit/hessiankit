@@ -64,7 +64,8 @@ def compute(
     Results are sums; divide by `total_weight` for the per-example average. Masks and
     weights follow two rules: a weight `k` is the example repeated `k` times, and a masked
     position contributes nothing, to the sums, to `T_n` or to `total_weight` (an example with
-    no unmasked position does not count). Works under `torch.no_grad()` too.
+    no unmasked position does not count). Works under `torch.no_grad()` too, also with
+    `create_graph`.
 
     Args:
         module: The model. It is never changed, buffers included, and needs no
@@ -98,7 +99,10 @@ def compute(
         check_reuse: Check, for each layer on the first output factor that reaches it, that
             its autograd gradient equals the one rebuilt from its input and output gradient.
             This catches a parameter used outside its layer's call.
-        create_graph: Not available yet.
+        create_graph: Make the results differentiable in the parameters: in `params`, or
+            in the module's own when `params` is `None`, for every parameter that requires
+            grad. The output factors are taken as constants, as are `weights`, `masks` and
+            `output_mask`. Without it, the results carry no graph.
         chunk_bytes: Upper bound on the bytes of per-example gradients held at once, for
             the diagonal of layers with several positions per example.
 
@@ -119,13 +123,9 @@ def compute(
             shape or values, or names a layer not requested; or `output_mask` is given and
             a layer with neither `T = P` nor `T = 1` has no entry in `masks`. All before any
             backward pass.
-        NotImplementedError: `create_graph` is set.
         ValueError: Nothing is requested, a layer is listed twice, `params` has a name
             the module doesn't have, or `chunk_bytes` is below 1.
     """
-
-    if create_graph:
-        raise NotImplementedError("compute(create_graph=...) is not available yet")
 
     if not diagonal and kfac is None:
         raise ValueError("nothing to compute; pass diagonal=True or kfac=...")
@@ -134,13 +134,13 @@ def compute(
         raise ValueError(f"chunk_bytes must be at least 1; got {chunk_bytes}")
 
     found = resolve(module, layers, rules)
-    call_params, copies = parameters(module, params, found)
+    call_params, copies = parameters(module, params, found, create_graph)
 
     def default_call(p: Mapping[str, Tensor], x: Any) -> Tensor:
         return functional_call(module, dict(p), (x,))
 
     with torch.enable_grad():
-        run = forward(module, call or default_call, call_params, inputs, found)
+        run = forward(module, call or default_call, call_params, inputs, found, create_graph)
         f = run.output
         n = f.shape[0] if f.ndim else 0
 
@@ -198,7 +198,8 @@ def compute(
         tol = 1e-8 if f.dtype == torch.float64 else 1e-3
 
         for e in range(fac.num):
-            grads = backward(run, fac.vectors[e].to(f.dtype), copies, found, e == fac.num - 1)
+            vector = fac.vectors[e].to(f.dtype)
+            grads = backward(run, vector, copies, found, e == fac.num - 1, create_graph)
             s = torch.ones(n, dtype=dt, device=f.device)
 
             if fac.signs is not None:

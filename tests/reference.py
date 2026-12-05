@@ -76,19 +76,20 @@ def outer_sum(fac) -> Tensor:
     return torch.einsum("en,enk,enl->nkl", signs.to(v.dtype), v, v)
 
 
-def dense_ggn(module, params, x: Tensor, hessian) -> dict[str, Tensor]:
+def dense_ggn(module, params, x: Tensor, hessian, keep_graph: bool = False) -> dict[str, Tensor]:
     """Diagonal of `sum_n J_n^T H_n J_n` for every parameter, from per-example Jacobians.
 
     `J_n` is `torch.func.jacrev` of `functional_call` on example `n` alone. `hessian` is
     either the per-example output Hessians `[N, K, K]` or output factors, whose signed outer
     products give them. `params` (full names) override the module's own; `None` uses them.
+    With `keep_graph`, `params` are not detached, so the result is differentiable in them.
     """
 
     if not isinstance(hessian, Tensor):
         hessian = outer_sum(hessian)
 
     theta = {k: v.detach() for k, v in module.named_parameters()}
-    theta.update({k: v.detach() for k, v in (params or {}).items()})
+    theta.update({k: v if keep_graph else v.detach() for k, v in (params or {}).items()})
 
     def output(p: dict, xi: Tensor) -> Tensor:
         return torch.func.functional_call(module, p, (xi.unsqueeze(0),))[0].reshape(-1)
