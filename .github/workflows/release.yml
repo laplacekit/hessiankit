@@ -1,0 +1,91 @@
+name: release
+# A published GitHub release tagged `hessiankit-<version>`, such as `hessiankit-0.1.0`, builds,
+# smoke-tests and publishes hessiankit. The tag's version must equal pyproject.toml's. A
+# manual run builds and smoke-tests, and publishes nothing.
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.target.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+      # The version in pyproject.toml; on a release, the tag must name it.
+      - id: target
+        env:
+          TAG: ${{ github.event.release.tag_name }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' pyproject.toml)
+          if [ "$GITHUB_EVENT_NAME" = release ] && [ "$TAG" != "hessiankit-$version" ]; then
+            echo "the tag $TAG doesn't match pyproject.toml's version: expected hessiankit-$version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          cat "$GITHUB_OUTPUT"
+      # One wheel and one sdist, without `tool.uv.sources`, as an install from PyPI resolves.
+      - run: uv build --no-sources --out-dir dist
+      # Uploaded before the smoke test, which runs code from PyPI: what publish gets is what
+      # `uv build` made.
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist
+          path: dist
+      # The wheel installs with its dependencies in a fresh venv, on the oldest and the newest
+      # Python hessiankit supports, with torch from its CPU index, and computes a diagonal.
+      # `uv build` made the wheel from the sdist, so this checks both.
+      - run: |
+          wheel=$(ls dist/*.whl)
+          oldest=$(sed -n 's/^requires-python = ">=\(.*\)"$/\1/p' pyproject.toml)
+          for python in "$oldest" 3.14; do
+            uv venv --python "$python" "smoke-$python"
+            uv pip install --python "smoke-$python" --torch-backend cpu "$wheel"
+            "smoke-$python/bin/python" - <<'PY'
+          import torch
+          from torch import nn
+
+          import hessiankit as hk
+
+          model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 3))
+          result = hk.compute(
+              model,
+              None,
+              torch.randn(16, 4),
+              lambda f: hk.categorical(f, kind="exact"),
+              layers=["0", "2"],
+              diagonal=True,
+          )
+          print(hk.__name__, result.diagonal["2"].total_weight)
+          assert result.diagonal["2"].total_weight == 16
+          PY
+          done
+
+  # Trusted publishing in the environment `pypi`: no token.
+  publish:
+    if: github.event_name == 'release'
+    needs: build
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: dist
+          path: dist
+      # Exactly hessiankit's wheel and sdist at the tag's version.
+      - env:
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          ls dist
+          test "$(ls dist | wc -l)" = 2
+          test -f "dist/hessiankit-$VERSION.tar.gz"
+          test -f "dist/hessiankit-$VERSION-py3-none-any.whl"
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist/
