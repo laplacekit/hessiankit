@@ -69,6 +69,12 @@ class Likelihood(Protocol):
 def _axis(f: Tensor, dim: int, name: str) -> int:
     """`dim` as a non-negative axis of `f`, not the batch axis."""
 
+    if f.ndim == 1:
+        raise FactorError(
+            f"f of shape {tuple(f.shape)} has only the batch axis, so it has no {name} axis; "
+            f"return [N, 1] from the model (f.unsqueeze(-1)), one output per example"
+        )
+
     if not -f.ndim <= dim < f.ndim:
         raise FactorError(
             f"{name} {dim} is out of range for f of shape {tuple(f.shape)} "
@@ -446,8 +452,12 @@ class FromHessian:
                 `2 K` when some eigenvalue is negative.
 
         Raises:
+            ValueError: Unknown `grouping`.
             FactorError: `fisher` is not `"exact"`, or the Hessian has the wrong shape.
         """
+
+        if grouping not in get_args(Grouping):
+            raise ValueError(f"grouping must be one of {get_args(Grouping)}; got {grouping!r}")
 
         if fisher != "exact":
             raise FactorError(

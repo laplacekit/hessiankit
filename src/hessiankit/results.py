@@ -17,7 +17,10 @@ from hessiankit.errors import FactorError
 
 @dataclass(frozen=True)
 class LayerDiagonal:
-    """The exact GGN diagonal of one layer, summed over a batch.
+    """The GGN diagonal of one layer, summed over a batch: exact with exact factors.
+
+    With Monte Carlo factors it is an unbiased estimate of the Fisher's diagonal, and with
+    empirical factors the empirical Fisher's.
 
     Attributes:
         weight: `sum_n w_n sum_e s_ne (J_n^T v_ne)^2` for the weight, shaped like it.

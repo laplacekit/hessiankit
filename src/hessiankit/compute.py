@@ -1,7 +1,7 @@
 """`compute`: one forward, one backward pass per output factor, and the reductions."""
 
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import torch
 from torch import Tensor, nn
@@ -65,8 +65,10 @@ def compute(
     Results are sums; divide by `total_weight` for the per-example average. Masks and
     weights follow two rules: a weight `k` is the example repeated `k` times, and a masked
     position contributes nothing, to the sums, to `T_n` or to `total_weight` (an example with
-    no unmasked position does not count). Works under `torch.no_grad()` too, also with
-    `create_graph`.
+    no unmasked position does not count). A mask derived from `output_mask` is weaker: it
+    leaves output gradients alone (see `output_mask`). Works under `torch.no_grad()` too,
+    also with `create_graph`. The model runs in the mode it is in: call `module.eval()`
+    first, or batch statistics couple the examples and dropout makes the result random.
 
     Args:
         module: The model. It is never changed, buffers included, and needs no
@@ -87,18 +89,22 @@ def compute(
         kfac: Compute the KFAC factors, `"expand"` or `"reduce"`. Takes positive signs only.
         weights: Example weights `[N]`, not negative. `None` weighs every example 1.
         masks: Position masks by layer path, `[N, T]` of bool or 0 and 1 at the layer's
-            positions (1 keeps). A layer without an entry is unmasked, unless `output_mask`
-            is given.
+            positions (1 keeps). A masked position is deleted, as padding should be: it adds
+            nothing to the layer's sums and its output gradients are zeroed. A layer without
+            an entry is unmasked, unless `output_mask` is given.
         output_mask: Boolean mask over the output's positions, with one axis per output
             axis: the output's size on the batch and position axes and 1 on every event
             axis (`[N, 1, H, W]` for logits `[N, C, H, W]`, `[N, T, 1]` for `[N, T, C]`,
             `[N, 1]` for `[N, C]`). Its positions, `P` of them, are the axes after `N` in
             row-major order. It zeroes the output factors at masked positions. For a layer
-            with no entry in `masks` it is also the position mask when the layer has as many
-            positions as the output (`T = P`), its positions taken to be the output's in the
-            same row-major order, and it drops the examples with no unmasked position when
-            the layer has one. With a position axis of size 1 shapes can't tell it from an
-            event axis, so the mask must be 1 on every event axis.
+            with no entry in `masks` it also leaves the masked positions out of `A` and
+            `T_n` when the layer has as many positions as the output (`T = P`), its
+            positions taken to be the output's in the same row-major order, and it drops
+            the examples with no unmasked position when the layer has one. It never zeroes
+            a layer's output gradients: a position without a loss can still feed the kept
+            outputs (attention, a 3x3 convolution), so the diagonal is exact for the masked
+            loss and `G` is its KFAC. With a position axis of size 1 shapes can't tell it
+            from an event axis, so the mask must be 1 on every event axis.
         event_axes: The output's event axes, non-negative, as a likelihood's `event_axes`
             gives them. Given, `output_mask` must be size 1 exactly on these axes and of the
             output's size on the others, which are its positions; `()` makes every entry a
@@ -135,14 +141,15 @@ def compute(
             shape or values, or names a layer not requested; or `output_mask` is given and
             a layer with neither `T = P` nor `T = 1` has no entry in `masks`. All before any
             backward pass.
-        ValueError: Nothing is requested, a layer is listed twice, `params` has a name
-            the module doesn't have, or `chunk_bytes` is below 1.
+        ValueError: Nothing is requested, `kfac` is not `None`, `"expand"` or `"reduce"`, a
+            layer is listed twice, `params` has a name the module doesn't have, or
+            `chunk_bytes` is below 1.
     """
 
     def given(f: Tensor, positions: Mapping[str, int]) -> Masks:
-        return masks, output_mask, event_axes
+        return masks, output_mask, event_axes, None
 
-    return run(
+    return _run(
         module,
         params,
         inputs,
@@ -161,11 +168,20 @@ def compute(
     )
 
 
-Masks = tuple[Mapping[str, Tensor] | None, Tensor | None, tuple[int, ...] | None]
-"""`masks`, `output_mask` and `event_axes`, as `compute` takes them."""
+Masks = tuple[
+    Mapping[str, Tensor] | None,
+    Tensor | None,
+    tuple[int, ...] | None,
+    Mapping[str, Tensor] | None,
+]
+"""`masks`, `output_mask` and `event_axes`, as `compute` takes them, and masks that count.
+
+The last are bool `[N, T]` by layer, for KFAC's `A`, `T_n` and the example count only; they
+win over the others there and never zero output gradients.
+"""
 
 
-def run(
+def _run(
     module: nn.Module,
     params: Mapping[str, Tensor] | None,
     inputs: Any,
@@ -186,9 +202,13 @@ def run(
     """`compute`, with the masks built from the output and each layer's positions `T`.
 
     `masks_for(f, positions)` gets the output, detached, and `T` by layer path, and returns
-    what `compute` takes as `masks`, `output_mask` and `event_axes`. The front door uses it
-    to build masks that depend on the output's shape.
+    what `compute` takes as `masks`, `output_mask` and `event_axes`, and masks that only
+    count (see `Masks`). The front door uses it to build masks that depend on the output's
+    shape.
     """
+
+    if kfac is not None and (isinstance(kfac, bool) or kfac not in get_args(KFACType)):
+        raise ValueError(f"kfac must be None, 'expand' or 'reduce'; got {kfac!r}")
 
     if not diagonal and kfac is None:
         raise ValueError("nothing to compute; pass diagonal=True or kfac=...")
@@ -229,7 +249,7 @@ def run(
 
         # Masks and weights, then the factors: everything is checked before any backward.
         w = check_weights(weights, n, dt, f.device)
-        masks, output_mask, event_axes = masks_for(
+        masks, output_mask, event_axes, counting = masks_for(
             f.detach(), {name: x.shape[1] for name, x in xs.items()}
         )
         om, positions = (None, 0)
@@ -238,7 +258,7 @@ def run(
             om, positions = check_output_mask(output_mask, f, event_axes)
 
         shapes = {name: (n, x.shape[1]) for name, x in xs.items()}
-        ms = layer_masks(masks, om, positions, shapes, dt, f.device)
+        ms, deleted = layer_masks(masks, om, positions, shapes, dt, f.device, counting)
         counts = {name: counted(m, w) for name, m in ms.items()}
 
         fac = factors(f if create_graph else f.detach())
@@ -283,7 +303,9 @@ def run(
                 if name in unchecked and reuse_check(layer, d, x, grads, tol):
                     unchecked.discard(name)
 
-                d = d * ms[name].unsqueeze(-1)
+                if name in deleted:
+                    d = d * deleted[name].unsqueeze(-1)
+
                 wc = counts[name][1]
 
                 if diagonal:

@@ -308,8 +308,8 @@ def bernoulli(
 
     Raises:
         ValueError: Unknown `kind` or `grouping`, or `mc_samples < 1`.
-        FactorError: `f` has no output axis, or the targets are missing or of the wrong
-            shape.
+        FactorError: `f` has no output axis, or the targets are missing, of the wrong
+            shape, or outside `[0, 1]`.
     """
 
     _check_options(f, kind, grouping, mc_samples)
@@ -327,6 +327,14 @@ def bernoulli(
 
     else:
         y = _need_targets(targets, f.shape, "labels")
+
+        if y.numel() and not bool(((y >= 0) & (y <= 1)).all()):
+            raise FactorError(
+                f"targets must be labels in [0, 1] (soft labels are fine); got "
+                f"{y.min().item()}..{y.max().item()}. Void labels go to "
+                f"hk.Bernoulli(ignore_index=...)"
+            )
+
         v = (y.to(p.dtype) - p).unsqueeze(0)
 
     return OutputFactors(v)
@@ -406,7 +414,9 @@ def from_dense(hessian: Tensor, output_shape: tuple[int, ...]) -> OutputFactors:
     """Factors of any per-example output Hessian, through its eigendecomposition.
 
     With `H = Q diag(lambda) Q^T`, factor `e` is `sqrt(|lambda_e|) q_e` with sign
-    `sign(lambda_e)` (+1 for a zero eigenvalue), so indefinite Hessians work too.
+    `sign(lambda_e)`, so indefinite Hessians work too. An eigenvalue within
+    `eps * K * max|lambda|` of zero (`eps` of the dtype) counts as zero and gets sign +1,
+    so a PSD Hessian gives positive signs only.
 
     The factors keep the graph of `hessian`, through `torch.linalg.eigh`. Its gradient is
     not defined at repeated or zero eigenvalues; pass `hessian.detach()` when the factors
@@ -438,6 +448,9 @@ def from_dense(hessian: Tensor, output_shape: tuple[int, ...]) -> OutputFactors:
 
     lam, q = torch.linalg.eigh(h)
     v = (q * lam.abs().sqrt().unsqueeze(-2)).permute(2, 0, 1)
-    signs = torch.where(lam < 0, -1.0, 1.0).to(h.dtype).T
+
+    # Rounding leaves a zero eigenvalue of a PSD Hessian at -1e-17, say: that is a zero.
+    tol = torch.finfo(lam.dtype).eps * k * lam.abs().amax(-1, keepdim=True)
+    signs = torch.where(lam < -tol, -1.0, 1.0).to(h.dtype).T
 
     return OutputFactors(v.reshape(k, h.shape[0], *output_shape), signs.contiguous())

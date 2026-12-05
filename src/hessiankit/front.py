@@ -8,14 +8,21 @@ choices without computing.
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from itertools import chain
-from typing import Any, Literal
+from typing import Any
 
 import torch
 from torch import Tensor, nn
 from torch.func import functional_call
 
-from hessiankit.compute import run
-from hessiankit.defaults import Method, Plan, build_masks, make_plan
+from hessiankit.compute import Masks, _run
+from hessiankit.defaults import (
+    FisherOption,
+    FormOption,
+    Method,
+    Plan,
+    build_masks,
+    make_plan,
+)
 from hessiankit.errors import FactorError
 from hessiankit.factors import OutputFactors
 from hessiankit.likelihoods import Likelihood
@@ -28,8 +35,6 @@ Batch = tuple[Any, Tensor | None] | tuple[Any, Tensor | None, Tensor]
 `weights` are per-example weights `[N]`: a weight `k` counts the example `k` times.
 """
 
-FisherOption = Literal["auto", "exact", "mc", "empirical"]
-FormOption = Literal["auto", "expand", "reduce"]
 Forward = Callable[[nn.Module, Any], Tensor]
 
 
@@ -60,13 +65,38 @@ def _caller(
 
 def _unpack(batch: Any, i: int) -> tuple[Any, Tensor | None, Tensor | None]:
     if not isinstance(batch, tuple | list) or len(batch) not in (2, 3):
+        hint = ""
+
+        if isinstance(batch, Mapping):
+            hint = (
+                '; for a loader of dicts, pass ((b, b["labels"]) for b in loader) and '
+                "pick the model's inputs out of b with forward="
+            )
+
         raise ValueError(
             f"batch {i} must be (inputs, targets) or (inputs, targets, weights), with targets "
             f"None when there are none; got {type(batch).__name__}"
             + (f" of length {len(batch)}" if isinstance(batch, tuple | list) else "")
+            + hint
         )
 
     return batch[0], batch[1], batch[2] if len(batch) == 3 else None
+
+
+def _check_likelihood(likelihood: Any) -> None:
+    """Refuse a likelihood class, a string or anything else that isn't a `Likelihood`."""
+
+    if isinstance(likelihood, type):
+        raise TypeError(
+            f"likelihood must be an instance, not the class {likelihood.__name__}: pass "
+            f"{likelihood.__name__}(), e.g. hk.Categorical()"
+        )
+
+    if not isinstance(likelihood, Likelihood):
+        raise TypeError(
+            f"likelihood must be a Likelihood, such as hk.Categorical(), hk.Bernoulli(), "
+            f"hk.Gaussian() or hk.FromHessian(...); got {type(likelihood).__name__}"
+        )
 
 
 def _no_layer_hint(reasons: Iterable[str]) -> str:
@@ -116,6 +146,7 @@ def _front(
 ) -> Result:
     """Plan on the first batch, then `compute` on every batch with the plan's choices."""
 
+    _check_likelihood(likelihood)
     it = iter(batches)
     first = next(it, None)
 
@@ -139,6 +170,12 @@ def _front(
         dtype=dtype,
         rules=rules,
     )
+
+    if not plan.layers and not plan.uncovered:
+        raise FactorError(
+            f"no layer to compute for: no parameter of {type(model).__name__} requires grad. "
+            f"Call requires_grad_(True) on the parameters to compute for"
+        )
 
     if not plan.layers:
         raise FactorError(
@@ -175,10 +212,10 @@ def _front(
 
         def masks_for(
             f: Tensor, positions: Mapping[str, int], y: Tensor | None = y, pm: Tensor | None = pm
-        ) -> tuple[Mapping[str, Tensor], Tensor | None, tuple[int, ...]]:
+        ) -> Masks:
             return build_masks(f, positions, likelihood, y, pm)
 
-        total = total + run(
+        total = total + _run(
             model,
             None,
             x,
@@ -223,7 +260,15 @@ def kfac(
     with `MC_SAMPLES["kfac"]` samples, and the form `"expand"`. Exact and Monte Carlo
     target the same matrix: MC draws each position's label independently, and `"full"`
     is its expectation. Every batch then goes through `compute` with them, and the results
-    are added. The model is never changed.
+    are added: a later batch with more positions keeps the first batch's exact or MC. The
+    model is never changed, and it runs in the mode it is in: call `model.eval()` first, or
+    batch statistics couple the examples and dropout makes the result random.
+
+    Void labels (the likelihood's `ignore_index`) zero the output factors at their
+    positions, which then add nothing to `G` or the diagonal; they are also left out of a
+    layer's `A` and `T_n` when the layer has the output's positions. Their output gradients
+    at hidden layers stay, since a position without a loss can still feed the kept outputs
+    (attention, a 3x3 convolution), so `G` and the diagonal are those of the masked loss.
 
     `compute` with factors grouped `"columns"` gives Curvlinops' exact KFAC instead, which
     keeps the cross terms between positions; it differs from `"full"` when positions
@@ -237,8 +282,9 @@ def kfac(
         likelihood: `hk.Categorical`, `hk.Bernoulli`, `hk.Gaussian`, `hk.FromHessian`, or
             any `Likelihood`.
         layers: Module paths to compute for. `None` picks every module whose type has a
-            rule, whose own parameters all require grad, which ran once on the first batch
-            and shares no parameter. Given, the list goes to `compute` as it is.
+            rule, whose own parameters all require grad, which ran once on the first batch,
+            which the output depends on, and which shares no parameter. Given, the list goes
+            to `compute` as it is.
         fisher: `"auto"`, or `"exact"`, `"mc"` or `"empirical"`.
         mc_samples: Samples per example for `"mc"`; `None` takes `MC_SAMPLES["kfac"]`.
         form: `"auto"` (`"expand"`), or `"expand"` or `"reduce"`. Reduce sums a layer's
@@ -248,13 +294,14 @@ def kfac(
             default is `model(inputs)`; for a Hugging Face model,
             `lambda m, x: m(**x).logits`.
         position_mask: `position_mask(inputs)` returns a mask `[N, T]` (the attention mask),
-            1 at positions to keep. It masks every layer with `T` positions, and the output
-            too when that has `T` positions, together with the likelihood's output mask.
-            A layer whose positions match neither the output's, nor 1, nor this mask's
-            (a downsampled convolution under void pixels) keeps all its positions of every
-            example with an unmasked output: its `G` and diagonal stay exact, since void
-            outputs have zero factors, and its `A` counts those positions. `plan` shows the
-            mask of each layer. For a finer mask, call `compute` with `masks={...}`.
+            1 at positions to keep. Masked positions are deleted, as padding should be: in
+            every layer with `T` positions they add nothing to `A`, `G`, the diagonal or
+            `T_n`, and when the output has `T` positions it masks the output too, together
+            with the likelihood's output mask. A layer whose positions match neither the
+            output's, nor 1, nor this mask's (a downsampled convolution under void pixels)
+            counts all its positions of every example with an unmasked output in `A`.
+            `plan` shows the mask of each layer. For a finer mask, call `compute` with
+            `masks={...}`.
         dtype: The dtype the sums accumulate in.
         generator: Random generator for `"mc"`. `None` uses a new one seeded 0 on every
             call, so results are reproducible.
@@ -268,14 +315,16 @@ def kfac(
     Raises:
         FactorError: The likelihood can't give the chosen Fisher; `"empirical"` without
             targets; no layer to compute for; or a mask doesn't fit.
-        ValueError: `batches` is empty, or a batch is not a tuple of 2 or 3.
+        ValueError: `batches` is empty, a batch is not a tuple of 2 or 3, or `fisher` or
+            `form` is not one of its values.
+        TypeError: `likelihood` is a class or not a `Likelihood`.
         HessiankitError: Whatever `compute` raises, such as for an explicit layer it
             refuses.
 
     Examples:
         >>> import torch, hessiankit as hk
         >>> from torch import nn
-        >>> model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 3))
+        >>> model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 3)).eval()
         >>> batches = [(torch.randn(16, 4), torch.randint(0, 3, (16,))) for _ in range(2)]
         >>> result = hk.kfac(model, batches, hk.Categorical())
         >>> kron = result.kron["2"]
@@ -319,9 +368,11 @@ def diagonal(
     """The GGN diagonal of the model's layers, summed over the batches, with defaults.
 
     As `kfac`, without `form`: exact factors when they take at most `EXACT_MAX_PASSES`
-    backward passes per batch (one per position and entry of an event, factors grouped
-    `"full"`), else Monte Carlo with `MC_SAMPLES["diagonal"]` samples. With exact factors
-    the diagonal is exact.
+    backward passes per batch on the first batch (one per position and entry of an event,
+    factors grouped `"full"`), else Monte Carlo with `MC_SAMPLES["diagonal"]` samples. Call
+    `model.eval()` first. With exact factors the result is the exact diagonal of the GGN of
+    the loss summed over the kept positions: void labels drop out of the loss, and
+    `position_mask` deletes the padded positions from every layer with as many.
 
     Args:
         model: The model.
@@ -331,9 +382,8 @@ def diagonal(
         fisher: `"auto"`, or `"exact"`, `"mc"` or `"empirical"`.
         mc_samples: Samples per example for `"mc"`; `None` takes `MC_SAMPLES["diagonal"]`.
         forward: `forward(model, inputs)` returns the output tensor.
-        position_mask: `position_mask(inputs)` returns a mask `[N, T]`. See `kfac`, also for
-            a layer whose positions don't match the output's: it keeps all its positions of
-            every example with an unmasked output, which leaves the diagonal exact.
+        position_mask: `position_mask(inputs)` returns a mask `[N, T]` of positions to
+            delete. See `kfac`.
         dtype: The dtype the sums accumulate in.
         generator: Random generator for `"mc"`; `None` seeds a new one with 0.
         create_graph: Make the results differentiable in the model's parameters.
@@ -345,11 +395,12 @@ def diagonal(
     Raises:
         FactorError: As for `kfac`.
         ValueError: As for `kfac`.
+        TypeError: As for `kfac`.
 
     Examples:
         >>> import torch, hessiankit as hk
         >>> from torch import nn
-        >>> model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 3))
+        >>> model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 3)).eval()
         >>> batches = [(torch.randn(16, 4), torch.randint(0, 3, (16,))) for _ in range(2)]
         >>> result = hk.diagonal(model, batches, hk.Categorical())
         >>> {k: tuple(v.shape) for k, v in result.by_parameter().items()}
@@ -393,8 +444,9 @@ def plan(
 ) -> Plan:
     """What `kfac` or `diagonal` would do on this batch, and why, without computing it.
 
-    The model runs forward once under `no_grad`, with its buffers cloned, to find the layers
-    and the output's shape; no Hessian or output factor is computed. The options are those
+    The model runs forward once, with its buffers cloned, to find the layers and the
+    output's shape, and one backward pass of the output's sum finds the layers it depends
+    on; no Hessian or output factor is computed. The options are those
     of `kfac` (`form` only with `method="kfac"`); `generator` and `create_graph` don't
     change the plan and are taken so the same keywords work for both.
 
@@ -410,7 +462,7 @@ def plan(
     Examples:
         >>> import torch, hessiankit as hk
         >>> from torch import nn
-        >>> model = nn.Sequential(nn.Linear(4, 8), nn.LayerNorm(8), nn.Linear(8, 3))
+        >>> model = nn.Sequential(nn.Linear(4, 8), nn.LayerNorm(8), nn.Linear(8, 3)).eval()
         >>> batch = (torch.randn(16, 4), torch.randint(0, 3, (16,)))
         >>> print(hk.plan(model, batch, hk.Categorical()))
         hk.plan: kfac on output [16, 3], event axes (1,), 1 position per example
@@ -427,6 +479,7 @@ def plan(
     """
 
     del generator, create_graph
+    _check_likelihood(likelihood)
     inputs, targets, _ = _unpack(batch, 0)
 
     return make_plan(

@@ -21,7 +21,7 @@ def check_weights(
     """The example weights as `[N]` in `dtype`; ones when `None`.
 
     Raises:
-        FactorError: The weights are not `[N]`, or some are negative.
+        FactorError: The weights are not `[N]`, or some are negative or NaN.
     """
 
     if weights is None:
@@ -32,8 +32,8 @@ def check_weights(
 
     w = weights.detach().to(device=device, dtype=dtype)
 
-    if (w < 0).any():
-        raise FactorError("weights must not be negative")
+    if not bool((w >= 0).all()):
+        raise FactorError("weights must not be negative or NaN")
 
     return w
 
@@ -135,11 +135,16 @@ def layer_masks(
     shapes: Mapping[str, tuple[int, int]],
     dtype: torch.dtype,
     device: torch.device,
-) -> dict[str, Tensor]:
-    """Each layer's position mask `[N, T]` of 0 and 1 in `dtype`.
+    counts: Mapping[str, Tensor] | None = None,
+) -> tuple[dict[str, Tensor], dict[str, Tensor]]:
+    """Each layer's position mask `[N, T]` of 0 and 1 in `dtype`, and the masks that delete.
 
-    A layer's entry in `masks` wins. Without one, the output mask is the mask of a layer with
-    `T = P`, and for a layer with `T = 1` it keeps the examples with an unmasked position.
+    A layer's entry in `masks` deletes its masked positions: they leave KFAC's `A`, `T_n`
+    and the example count, and their output gradients are zeroed. Without one, a mask
+    derived from the output mask only counts: the output mask itself for a layer with
+    `T = P`, and for a layer with `T = 1` the examples with an unmasked position. A derived
+    mask never zeroes output gradients, since a position without loss can still feed the
+    kept outputs (attention, a 3x3 convolution); its own outputs already have zero factors.
 
     Args:
         masks: Masks by layer, `[N, T]` of bool or 0 and 1.
@@ -148,6 +153,12 @@ def layer_masks(
         shapes: `(N, T)` by layer.
         dtype: The accumulation dtype.
         device: The device of the sums.
+        counts: Masks by layer that count only (bool `[N, T]`), which win over the others
+            for `A`, `T_n` and the example count. The front door passes them.
+
+    Returns:
+        The masks for `A`, `T_n` and the example count, by layer; and the masks of the
+        output gradients, by layer, for the layers with an entry in `masks`.
 
     Raises:
         FactorError: An entry names no requested layer, has the wrong shape or values other
@@ -156,12 +167,14 @@ def layer_masks(
     """
 
     masks = dict(masks or {})
+    counts = dict(counts or {})
     unknown = sorted(set(masks) - set(shapes))
 
     if unknown:
         raise FactorError(f"masks has entries for layers not requested: {unknown}")
 
     out: dict[str, Tensor] = {}
+    deleted: dict[str, Tensor] = {}
 
     for name, (n, t) in shapes.items():
         if name in masks:
@@ -176,7 +189,13 @@ def layer_masks(
             if m.dtype != torch.bool and not ((m == 0) | (m == 1)).all():
                 raise FactorError(f"{name}: its mask must be boolean or hold only 0 or 1")
 
-            out[name] = m.to(device=device, dtype=dtype)
+            deleted[name] = out[name] = m.to(device=device, dtype=dtype)
+
+        if name in counts:
+            out[name] = counts[name].detach().to(device=device, dtype=dtype)
+
+        elif name in masks:
+            continue
 
         elif output_mask is None:
             out[name] = torch.ones(n, t, dtype=dtype, device=device)
@@ -195,7 +214,7 @@ def layer_masks(
                 f"masks={{{name!r}: ...}} of shape [N, {t}]"
             )
 
-    return out
+    return out, deleted
 
 
 def counted(m: Tensor, w: Tensor) -> tuple[Tensor, Tensor]:

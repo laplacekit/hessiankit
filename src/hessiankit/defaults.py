@@ -11,15 +11,16 @@ The rule looks at the likelihood and the output's shape, never at what the model
   over its positions, which cancel to zero when positions enter the output with opposite
   signs (a reward model's `r(a) - r(b)`).
 - Layers: every module whose type has a rule, whose own parameters all require grad, which
-  ran exactly once in a forward on the first batch, and none of whose parameters is shared
-  with another module. Every other trainable parameter is reported with the reason.
+  ran exactly once in a forward on the first batch, which the output depends on, and none
+  of whose parameters is shared with another module. Every other trainable parameter is
+  reported with the reason.
 """
 
 import math
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import torch
 from torch import Tensor, nn
@@ -47,7 +48,22 @@ samples on these and a small causal LM (without its output layer), against 0.79 
 at 8.
 """
 
+FisherOption = Literal["auto", "exact", "mc", "empirical"]
+"""The front door's `fisher`: `"auto"` picks exact or MC by the passes it takes."""
+
+FormOption = Literal["auto", "expand", "reduce"]
+"""The front door's `form`: `"auto"` is `"expand"`."""
+
 Call = Callable[[Mapping[str, Tensor], Any], Any]
+
+
+def _one_of(name: str, value: object, options: Any) -> None:
+    """Raise `ValueError` unless `value` is one of the `Literal` `options`."""
+
+    allowed = get_args(options)
+
+    if isinstance(value, bool) or value not in allowed:
+        raise ValueError(f"{name} must be one of {', '.join(map(repr, allowed))}; got {value!r}")
 
 
 @dataclass(frozen=True)
@@ -61,10 +77,11 @@ class LayerInfo:
         parameters: The number of entries of its weight and bias.
         a: The size of KFAC's input factor `A`, the bias column included.
         g: The size of KFAC's output-gradient factor `G`.
-        mask: Which mask applies to its positions: `"position_mask"`, `"output"` (the
-            likelihood's output mask), `"position_mask and output"`, `"examples with a kept
-            output"` (all its positions, of the examples with an unmasked output), or
-            `"none"`.
+        mask: Which mask applies to its positions: `"position_mask"` (deletes them,
+            output gradients included), `"output"` (the likelihood's output mask, which
+            leaves void positions out of `A` and `T_n` but keeps their output gradients),
+            `"position_mask and output"` (both), `"examples with a kept output"` (all its
+            positions, of the examples with an unmasked output), or `"none"`.
     """
 
     type: str
@@ -97,11 +114,13 @@ class Plan:
         backward_passes: Backward passes of the batch, one per output factor.
         memory: Bytes of the result in `dtype`.
         dtype: The dtype the sums accumulate in.
+        training: Whether some module of the model is in training mode. The front door
+            runs the model as it is; `str(plan)` then adds a note to call `model.eval()`.
 
     Examples:
         >>> import torch, hessiankit as hk
         >>> from torch import nn
-        >>> model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 3))
+        >>> model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 3)).eval()
         >>> batch = (torch.randn(16, 4), torch.randint(0, 3, (16,)))
         >>> p = hk.plan(model, batch, hk.Categorical())
         >>> list(p.layers), p.fisher, p.form, p.backward_passes
@@ -122,6 +141,7 @@ class Plan:
     backward_passes: int
     memory: int
     dtype: torch.dtype
+    training: bool = False
 
     def __str__(self) -> str:
         p = self.output_positions
@@ -166,6 +186,12 @@ class Plan:
         lines.append(f"backward passes per batch: {self.backward_passes}")
         lines.append(f"memory: {_bytes(self.memory)} in {str(self.dtype).removeprefix('torch.')}")
 
+        if self.training:
+            lines.append(
+                "note: the model is in training mode, so batch statistics couple the examples "
+                "and dropout is random; call model.eval() first"
+            )
+
         return "\n".join(lines)
 
 
@@ -191,25 +217,42 @@ class _Probe:
     output: Any
     counts: Mapping[int, int]
     inputs: Mapping[int, Tensor]
+    reached: frozenset[int]
 
 
-def _probe(model: nn.Module, call: Call, inputs: Any) -> _Probe:
-    """Run the model once under `no_grad`, counting each module's calls.
+def _probe(
+    model: nn.Module, call: Call, inputs: Any, rules: Mapping[type[nn.Module], LayerRule]
+) -> _Probe:
+    """Run the model once, counting each module's calls and finding the layers the output uses.
 
     The parameters are detached and the buffers cloned, as in `compute`, so a forward that
-    updates buffers leaves the model alone. Hooks are removed before this returns.
+    updates buffers leaves the model alone. The output of each module with a rule gets a
+    zero added that requires grad; one backward pass of the output's sum then tells which of
+    those modules the output depends on. Hooks are removed before this returns.
     """
 
     counts: dict[int, int] = {}
     saved: dict[int, Tensor] = {}
+    zeros: dict[int, Tensor] = {}
     handles: list[RemovableHandle] = []
 
-    def hook(module: nn.Module, args: tuple[Any, ...], _: Any) -> None:
+    def hook(module: nn.Module, args: tuple[Any, ...], out: Any) -> Any:
         key = id(module)
         counts[key] = counts.get(key, 0) + 1
 
         if key not in saved and args and isinstance(args[0], Tensor):
-            saved[key] = args[0]
+            saved[key] = args[0].detach()
+
+        if type(module) not in rules or not isinstance(out, Tensor):
+            return None
+
+        if not out.is_floating_point() or key in zeros:
+            return None
+
+        zero = torch.zeros((), dtype=out.dtype, device=out.device, requires_grad=True)
+        zeros[key] = zero
+
+        return out + zero
 
     call_params, _ = parameters(model, None, [])
 
@@ -217,13 +260,23 @@ def _probe(model: nn.Module, call: Call, inputs: Any) -> _Probe:
         for module in model.modules():
             handles.append(module.register_forward_hook(hook))
 
-        with torch.no_grad():
+        with torch.enable_grad():
             output = call(call_params, inputs)
     finally:
         for handle in handles:
             handle.remove()
 
-    return _Probe(output, counts, saved)
+    reached: set[int] = set()
+
+    if isinstance(output, Tensor) and output.requires_grad and zeros:
+        keys = list(zeros)
+        grads = torch.autograd.grad(output.sum(), [zeros[k] for k in keys], allow_unused=True)
+        reached = {k for k, g in zip(keys, grads, strict=True) if g is not None}
+
+    if isinstance(output, Tensor):
+        output = output.detach()
+
+    return _Probe(output, counts, saved, frozenset(reached))
 
 
 def output_layout(f: Tensor, likelihood: Likelihood) -> tuple[tuple[int, ...], list[int], int]:
@@ -241,13 +294,17 @@ def build_masks(
     likelihood: Likelihood,
     targets: Tensor | None,
     position_mask: Tensor | None,
-) -> tuple[dict[str, Tensor], Tensor | None, tuple[int, ...]]:
-    """`masks`, `output_mask` and `event_axes` for `compute`, from the output's layout.
+) -> tuple[dict[str, Tensor], Tensor | None, tuple[int, ...], dict[str, Tensor]]:
+    """`masks`, `output_mask` and `event_axes` for `compute`, and the masks that only count.
 
-    The position mask `[N, T]` masks every layer with `T` positions; when the output has `T`
-    positions too, it masks the output as well, together with the likelihood's output mask.
-    A layer with neither the output's positions, nor one, nor the position mask's, keeps
-    all its positions of the examples with an unmasked output.
+    The position mask `[N, T]` deletes the masked positions of every layer with `T`
+    positions (padding is as if never there); when the output has `T` positions too, it
+    masks the output as well, together with the likelihood's output mask. Void labels only
+    count: a layer with the output's positions leaves its void positions out of KFAC's `A`
+    and `T_n`, and every layer leaves out the examples without an unmasked output; output
+    gradients stay, since a void position can feed the kept outputs. A layer with neither
+    the output's positions, nor one, counts all its positions of the examples with an
+    unmasked output.
     """
 
     axes, shape, p = output_layout(f, likelihood)
@@ -264,15 +321,22 @@ def build_masks(
 
     kept = None if om is None else om.reshape(n, -1).any(1, keepdim=True)
     masks: dict[str, Tensor] = {}
+    counts: dict[str, Tensor] = {}
 
     for name, t in positions.items():
-        if pm is not None and t == pm.shape[1] and t != p:
-            masks[name] = pm if kept is None else pm & kept
+        if pm is not None and t == pm.shape[1]:
+            masks[name] = pm
+
+            if om is not None and t == p:
+                counts[name] = om.reshape(n, t)
+
+            elif kept is not None:
+                counts[name] = pm & kept
 
         elif kept is not None and t not in (p, 1):
-            masks[name] = kept.expand(n, t)
+            counts[name] = kept.expand(n, t)
 
-    return masks, om, axes
+    return masks, om, axes, counts
 
 
 def check_position_mask(mask: Any, n: int) -> Tensor:
@@ -307,14 +371,18 @@ def make_plan(
     *,
     method: Method,
     layers: Sequence[str] | None,
-    fisher: Literal["auto", "exact", "mc", "empirical"],
+    fisher: FisherOption,
     mc_samples: int | None,
-    form: Literal["auto", "expand", "reduce"],
+    form: FormOption,
     position_mask: Callable[[Any], Tensor] | None,
     dtype: torch.dtype,
     rules: Mapping[type[nn.Module], LayerRule],
 ) -> Plan:
     """The plan for `model` on one batch; see the module docstring for the rule."""
+
+    _one_of("method", method, Method)
+    _one_of("fisher", fisher, FisherOption)
+    _one_of("form", form, FormOption)
 
     if method == "diagonal" and form != "auto":
         raise ValueError(f'form applies to method="kfac" only; got form={form!r}')
@@ -328,7 +396,7 @@ def make_plan(
         _check_names(model, modules, layers, rules)
         resolve(model, layers, rules)
 
-    run = _probe(model, call, inputs)
+    run = _probe(model, call, inputs, rules)
     f = run.output
 
     if not isinstance(f, Tensor):
@@ -359,6 +427,16 @@ def make_plan(
         if ran != 1:
             raise CaptureError(f"{name} ran {ran} times in the forward pass; it must run once")
 
+        if id(sub) not in run.inputs:
+            raise CaptureError(f"{name}: needs its input as the first positional tensor")
+
+        if id(sub) not in run.reached:
+            raise CaptureError(
+                f"the output doesn't depend on {name}; leave it out of layers= (layers=None "
+                f"leaves it out and lists it under uncovered)"
+            )
+
+        rule.check(sub, run.inputs[id(sub)], name)
         x = rule.inputs(sub, run.inputs[id(sub)])
         weight = sub.get_parameter("weight")
         bias = dict(sub.named_parameters(recurse=False)).get("bias")
@@ -406,12 +484,13 @@ def make_plan(
         backward_passes=passes,
         memory=entries * dtype.itemsize,
         dtype=dtype,
+        training=any(m.training for m in model.modules()),
     )
 
 
 def _fisher(
     method: Method,
-    fisher: Literal["auto", "exact", "mc", "empirical"],
+    fisher: FisherOption,
     mc_samples: int | None,
     k: int,
     p: int,
@@ -571,6 +650,12 @@ def _why_not(
 
     if count != 1:
         return f"ran {count} times"
+
+    if id(sub) not in run.inputs:
+        return "its input is not the first positional tensor"
+
+    if id(sub) not in run.reached:
+        return "the output doesn't depend on it"
 
     try:
         rule.check(sub, run.inputs[id(sub)], path)
