@@ -101,10 +101,10 @@ def test_backward_passes_are_the_factors_count(name):
 
 @pytest.mark.parametrize(
     ("name", "fisher", "passes"),
-    [("mlp", "exact", 10), ("reward", "exact", 1), ("lm", "mc", 8), ("segmentation", "mc", 8)],
+    [("mlp", "exact", 10), ("reward", "exact", 1), ("lm", "mc", 32), ("segmentation", "mc", 32)],
 )
 def test_diagonal_plan(name, fisher, passes):
-    # The diagonal groups "full": positions x event size passes, MC above 64 with 8 samples.
+    # The diagonal groups "full": positions x event size passes, MC above 64 with 32 samples.
     p = plan_of(name, method="diagonal")
 
     assert p.fisher == fisher
@@ -147,8 +147,9 @@ def test_kfac_fisher_counts_positions_times_event(name, fisher, passes, count):
 def test_constants():
     assert hk.EXACT_MAX_PASSES == 64
     # KFAC: 4 draws per example reach a correlation of 0.99 with the exact "full" KFAC
-    # diagonal on the diffusion stand-in, where 1 draw gives 0.87 on a bad seed.
-    assert dict(hk.MC_SAMPLES) == {"kfac": 4, "diagonal": 8}
+    # diagonal on the diffusion stand-in, where 1 draw gives 0.87 on a bad seed. The
+    # diagonal: 32 draws reach 0.95 on the segmentation and LM stand-ins, 8 give 0.83, 0.79.
+    assert dict(hk.MC_SAMPLES) == {"kfac": 4, "diagonal": 32}
 
 
 def test_layer_info_and_memory():

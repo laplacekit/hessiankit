@@ -87,7 +87,7 @@ print(result.kron["decode_head.classifier"].total_weight)
 #
 # - To keep the positions that feed only void pixels out of $A$ too, give each layer its own mask; see the next section.
 # - Labels at the logits' resolution ($8 \times 8$, nearest) instead: drop the upsampling from `forward`, and the layers at $8 \times 8$ get the void mask exactly (`output` in the plan). The likelihood is then over the coarse labels.
-# - `hk.kfac` and `hk.diagonal` take one backward pass per pixel and class when exact, 4096 per batch here, so both pick Monte Carlo, with 4 and 8 samples per pixel. Pass `fisher="exact"` if you can afford it.
+# - `hk.kfac` and `hk.diagonal` take one backward pass per pixel and class when exact, 4096 per batch here, so both pick Monte Carlo, with 4 and 32 samples per pixel. Pass `fisher="exact"` if you can afford it.
 #
 # ### A finer mask
 #

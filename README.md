@@ -57,7 +57,7 @@ The defaults depend only on the likelihood and the shape of the output:
   `result.uncovered` with the reason.
 - Fisher: exact when that takes at most `hk.EXACT_MAX_PASSES` (64) backward passes per
   batch, one per output position and class, else Monte Carlo with `hk.MC_SAMPLES` samples
-  (4 for KFAC, 8 for the diagonal). Exact and Monte Carlo target the same matrix, so the
+  (4 for KFAC, 32 for the diagonal). Exact and Monte Carlo target the same matrix, so the
   result doesn't change meaning at the threshold.
 - KFAC form: expand. Reduce, which sums each layer's output gradients over its positions,
   is cheaper but opt-in (`form="reduce"`): it cancels to zero when positions enter the

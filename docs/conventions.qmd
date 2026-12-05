@@ -111,6 +111,12 @@ Exact and Monte Carlo then target the same matrix, whichever the default picks.
 On a model whose positions interact (attention, a convolution before an upsampling), KFAC's $G$ with `"columns"` differs from both.
 
 Monte Carlo KFAC takes `hk.MC_SAMPLES["kfac"]` = 4 samples per example by default: on a small conv denoiser and a segmentation net, its diagonal then correlates 0.99 with the exact `"full"` KFAC's (5 seeds), against 0.93 to 0.95 with one sample, and 0.85 on a bad seed.
+The Monte Carlo diagonal takes `hk.MC_SAMPLES["diagonal"]` = 32: on the same models and a small causal LM (without its output layer), it correlates at least 0.95 with the exact diagonal, against 0.79 to 0.95 with 8.
+
+The grouping changes how well KFAC fits.
+On the small conv denoiser of the [Diffusion models](use_cases/diffusion.py) page, the diagonal of the exact `"full"` KFAC correlates 0.73 with the exact GGN diagonal, and that of the exact `"columns"` KFAC 0.98.
+The front door keeps `"full"`: it doesn't depend on which square root of each position's output Hessian is taken, and it is what Monte Carlo estimates.
+For the Curvlinops convention, call `compute` with factors grouped `"columns"`.
 
 ## Curvlinops 3.0.1
 
