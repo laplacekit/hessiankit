@@ -105,6 +105,11 @@ The diagonal needs `"full"`.
 KFAC with `"columns"` matches Curvlinops; with `"full"`, reduce's $G$ differs when positions share an example.
 Expand gives the same $G$ either way when the positions don't interact.
 
+The front door (`hk.kfac`, `hk.diagonal`) groups exact factors `"full"` for both.
+Monte Carlo draws each position's label independently, so the cross terms between positions average out, and its expectation is the `"full"` matrix, not the `"columns"` one.
+Exact and Monte Carlo then target the same matrix, whichever the default picks.
+On a model whose positions interact (attention, a convolution before an upsampling), KFAC's $G$ with `"columns"` differs from both.
+
 ## Curvlinops 3.0.1
 
 `KFACLinearOperator` with `reduction="sum"`, `num_data=N` and `separate_weight_and_bias=False`, on one batch of $N$ examples, without masks or weights.

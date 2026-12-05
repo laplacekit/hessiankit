@@ -55,20 +55,23 @@ print(hk.plan(model, batches[0], likelihood, forward=forward))
 
 # %% [markdown]
 # `event_dim=1` says the channels of a pixel form one event, so the output has 256 positions per image and KFAC takes its expand form.
-# One channel means one backward pass per batch, and the Fisher is exact.
+# Exact factors would take one backward pass per pixel and channel, 256 per batch, so the Fisher is Monte Carlo: one sampled noise per pixel, one backward pass per batch.
 # The time embedding sees one position per image while the convolutions see 256; each layer gets the positions it has.
 
 # %%
 kron = hk.kfac(model, batches, likelihood, forward=forward)
-diag = hk.diagonal(model, batches, likelihood, forward=forward)
 
 print(kron.kron["out"].a.shape, kron.kron["out"].g.shape)
 
 # %% [markdown]
 # A check: the diagonal of KFAC's $(G \otimes A) / W$ should follow the exact diagonal.
+# We take both with `fisher="exact"`, 256 backward passes per batch, so that only KFAC's approximation is left between them.
 # For the middle convolution:
 
 # %%
+kron = hk.kfac(model, batches, likelihood, forward=forward, fisher="exact")
+diag = hk.diagonal(model, batches, likelihood, forward=forward, fisher="exact")
+
 k = kron.kron["mid"]
 kfac_diag = torch.outer(k.g.diagonal(), k.a.diagonal()) / k.total_weight
 exact = diag.diagonal["mid"]
@@ -77,7 +80,7 @@ exact = torch.cat([exact.weight.flatten(1), exact.bias[:, None]], dim=1)
 print(torch.corrcoef(torch.stack([kfac_diag.flatten(), exact.flatten()]))[0, 1])
 
 # %% [markdown]
-# The two agree closely, entry by entry.
+# They follow each other, with a correlation of 0.73, but KFAC is an approximation: when only the diagonal is needed, `hk.diagonal` gives it exactly.
 #
 # ::: {.callout-note collapse="true" title="The math"}
 # With the loss $\frac{1}{2 \sigma^2} \lVert \epsilon - \hat\epsilon_\theta(x_t, t) \rVert^2$ per image, the Hessian in the output is $I / \sigma^2$, so the GGN is $\sigma^{-2} \sum_n J_n^\top J_n$.

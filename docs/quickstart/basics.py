@@ -36,7 +36,7 @@ print(hk.plan(model, batches[0], likelihood))
 # Both `nn.Linear` layers are in, and each row gives its positions per example `T`, its number of parameters, and the sizes of its two factors.
 # With three classes, the exact Fisher takes three backward passes per batch, which is cheap, so we get it exactly.
 # With a vocabulary of 50,000 tokens it wouldn't be, and the plan would switch to Monte Carlo.
-# The output has one position per example, so KFAC takes its reduce form.
+# KFAC takes its expand form, the default for every model; [Expand or reduce](kfac.py#expand-or-reduce) shows the other one.
 # `plan` runs the model forward once and computes nothing else, so we can call it before an expensive run.
 #
 # Every choice can be overridden:
@@ -75,7 +75,8 @@ print(variance["2.weight"][0])
 # Monte Carlo replaces it by $g_n g_n^\top$ with $g_n$ the gradient of the loss at a label sampled from the model, which takes one backward pass per sample and has expectation $H_n$.
 #
 # KFAC approximates the block of $G$ of one layer by $G_\ell \otimes A_\ell$, from the layer's inputs and output gradients.
-# When the output has several positions (a loss per token or pixel), the expand form treats the positions as examples; when it has one, the reduce form sums the layer's positions first ([Eschenhagen et al., 2023](https://arxiv.org/abs/2311.00636)).
+# When a layer sees several positions per example (tokens, pixels), the expand form treats the positions as examples, and the reduce form sums them first ([Eschenhagen et al., 2023](https://arxiv.org/abs/2311.00636)).
+# The default is expand: reduce cancels to zero when positions enter the output with opposite signs.
 # With a prior $\mathcal{N}(0, \tau^{-1} I)$, the Laplace posterior is $\mathcal{N}(\theta_\text{MAP}, (G + \tau I)^{-1})$.
 # :::
 #

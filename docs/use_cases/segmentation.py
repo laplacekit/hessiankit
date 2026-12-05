@@ -56,12 +56,13 @@ likelihood = hk.Categorical(class_dim=1, ignore_index=255)
 print(hk.plan(model, batches[0], likelihood, forward=upsampled))
 
 # %% [markdown]
-# `class_dim=1` says the classes are on axis 1 of `[N, 4, 32, 32]`, so the output has 1024 positions per image and KFAC takes its expand form.
+# `class_dim=1` says the classes are on axis 1 of `[N, 4, 32, 32]`, so the output has 1024 positions per image.
+# Exact factors would take one backward pass per pixel and class, 4096 per batch, so the Fisher is Monte Carlo: one sampled label per pixel, one backward pass per batch.
 # `ignore_index=255` masks the void pixels in the output: their output factors are zero, so they add nothing to any $G$ or to the diagonal.
 #
 # The head's layers work at $8 \times 8$, not at the $32 \times 32$ of the output, so a void pixel doesn't map to one of their positions.
 # The mask they get is `examples with a kept output`: all their positions, in every image with at least one labelled pixel.
-# That leaves $G$ and the diagonal exact; only KFAC's $A$ also counts positions that feed void pixels alone.
+# That leaves $G$ and the diagonal unaffected by the void pixels; only KFAC's $A$ also counts positions that feed void pixels alone.
 # The `BatchNorm2d` of the head has no rule and is listed as uncovered.
 
 # %%
@@ -84,7 +85,16 @@ print(result.kron["decode_head.classifier"].total_weight)
 # %% [markdown]
 # ## When to override
 #
-# - To keep the positions that feed only void pixels out of $A$ too, call `hk.compute` and give each layer its own mask with `masks=`. A position of the $8 \times 8$ grid should count when it feeds a labelled pixel through the upsampling, and the transpose of the upsampling tells us which ones do. `compute` takes the model as a function of its parameters, so `call` goes through `torch.func.functional_call`:
+# - To keep the positions that feed only void pixels out of $A$ too, give each layer its own mask; see the next section.
+# - Labels at the logits' resolution ($8 \times 8$, nearest) instead: drop the upsampling from `forward`, and the layers at $8 \times 8$ get the void mask exactly (`output` in the plan). The likelihood is then over the coarse labels.
+# - `hk.kfac` and `hk.diagonal` take one backward pass per pixel and class when exact, 4096 per batch here, so both pick Monte Carlo, with 1 and 8 samples per pixel. Pass `fisher="exact"` if you can afford it.
+#
+# ### A finer mask
+#
+# `hk.compute` takes a mask per layer with `masks=`.
+# A position of the $8 \times 8$ grid should count when it feeds a labelled pixel through the upsampling, and the transpose of the upsampling tells us which ones do.
+# `compute` takes the model as a function of its parameters, so `call` goes through `torch.func.functional_call`.
+# We compare with the front door's exact KFAC, whose factors are grouped `"full"`:
 
 # %%
 head = ["decode_head.linear_fuse", "decode_head.classifier"]
@@ -106,7 +116,7 @@ def call(params, x):
 
 
 def factors(f):
-    return hk.categorical(f, kind="exact", class_dim=1, grouping="columns")
+    return hk.categorical(f, kind="exact", class_dim=1, grouping="full")
 
 
 by_hand = hk.compute(
@@ -121,14 +131,16 @@ by_hand = hk.compute(
     output_mask=keep.bool(),  # [N, 1, 32, 32]: a singleton for the classes
     dtype=torch.float64,  # as the front door
 )
-default = hk.kfac(model, [batches[0]], likelihood, forward=upsampled)
+exact = hk.kfac(
+    model, [batches[0]], likelihood, forward=upsampled, fisher="exact"
+)
 
 for name in head:
-    ours, theirs = by_hand.kron[name], default.kron[name]
+    ours, theirs = by_hand.kron[name], exact.kron[name]
     print(torch.allclose(ours.g, theirs.g), torch.allclose(ours.a, theirs.a))
 
 # %% [markdown]
 # $G$ is the same as the front door's; only $A$ changed, and only a little, since just the top row of the $8 \times 8$ grid feeds void pixels alone.
 #
-# - Labels at the logits' resolution ($8 \times 8$, nearest) instead: drop the upsampling from `forward`, and the layers at $8 \times 8$ get the void mask exactly (`output` in the plan). The likelihood is then over the coarse labels.
-# - `hk.diagonal` takes one backward pass per position and class when exact, 4096 per batch here, so it picks Monte Carlo with 8 samples per pixel. Pass `fisher="exact"` if you can afford it.
+# With the factors grouped `"columns"`, `compute` gives Curvlinops' exact KFAC instead: one factor per class, summed over the pixels.
+# With bilinear upsampling, neighbouring pixels share positions of the $8 \times 8$ grid, so that $G$ keeps cross terms between pixels and differs from the front door's, which is the expectation of its Monte Carlo estimate.

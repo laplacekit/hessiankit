@@ -10,15 +10,17 @@ import hessiankit.defaults
 
 # What the default rule picks for each stand-in: layers, uncovered parameters with their
 # reasons, the Fisher, the KFAC form, the backward passes per batch, the output positions.
+# KFAC's exact factors take positions x event size passes, as the diagonal's do, so the
+# segmentation (64 x 5) and diffusion (36 x 3) stand-ins go MC; the form is always expand.
 NORM = {"norm.weight": "no rule for LayerNorm", "norm.bias": "no rule for LayerNorm"}
 ATTENTION = ["q", "k", "v", "o"]
 EXPECTED = {
-    "mlp": (["0", "2"], {}, "exact", "reduce", 10, 1),
+    "mlp": (["0", "2"], {}, "exact", "expand", 10, 1),
     "cnn": (
         ["0", "3", "6"],
         {"1.weight": "no rule for BatchNorm2d", "1.bias": "no rule for BatchNorm2d"},
         "exact",
-        "reduce",
+        "expand",
         10,
         1,
     ),
@@ -26,7 +28,7 @@ EXPECTED = {
         ["lora.a", "lora.b", "head"],
         {"lora.base.bias": "frozen layer, trainable bias"},
         "exact",
-        "reduce",
+        "expand",
         4,
         1,
     ),
@@ -34,7 +36,7 @@ EXPECTED = {
         [*ATTENTION, "head"],
         {"embed.weight": "no rule for Embedding", **NORM},
         "exact",
-        "reduce",
+        "expand",
         3,
         1,
     ),
@@ -54,9 +56,9 @@ EXPECTED = {
         1,
         4,
     ),
-    "segmentation": (["0", "2", "5"], {}, "exact", "expand", 5, 64),
-    "diffusion": (["inp", "time", "out"], {}, "exact", "expand", 3, 36),
-    "reward": (["0", "2"], {}, "exact", "reduce", 1, 1),
+    "segmentation": (["0", "2", "5"], {}, "mc", "expand", 1, 64),
+    "diffusion": (["inp", "time", "out"], {}, "mc", "expand", 1, 36),
+    "reward": (["0", "2"], {}, "exact", "expand", 1, 1),
 }
 
 
@@ -88,10 +90,10 @@ def test_backward_passes_are_the_factors_count(name):
     x, y = case.batches[0]
     f = case.run(x).detach()
 
-    for method, grouping in (("kfac", "columns"), ("diagonal", "full")):
+    for method in ("kfac", "diagonal"):
         p = plan_of(name, method=method)
         fac = case.likelihood.factors(
-            f, y, fisher=p.fisher, mc_samples=p.mc_samples or 1, grouping=grouping
+            f, y, fisher=p.fisher, mc_samples=p.mc_samples or 1, grouping="full"
         )
 
         assert p.backward_passes == fac.num, method
@@ -109,6 +111,37 @@ def test_diagonal_plan(name, fisher, passes):
     assert p.backward_passes == passes
     assert p.form is None and p.form_reason is None
     assert p.mc_samples == (hk.MC_SAMPLES["diagonal"] if fisher == "mc" else None)
+
+
+@pytest.mark.parametrize("name", list(EXPECTED))
+def test_form_is_expand_unless_reduce_is_given(name):
+    # Reduce can cancel to zero (a pair r(a) - r(b)); expand never does, so it is the default
+    # for every model, also with one output position.
+    p = plan_of(name)
+
+    assert p.form == "expand"
+    assert "reduce" in p.form_reason and "opt-in" in p.form_reason
+    assert "opposite signs" in p.form_reason
+
+    r = plan_of(name, form="reduce")
+
+    assert (r.form, r.form_reason) == ("reduce", "given")
+
+
+@pytest.mark.parametrize(
+    ("name", "fisher", "passes", "count"),
+    [("segmentation", "mc", 1, 320), ("diffusion", "mc", 1, 108), ("cnn", "exact", 10, 10)],
+)
+def test_kfac_fisher_counts_positions_times_event(name, fisher, passes, count):
+    # KFAC's exact factors are grouped "full", one pass per position and entry of an event.
+    p = plan_of(name)
+
+    assert (p.fisher, p.backward_passes) == (fisher, passes)
+    assert f"{count} backward passes" in p.fisher_reason
+
+    exact = plan_of(name, fisher="exact")
+
+    assert (exact.fisher, exact.backward_passes) == ("exact", count)
 
 
 def test_constants():
@@ -278,7 +311,7 @@ def test_from_hessian_where_the_default_is_mc_says_what_to_pass():
         p = f.softmax(-1)
         return torch.diag_embed(p) - p[..., :, None] * p[..., None, :]
 
-    with pytest.raises(hk.FactorError, match=r'fisher="exact".*200 backward passes'):
+    with pytest.raises(hk.FactorError, match=r'fisher="exact".*800 backward passes'):
         hk.plan(case.model, case.batches[0], hk.FromHessian(hessian), **case.kwargs())
 
 

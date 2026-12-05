@@ -23,7 +23,7 @@ One call per approximation, over an iterable of `(inputs, targets)` batches:
 import hessiankit as hk
 
 likelihood = hk.Categorical()  # or Bernoulli, Gaussian, FromHessian
-print(hk.plan(model, batches[0], likelihood))  # first: what the call will do
+print(hk.plan(model, next(iter(batches)), likelihood))  # first: what it will do
 result = hk.kfac(model, batches, likelihood)  # or hk.diagonal(...)
 kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
 ```
@@ -41,10 +41,16 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   labels (label `t` is token `t + 1`), not the logits, so the output keeps one
   position per token and the `-100` labels mask the layers too.
 - **Overrides:** `layers=`, `fisher=` (`"exact"`, `"mc"`, `"empirical"`),
-  `mc_samples=`, `form=` (`"expand"`, `"reduce"`). Pass `form="expand"` for
-  a reward model that scores both answers of a pair as positions: the default
-  reduce form cancels them, and the head's `G` is zero. For a finer mask per
-  layer, call `hk.compute` (one batch, by hand) with `masks=`.
+  `mc_samples=`, `form=` (`"expand"`, the default, or `"reduce"`). Reduce is
+  cheaper but cancels to zero when positions enter the output with opposite
+  signs: for a reward model that scores both answers of a pair as positions,
+  the head's `G` comes out zero. For a finer mask per layer, call
+  `hk.compute` (one batch, by hand) with `masks=`.
+- **Exact or Monte Carlo:** exact factors take one backward pass per output
+  position and class (or entry of an event), and the default switches to
+  Monte Carlo above `hk.EXACT_MAX_PASSES` (64). Both target the same matrix.
+  `hk.compute` with factors grouped `"columns"` gives Curvlinops' exact KFAC,
+  which differs when positions interact (attention).
 - **Uncovered:** layers without a rule (`nn.Embedding`, norms,
   `nn.MultiheadAttention`, GPT-2's `Conv1D`), frozen layers, tied weights and
   layers that run more than once. Trainable ones are reported, never dropped

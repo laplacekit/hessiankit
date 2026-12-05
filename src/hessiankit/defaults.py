@@ -3,11 +3,13 @@
 The rule looks at the likelihood and the output's shape, never at what the model is for:
 
 - Fisher: exact factors when they take at most `EXACT_MAX_PASSES` backward passes per
-  batch, else Monte Carlo with `MC_SAMPLES[method]` samples. KFAC groups exact factors by
-  `"columns"`, one pass per entry of an event; the diagonal groups them `"full"`, one pass
-  per position and entry. `"empirical"` only when asked.
-- KFAC form: `"expand"` when the output has several positions per example (a loss per
-  token or pixel), else `"reduce"`.
+  batch, else Monte Carlo with `MC_SAMPLES[method]` samples. Exact factors are grouped
+  `"full"`, one pass per output position and entry of an event, for KFAC and the diagonal
+  alike: that is the matrix MC estimates, so the result doesn't change its target at the
+  threshold. `"empirical"` only when asked.
+- KFAC form: `"expand"`. `"reduce"` only when asked: it sums a layer's output gradients
+  over its positions, which cancel to zero when positions enter the output with opposite
+  signs (a reward model's `r(a) - r(b)`).
 - Layers: every module whose type has a rule, whose own parameters all require grad, which
   ran exactly once in a forward on the first batch, and none of whose parameters is shared
   with another module. Every other trainable parameter is reported with the reason.
@@ -96,7 +98,7 @@ class Plan:
         >>> batch = (torch.randn(16, 4), torch.randint(0, 3, (16,)))
         >>> p = hk.plan(model, batch, hk.Categorical())
         >>> list(p.layers), p.fisher, p.form, p.backward_passes
-        (['0', '2'], 'exact', 'reduce', 3)
+        (['0', '2'], 'exact', 'expand', 3)
     """
 
     method: Method
@@ -373,12 +375,7 @@ def make_plan(
 
     if method == "kfac":
         if form == "auto":
-            chosen_form = "expand" if p > 1 else "reduce"
-            form_reason = (
-                f"the output has {p} positions per example"
-                if p > 1
-                else "the output has one position per example"
-            )
+            chosen_form, form_reason = "expand", _EXPAND
         else:
             chosen_form, form_reason = form, "given"
 
@@ -415,7 +412,7 @@ def _fisher(
 ) -> tuple[Fisher, str, int | None, int]:
     """The Fisher, why, its MC samples, and the backward passes per batch."""
 
-    exact = k if method == "kfac" else p * k
+    exact = p * k
     kinds = likelihood.fishers()
     name = type(likelihood).__name__
     passes = f"{exact} backward pass{'es' if exact != 1 else ''} per batch"
@@ -451,6 +448,9 @@ def _fisher(
         return kind, reason, samples, samples
 
     return kind, reason, None, 1
+
+
+_EXPAND = "reduce is opt-in: it cancels to zero when positions enter with opposite signs"
 
 
 def _kinds(kinds: frozenset[Fisher]) -> str:

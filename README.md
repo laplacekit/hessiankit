@@ -56,9 +56,12 @@ The defaults depend only on the likelihood and the shape of the output:
   adapters and the head. Every trainable parameter that is left out appears in
   `result.uncovered` with the reason.
 - Fisher: exact when that takes at most `hk.EXACT_MAX_PASSES` (64) backward passes per
-  batch, else Monte Carlo with `hk.MC_SAMPLES` samples (1 for KFAC, 8 for the diagonal).
-- KFAC form: expand when the output has several positions per example (a loss per token
-  or pixel), reduce when it has one.
+  batch, one per output position and class, else Monte Carlo with `hk.MC_SAMPLES` samples
+  (1 for KFAC, 8 for the diagonal). Exact and Monte Carlo target the same matrix, so the
+  result doesn't change meaning at the threshold.
+- KFAC form: expand. Reduce, which sums each layer's output gradients over its positions,
+  is cheaper but opt-in (`form="reduce"`): it cancels to zero when positions enter the
+  output with opposite signs, as the two answers of a reward model's pair do.
 - Masks: `position_mask=` (an attention mask, say) masks every layer with that many
   positions. Void labels (`ignore_index`) mask the output, and every layer with as many
   positions as the output. A layer with other positions (a downsampled convolution under

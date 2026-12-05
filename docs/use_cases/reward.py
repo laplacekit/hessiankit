@@ -6,7 +6,7 @@
 #
 # A reward model gives one number per answer and learns from pairs: two answers and which one a person preferred.
 # **laplacekit** gives each reward an error bar with a Laplace approximation.
-# Of the use cases here, this is the one where the default KFAC form is wrong.
+# Pairs are also why KFAC's default form is expand.
 
 # %%
 import torch
@@ -29,32 +29,33 @@ batches = [
     (torch.randn(32, 2, 6), torch.randint(0, 2, (32, 1)).float())
     for _ in range(4)
 ]
-likelihood = (
-    hk.Bernoulli()
-)  # Bradley-Terry: p(a preferred) = sigmoid(r(a) - r(b))
+# Bradley-Terry: p(a preferred) = sigmoid(r(a) - r(b))
+likelihood = hk.Bernoulli()
 
 print(hk.plan(scorer, batches[0], likelihood, forward=difference))
 
 # %% [markdown]
 # The two answers of a pair are two positions of each layer ($T = 2$), and the output, the difference of their rewards, has one position.
-# So the default rule picks KFAC's reduce form, which sums each layer's output gradients over its positions.
-# Here that sum cancels: the two answers enter the output with opposite signs, so the head's gradients at them are equal and opposite.
+# KFAC takes its expand form, which treats the two answers as separate examples:
 
 # %%
-reduce = hk.kfac(scorer, batches, likelihood, forward=difference)
+result = hk.kfac(scorer, batches, likelihood, forward=difference)
+
+print(result.kron["2"].g)
+
+# %% [markdown]
+# The reduce form, `form="reduce"`, sums each layer's output gradients over its positions first.
+# Here that sum cancels: the two answers enter the output with opposite signs, so the head's gradients at them are equal and opposite, and its $G$ is zero.
+
+# %%
+reduce = hk.kfac(scorer, batches, likelihood, forward=difference, form="reduce")
 
 print(reduce.kron["2"].g)
 
 # %% [markdown]
 # A zero $G$ would leave the head's posterior at the prior, as if the data said nothing about it.
-# The expand form treats the two answers as separate examples and doesn't cancel:
-
-# %%
-expand = hk.kfac(scorer, batches, likelihood, forward=difference, form="expand")
-
-print(expand.kron["2"].g)
-
-# %% [markdown]
+# The rule can't see signs, only shapes, so reduce is never the default.
+#
 # The exact diagonal is right with no choice to make, and it gives a check.
 # The head's bias adds the same number to both rewards, so it cancels in the difference, and the data say nothing about it: its diagonal is zero, while its weights' is not.
 
@@ -73,5 +74,5 @@ print(diag.diagonal["2"].bias, diag.diagonal["2"].weight.abs().max())
 #
 # ## When to override
 #
-# - Always pass `form="expand"` when the two answers of a pair are positions of the same call; or use `hk.diagonal`, which is exact.
+# - Don't pass `form="reduce"` when the two answers of a pair are positions of the same call: the head's $G$ comes out zero. For the diagonal without KFAC's approximation, use `hk.diagonal`, which is exact.
 # - Score both answers in one call, as positions `[N, 2, ...]`. A `forward` that calls the model once per answer runs every layer twice, and the defaults then leave every layer out (`ran 2 times` in `plan`).

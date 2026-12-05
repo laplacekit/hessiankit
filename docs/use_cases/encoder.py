@@ -60,7 +60,7 @@ print(hk.plan(model, batches[0], likelihood, **options))
 # `position_mask` returns the attention mask, so padded tokens add nothing to any factor.
 #
 # The layers are the `nn.Linear` inside each adapter and the head that peft trains; the frozen BERT weights aren't trainable, so they aren't listed at all.
-# The adapters see 12 tokens per sequence while the output has one position, so KFAC takes its reduce form, and three classes keep the Fisher exact.
+# The adapters see 12 tokens per sequence while the output has one position. KFAC takes its expand form, which treats the tokens as examples, and three classes keep the Fisher exact.
 #
 # The call itself:
 
@@ -94,5 +94,5 @@ print(all(same))
 # ## When to override
 #
 # - Without `position_mask`, the padded tokens count in every adapter's $A$ and in its number of positions. Always pass the attention mask when there is padding.
-# - The default form treats each sequence as one example. For a loss per token (token classification), the output has positions and the default is the expand form; see [LLMs](llm.py).
+# - `form="reduce"` sums each sequence's tokens before the outer product, which is cheaper and is the form [Eschenhagen et al. (2023)](https://arxiv.org/abs/2311.00636) derive for one loss per sequence. It is opt-in, since it cancels to zero when positions enter the output with opposite signs ([Reward models](reward.py)).
 # - `nn.MultiheadAttention`, `nn.Embedding`, norms and GPT-2's `Conv1D` have no rule; trainable parameters in them are listed under `uncovered`. Pass `rules=` with a [rule of your own](../quickstart/layers.py) to cover them.

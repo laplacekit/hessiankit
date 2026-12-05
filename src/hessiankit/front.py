@@ -78,7 +78,8 @@ def _no_layer_hint(reasons: Iterable[str]) -> str:
     if any(r.startswith("ran ") for r in reasons):
         hints.append(
             "A layer must run once per forward: call the model once per batch, with the two "
-            "sides of a pair as positions [N, 2, ...], say"
+            "sides of a pair as positions [N, 2, ...], say, or pass layers= without the "
+            "reused modules"
         )
 
     if any(r.startswith("no rule") for r in reasons):
@@ -136,7 +137,6 @@ def _front(
             f"{dict(plan.uncovered)}. {_no_layer_hint(plan.uncovered.values())}"
         )
 
-    grouping = "columns" if method == "kfac" else "full"
     gens: list[torch.Generator] = [] if generator is None else [generator]
     total = Result()
 
@@ -159,7 +159,7 @@ def _front(
                 fisher=plan.fisher,
                 mc_samples=plan.mc_samples or 1,
                 generator=gens[0],
-                grouping=grouping,
+                grouping="full",
             )
 
         pm = None if position_mask is None else position_mask(x)
@@ -210,10 +210,15 @@ def kfac(
 
     The choices come from the first batch (see `plan`, which prints them): the layers,
     exact factors when they take at most `EXACT_MAX_PASSES` backward passes per batch (one
-    per entry of an event, factors grouped by `"columns"`) else Monte Carlo with
-    `MC_SAMPLES["kfac"]` samples, and the form `"expand"` when the output has several
-    positions per example else `"reduce"`. Every batch then goes through `compute` with
-    them, and the results are added. The model is never changed.
+    per output position and entry of an event, factors grouped `"full"`) else Monte Carlo
+    with `MC_SAMPLES["kfac"]` samples, and the form `"expand"`. Exact and Monte Carlo
+    target the same matrix: MC draws each position's label independently, and `"full"`
+    is its expectation. Every batch then goes through `compute` with them, and the results
+    are added. The model is never changed.
+
+    `compute` with factors grouped `"columns"` gives Curvlinops' exact KFAC instead, which
+    keeps the cross terms between positions; it differs from `"full"` when positions
+    interact (attention, a convolution before an upsampling).
 
     Args:
         model: The model.
@@ -227,7 +232,9 @@ def kfac(
             and shares no parameter. Given, the list goes to `compute` as it is.
         fisher: `"auto"`, or `"exact"`, `"mc"` or `"empirical"`.
         mc_samples: Samples per example for `"mc"`; `None` takes `MC_SAMPLES["kfac"]`.
-        form: `"auto"`, or `"expand"` or `"reduce"`.
+        form: `"auto"` (`"expand"`), or `"expand"` or `"reduce"`. Reduce sums a layer's
+            output gradients over its positions before the outer product: cheaper, but it
+            cancels to zero when positions enter the output with opposite signs.
         forward: `forward(model, inputs)` returns the output tensor, the batch first. The
             default is `model(inputs)`; for a Hugging Face model,
             `lambda m, x: m(**x).logits`.
@@ -405,7 +412,7 @@ def plan(
           1.weight  no rule for LayerNorm
           1.bias    no rule for LayerNorm
         fisher: exact (3 backward passes per batch, at most EXACT_MAX_PASSES = 64)
-        form: reduce (the output has one position per example)
+        form: expand (reduce is opt-in: it cancels to zero when positions enter with opposite signs)
         backward passes per batch: 3
         memory: 1.4 KiB in float64
     """

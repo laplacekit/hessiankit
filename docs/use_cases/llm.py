@@ -66,8 +66,8 @@ print(hk.plan(model, batches[0], likelihood, **options))
 # We shift the labels, not the logits: label $t$ is token $t + 1$, so the logits keep one position per token, the same as the adapters.
 # Then the `-100` labels mask the adapters' positions too, and `plan` says `position_mask and output`: padding and prompt tokens add nothing to any factor.
 #
-# The output now has 16 positions per sequence, so KFAC takes its expand form.
-# The exact Fisher would take one backward pass per word of the vocabulary, 256 per batch here and 50,000 or more for a real model.
+# The output now has 16 positions per sequence, and KFAC takes its expand form.
+# The exact Fisher would take one backward pass per token and word of the vocabulary: $16 \times 256 = 4096$ per batch here, and a real vocabulary has tens of thousands of words.
 # So the default is Monte Carlo, with one sampled label per token and one backward pass per batch.
 
 # %%
@@ -106,4 +106,4 @@ for samples in (1, 16):
 #
 # - Few answer tokens: `mc_samples=16`, say, at 16 backward passes per batch.
 # - If the forward slices the logits (`logits[:, :-1]`) instead, the output has one position fewer than the adapters, and `plan` shows `position_mask` for them: the prompt tokens then count in each $A$. Shift the labels instead, as here.
-# - Full fine-tuning instead of LoRA: the defaults take every `nn.Linear`. An output layer tied to the embedding (`tie_word_embeddings=True`) shares its weight, so it is left out and listed under `uncovered`, with the embedding and the norms.
+# - Full fine-tuning instead of LoRA: the defaults take every `nn.Linear`. An output layer tied to the embedding (`tie_word_embeddings=True`) shares its weight, so it is left out and listed under `uncovered`, with the embedding and the norms. An untied `lm_head` is taken, and its $G$ is $V \times V$: about 20 GB in float64 for $V = 50{,}000$. The memory line of `plan` shows it; pass `layers=` without the head to leave it out.

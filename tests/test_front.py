@@ -48,7 +48,7 @@ def by_hand(name, case, plan, batch, method, fisher, generator=None, weights=Non
 
     x, y = batch
     model = Wrap(case.model, case.forward)
-    grouping = "columns" if method == "kfac" else "full"
+    grouping = "full"
 
     def factors(f):
         return case.likelihood.factors(
@@ -242,7 +242,9 @@ def test_no_layer_error_hints_by_reason():
         hk.kfac(scorer, [batch], hk.Bernoulli(), forward=twice)
 
     assert "once per forward" in str(error.value)
-    assert "layers=" not in str(error.value)
+
+    # Weight sharing or a looped block: the hint also says to leave the reused modules out.
+    assert "layers= without the reused modules" in str(error.value)
 
     norm = nn.Sequential(nn.LayerNorm(6)).to(DT)
 
@@ -303,10 +305,8 @@ def test_bernoulli_with_void_pixels_through_the_front_door(method):
 
     assert plan.output_positions == 4 and plan.event_axes == ()
 
-    grouping = "columns" if method == "kfac" else "full"
-
     def factors(f):
-        return lik.factors(f, y, fisher=plan.fisher, grouping=grouping)
+        return lik.factors(f, y, fisher=plan.fisher, grouping="full")
 
     want = hk.compute(
         model,
@@ -322,3 +322,86 @@ def test_bernoulli_with_void_pixels_through_the_front_door(method):
     )
 
     assert_same(got, want)
+
+
+def rel(a: Tensor, b: Tensor) -> float:
+    return ((a - b).norm() / b.norm()).item()
+
+
+def test_reward_head_g_is_nonzero_by_default_and_is_expand():
+    # r(a) - r(b): the two answers enter with opposite signs, so reduce would sum the head's
+    # output gradients to zero. The default is expand.
+    case = use_cases.reward()
+    got = hk.kfac(case.model, case.batches, case.likelihood, **case.kwargs())
+    plan = hk.plan(case.model, case.batches[0], case.likelihood, **case.kwargs())
+
+    assert plan.form == "expand"
+    assert got.kron["2"].g.abs().max() > 1e-3
+
+    want = hk.Result()
+
+    for batch in case.batches:
+        want = want + by_hand("reward", case, plan, batch, "kfac", "exact")
+
+    assert_same(got, want)
+
+    reduce = hk.kfac(case.model, case.batches, case.likelihood, form="reduce", **case.kwargs())
+
+    torch.testing.assert_close(reduce.kron["2"].g, torch.zeros(1, 1, dtype=DT))
+
+
+def test_exact_kfac_is_the_expectation_of_mc_on_attention():
+    # Positions interact through attention, so KFAC grouped "columns" keeps cross terms
+    # between positions that independent per-position draws average out. The front door's
+    # exact KFAC groups "full", the same matrix MC estimates: the mean of 20 seeds x 100
+    # draws (2,000 draws) lands within 5% on the attention and MLP layers, and "columns" is
+    # far from both. lm_head's G is 200 x 200 from 8 kept tokens, so its MC noise is larger
+    # (7.5% at 2,000 draws, 3.6% at 8,000: it shrinks as 1 / sqrt(draws)).
+    case = use_cases.lm()
+    kw = case.kwargs()
+    exact = hk.kfac(case.model, case.batches, case.likelihood, fisher="exact", **kw)
+    seeds = 20
+    mean = {k: torch.zeros_like(v.g) for k, v in exact.kron.items()}
+
+    for seed in range(seeds):
+        gen = torch.Generator().manual_seed(seed)
+        mc = hk.kfac(
+            case.model,
+            case.batches,
+            case.likelihood,
+            fisher="mc",
+            mc_samples=100,
+            generator=gen,
+            **kw,
+        )
+
+        for k, v in mc.kron.items():
+            mean[k] += v.g / seeds
+
+    for k, v in exact.kron.items():
+        assert rel(mean[k], v.g) < (0.1 if k == "lm_head" else 0.05), k
+
+    plan = hk.plan(case.model, case.batches[0], case.likelihood, fisher="exact", **kw)
+    model = Wrap(case.model, case.forward)
+    columns = hk.Result()
+
+    for x, y in case.batches:
+
+        def factors(f, y=y):
+            return case.likelihood.factors(f, y, fisher="exact", grouping="columns")
+
+        columns = columns + hk.compute(
+            model,
+            None,
+            x,
+            factors,
+            layers=["m.k", "m.v"],
+            kfac=plan.form,
+            dtype=DT,
+            **hand_masks("lm", x, y),
+        )
+
+    # k and v at token t reach every later output; q at token t reaches output t only, so
+    # its "columns" and "full" agree.
+    for k in "kv":
+        assert rel(columns.kron[f"m.{k}"].g, exact.kron[k].g) > 0.2, k
