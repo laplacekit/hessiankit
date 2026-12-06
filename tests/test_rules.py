@@ -325,7 +325,19 @@ def test_a_forward_that_changes_the_weights_computation_raises():
     y = torch.randint(0, 3, (8,))
     model = nn.Sequential(Scaled(4, 3)).to(DT).eval()
 
-    with pytest.raises(hk.FunctionalReuseError, match=r"(?s)nn\.Linear.*Scaled.*layers="):
+    with pytest.raises(
+        hk.FunctionalReuseError, match=r"(?s)nn\.Linear.*Scaled.*Drop 0 from layers="
+    ):
+        hk.diagonal(model, [(x, y)], hk.Categorical(), layers=["0"])
+
+
+def test_a_forward_that_changes_the_weights_computation_alone_says_what_to_pass():
+    torch.manual_seed(0)
+    x = torch.randn(8, 4, dtype=DT)
+    y = torch.randint(0, 3, (8,))
+    model = nn.Sequential(Scaled(4, 3)).to(DT).eval()
+
+    with pytest.raises(hk.FactorError, match=r"0\.weight.*subclasses nn\.Linear.*rules= with"):
         hk.diagonal(model, [(x, y)], hk.Categorical())
 
 

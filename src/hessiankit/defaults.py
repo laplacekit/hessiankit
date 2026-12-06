@@ -21,10 +21,12 @@ gradients on the first batch, never at what the model is for:
   A given `"expand"` or `"reduce"` applies to every layer, and a mapping by layer path to
   the layers it lists; a given `"reduce"` warns for a layer whose `r` is below
   `REDUCE_CANCEL_RATIO`.
-- Layers: every module whose type has a rule, whose own parameters all require grad, which
-  ran exactly once in a forward on the first batch, which the output depends on, and none
-  of whose parameters is shared with another module. Every other trainable parameter is
-  reported with the reason.
+- Layers: every module whose class, or a parent class, has a rule, whose own parameters all
+  require grad, which ran exactly once in a forward on the first batch, which the output
+  depends on, and none of whose parameters is shared with another module. A module whose
+  rule came from a parent class must also pass the reuse check on that forward: a subclass
+  whose output isn't its parent's (a norm with a fused activation) is left out. Every other
+  trainable parameter is reported with the reason.
 """
 
 import math

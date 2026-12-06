@@ -2,6 +2,7 @@
 
 import math
 import warnings
+from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass
 
@@ -467,3 +468,96 @@ def test_layernorm_in_a_padded_transformer_block():
         position_mask=case.position_mask,
         layers=["norm", "q", "head"],
     )
+
+
+# A subclass with a fused activation (timm's BatchNormAct2d) ----------------------------------
+
+
+class BNAct(nn.BatchNorm2d):
+    """A BatchNorm2d with a ReLU fused into its forward: its output isn't BatchNorm2d's."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        return torch.relu(super().forward(x))
+
+
+class PlainBN(nn.BatchNorm2d):
+    """A subclass that only changes `__init__`: its output is BatchNorm2d's."""
+
+    def __init__(self, c: int) -> None:
+        super().__init__(c, momentum=0.2)
+
+
+def fused_net(norm: type[nn.BatchNorm2d]) -> nn.Sequential:
+    """A conv, the norm as "bnact", then a pooled linear head, in eval mode."""
+
+    torch.manual_seed(0)
+    model = nn.Sequential(
+        OrderedDict(
+            conv=nn.Conv2d(3, 6, 3, padding=1),
+            bnact=batchnorm(norm, 6),
+            pool=nn.AdaptiveAvgPool2d(1),
+            flat=nn.Flatten(),
+            fc=nn.Linear(6, 4),
+        )
+    )
+
+    return model.to(DT).eval()
+
+
+def fused_batch() -> tuple[Tensor, Tensor]:
+    torch.manual_seed(1)
+
+    return torch.randn(5, 3, 4, 4, dtype=DT), torch.randint(0, 4, (5,))
+
+
+FUSED_REASON = (
+    "its class BNAct subclasses nn.BatchNorm2d, but its output isn't nn.BatchNorm2d's, "
+    "so nn.BatchNorm2d's rule doesn't apply"
+)
+
+
+def test_plan_lists_a_norm_with_a_fused_activation_as_uncovered():
+    plan = hk.plan(fused_net(BNAct), fused_batch(), hk.Categorical())
+
+    assert list(plan.layers) == ["conv", "fc"]
+    assert dict(plan.uncovered) == {"bnact.weight": FUSED_REASON, "bnact.bias": FUSED_REASON}
+    assert FUSED_REASON in str(plan)
+
+
+def test_front_door_leaves_out_a_norm_with_a_fused_activation():
+    model = fused_net(BNAct)
+    data = fused_batch()
+
+    for method in (hk.kfac, hk.diagonal):
+        got = method(model, [data], hk.Categorical())
+        want = method(model, [data], hk.Categorical(), layers=["conv", "fc"])
+
+        assert dict(got.uncovered) == {"bnact.weight": FUSED_REASON, "bnact.bias": FUSED_REASON}
+
+        for name in ("conv", "fc"):
+            mine = got.kron[name] if method is hk.kfac else got.diagonal[name]
+            theirs = want.kron[name] if method is hk.kfac else want.diagonal[name]
+
+            torch.testing.assert_close(
+                mine.flat() if method is hk.diagonal else mine.a,
+                (theirs.flat() if method is hk.diagonal else theirs.a),
+            )
+
+            if method is hk.kfac:
+                torch.testing.assert_close(mine.g, theirs.g)
+
+
+def test_a_norm_with_a_fused_activation_named_in_layers_raises_with_the_hint():
+    with pytest.raises(
+        hk.FunctionalReuseError, match=r"(?s)nn\.BatchNorm2d.*BNAct.*Drop bnact from layers="
+    ):
+        hk.diagonal(
+            fused_net(BNAct), [fused_batch()], hk.Categorical(), layers=["conv", "bnact", "fc"]
+        )
+
+
+def test_a_subclass_that_only_changes_init_stays_covered():
+    plan = hk.plan(fused_net(PlainBN), fused_batch(), hk.Categorical())
+
+    assert list(plan.layers) == ["conv", "bnact", "fc"]
+    assert dict(plan.uncovered) == {}

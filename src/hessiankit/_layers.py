@@ -1,26 +1,33 @@
 """The front door's default layers: a probe forward, and why each module is left out."""
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 import torch
 from torch import Tensor, nn
 from torch.utils.hooks import RemovableHandle
 
-from hessiankit._capture import parameters
-from hessiankit.errors import UnsupportedLayerError
-from hessiankit.rules import LayerRule, _rule_for
+from hessiankit._capture import Resolved, check_reuse, parameters, shown
+from hessiankit.errors import FunctionalReuseError, UnsupportedLayerError
+from hessiankit.rules import LayerRule, _rule_for, _rule_owner
 
 Call = Callable[[Mapping[str, Tensor], Any], Any]
 
 
 @dataclass(frozen=True)
 class Probe:
+    """What the probe forward left.
+
+    `foreign` maps each module whose rule came from a parent class, and whose output on the
+    probe isn't that parent's, to the parent class.
+    """
+
     output: Any
     counts: Mapping[int, int]
     inputs: Mapping[int, Tensor]
     reached: frozenset[int]
+    foreign: Mapping[int, type[nn.Module]] = field(default_factory=dict)
 
 
 def probe(
@@ -30,14 +37,21 @@ def probe(
 
     The parameters are detached and the buffers cloned, as in `compute`, so a forward that
     updates buffers leaves the model alone. The output of each module with a rule gets a
-    zero added that requires grad; one backward pass of the output's sum then tells which of
-    those modules the output depends on. Hooks are removed before this returns.
+    zero added that requires grad; one backward pass of the output against a fixed random
+    vector then tells which of those modules the output depends on. Hooks are removed
+    before this returns.
+
+    The same pass runs the reuse check on each layer whose rule came from a parent class
+    (`inherited`), so a subclass whose forward computes something else (a norm with a fused
+    activation) is found before any batch is computed.
     """
 
     counts: dict[int, int] = {}
     saved: dict[int, Tensor] = {}
     zeros: dict[int, Tensor] = {}
+    grads: dict[int, Tensor] = {}
     handles: list[RemovableHandle] = []
+    candidates = inherited(model, rules)
 
     def hook(module: nn.Module, args: tuple[Any, ...], out: Any) -> Any:
         key = id(module)
@@ -54,10 +68,14 @@ def probe(
 
         zero = torch.zeros((), dtype=out.dtype, device=out.device, requires_grad=True)
         zeros[key] = zero
+        out = out + zero
 
-        return out + zero
+        if key in candidates:
+            out.register_hook(lambda g: grads.__setitem__(key, g.detach()))
 
-    call_params, _ = parameters(model, None, [])
+        return out
+
+    call_params, copies = parameters(model, None, list(candidates.values()))
 
     try:
         for module in model.modules():
@@ -70,16 +88,79 @@ def probe(
             handle.remove()
 
     reached: set[int] = set()
+    foreign: dict[int, type[nn.Module]] = {}
 
     if isinstance(output, Tensor) and output.requires_grad and zeros:
         keys = list(zeros)
-        grads = torch.autograd.grad(output.sum(), [zeros[k] for k in keys], allow_unused=True)
-        reached = {k for k, g in zip(keys, grads, strict=True) if g is not None}
+        names = list(copies)
+        # Any vector finds the layers the output depends on; a random one, unlike ones,
+        # doesn't vanish on an output that sums to a constant (a softmax).
+        gen = torch.Generator(device=output.device).manual_seed(0)
+        vector = torch.randn(output.shape, generator=gen, dtype=output.dtype, device=output.device)
+        found = torch.autograd.grad(
+            output, [zeros[k] for k in keys] + [copies[n] for n in names], vector, allow_unused=True
+        )
+        reached = {k for k, g in zip(keys, found, strict=False) if g is not None}
+        by_name = dict(zip(names, found[len(keys) :], strict=True))
+
+        for key, layer in candidates.items():
+            if key in reached and key in grads and counts.get(key) == 1 and key in saved:
+                if not _reuse_holds(layer, saved[key], grads[key], by_name, output.dtype):
+                    foreign[key] = layer.rule_of
 
     if isinstance(output, Tensor):
         output = output.detach()
 
-    return Probe(output, counts, saved, frozenset(reached))
+    return Probe(output, counts, saved, frozenset(reached), foreign)
+
+
+def inherited(model: nn.Module, rules: Mapping[type[nn.Module], LayerRule]) -> dict[int, Resolved]:
+    """The modules, by id, whose rule came from a parent class and that can be layers."""
+
+    found: dict[int, Resolved] = {}
+
+    for name, sub in model.named_modules():
+        owner = _rule_owner(sub, rules)
+        own = dict(sub.named_parameters(recurse=False))
+
+        if owner is None or owner is type(sub) or "weight" not in own:
+            continue
+
+        if set(own) - {"weight", "bias"} or not all(p.requires_grad for p in own.values()):
+            continue
+
+        bias = _join(name, "bias") if "bias" in own else None
+        found[id(sub)] = Resolved(name, sub, rules[owner], _join(name, "weight"), bias, owner)
+
+    return found
+
+
+def _reuse_holds(
+    layer: Resolved, x: Tensor, g: Tensor, grads: Mapping[str, Tensor | None], dtype: torch.dtype
+) -> bool:
+    """Whether the reuse check passes, or says nothing, on the probe's backward pass.
+
+    A layer its rule refuses is left to `why_not`, which reports the refusal.
+    """
+
+    try:
+        layer.rule.check(layer.module, x, layer.name)
+    except UnsupportedLayerError:
+        return True
+
+    tol = 1e-8 if dtype == torch.float64 else 1e-3
+
+    try:
+        d = layer.rule.grads(layer.module, g)
+        check_reuse(layer, d, layer.rule.inputs(layer.module, x), grads, tol)
+    except FunctionalReuseError:
+        return False
+    except RuntimeError:
+        # The rule can't lay out this output (another shape than the parent's), which is
+        # the same finding.
+        return False
+
+    return True
 
 
 def check_names(
@@ -196,6 +277,14 @@ def why_not(
         rule.check(sub, run.inputs[id(sub)], path)
     except UnsupportedLayerError as error:
         return f"its rule refuses its input: {error}"
+
+    parent = run.foreign.get(id(sub))
+
+    if parent is not None:
+        return (
+            f"its class {type(sub).__name__} subclasses {shown(parent)}, but its output isn't "
+            f"{shown(parent)}'s, so {shown(parent)}'s rule doesn't apply"
+        )
 
     return None
 

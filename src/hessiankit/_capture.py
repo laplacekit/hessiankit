@@ -325,15 +325,18 @@ def _parent_hint(layer: Resolved) -> str:
     if layer.rule_of is cls:
         return ""
 
-    parent = layer.rule_of
-    shown = "nn." + parent.__name__ if parent.__module__.startswith("torch.nn") else parent.__name__
-
     return (
-        f" The rule is the one for {shown}, a parent class of {cls.__name__}, and "
-        f"{cls.__name__}'s forward may compute something else. Leave {layer.name} out of "
-        f"layers=, or pass a rule for {cls.__name__} in "
-        f"rules={{**hk.DEFAULT_RULES, {cls.__name__}: ...}}"
+        f" The rule is the one for {shown(layer.rule_of)}, a parent class of {cls.__name__}, "
+        f"and {cls.__name__}'s forward may compute something else. Drop {layer.name} from "
+        f"layers= (without layers=, pass hk.plan(...)'s layers without {layer.name}), or "
+        f"pass a rule for {cls.__name__} in rules={{**hk.DEFAULT_RULES, {cls.__name__}: ...}}"
     )
+
+
+def shown(cls: type) -> str:
+    """A class's name as the messages show it: `nn.` before torch's own layers."""
+
+    return "nn." + cls.__name__ if cls.__module__.startswith("torch.nn") else cls.__name__
 
 
 def _full(prefix: str, name: str) -> str:

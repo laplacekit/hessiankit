@@ -129,6 +129,11 @@ def _no_layer_hint(reasons: Iterable[str]) -> str:
     if any(r.startswith("no rule") for r in reasons):
         hints.append("Pass rules= with a LayerRule for the missing layer types")
 
+    if any(r.startswith("its class ") for r in reasons):
+        hints.append(
+            "Pass rules= with a LayerRule for the subclasses whose output isn't their parent's"
+        )
+
     return ". ".join(hints) or "Pass layers=... with layers that have a rule"
 
 
@@ -398,10 +403,11 @@ def kfac(
             likelihood needs them (void labels, `hk.FromLoss`).
         likelihood: `hk.Categorical`, `hk.Bernoulli`, `hk.Gaussian`, `hk.FromHessian`,
             `hk.FromLoss`, or any `Likelihood`.
-        layers: Module paths to compute for. `None` picks every module whose type has a
-            rule, whose own parameters all require grad, which ran once on the first batch,
-            which the output depends on, and which shares no parameter. Given, the list goes
-            to `compute` as it is.
+        layers: Module paths to compute for. `None` picks every module whose class, or a
+            parent class, has a rule, whose own parameters all require grad, which ran once
+            on the first batch, which the output depends on, and which shares no parameter.
+            A subclass whose output isn't its parent's, found by the reuse check on the
+            first batch, is left out. Given, the list goes to `compute` as it is.
         fisher: `"auto"`, or `"exact"`, `"mc"` or `"empirical"`.
         mc_samples: Samples per example for `"mc"`; `None` takes `MC_SAMPLES["kfac"]`.
             With `fisher="exact"` or `"empirical"` it raises `ConfigurationError`.
@@ -784,10 +790,11 @@ def plan(
     """What `kfac`, `ekfac`, `diagonal` or `estimate` would do on this batch, without computing.
 
     The model runs forward once, with its buffers cloned, to find the layers and the
-    output's shape, and one backward pass of the output's sum finds the layers it depends
-    on. For KFAC with one output position per example, one more forward and backward pass,
-    of a random combination of the output factors, estimates each layer's coherence `r`
-    and the form it implies; no Hessian of the model is computed. The options are those
+    output's shape, and one backward pass finds the layers it depends on and runs the reuse
+    check on the layers whose rule came from a parent class. For KFAC with one output
+    position per example, one more forward and backward pass, of a random combination of
+    the output factors, estimates each layer's coherence `r` and the form it implies; no
+    Hessian of the model is computed. The options are those
     of `kfac` (`form` only with `method="kfac"` or `"ekfac"`); `generator` and
     `create_graph` don't change the plan and are taken so the same keywords work for all.
     `method` is `"kfac"`, `"ekfac"` (KFAC's choices with `MC_SAMPLES["ekfac"]`, for its two
