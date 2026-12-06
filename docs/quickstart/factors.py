@@ -4,8 +4,15 @@
 # jupyter: python3
 # ---
 #
-# **hessiankit** works with output factors: vectors in the model's output space whose outer products sum to the Hessian of the loss with respect to the output.
-# Backpropagating each factor through the model and summing the outer products of the results gives the GGN.
+# The generalized Gauss-Newton matrix (GGN) of the parameters $\theta$ is
+#
+# $$
+# \sum_n J_n^\top H_n J_n ,
+# $$
+#
+# with $J_n = \partial f_n / \partial \theta$ the Jacobian of example $n$'s output $f_n$, and $H_n$ the Hessian of its loss with respect to $f_n$.
+# **hessiankit** never forms $J_n$.
+# It writes $H_n$ as a sum of outer products of output factors, $H_n = \sum_e v_{n,e} v_{n,e}^\top$, and backpropagates each factor, so that $J_n^\top H_n J_n = \sum_e (J_n^\top v_{n,e})(J_n^\top v_{n,e})^\top$.
 #
 # Let's take a 3-class classifier with four examples.
 
@@ -39,21 +46,10 @@ print(torch.allclose(fac.dense(), H))
 
 # %% [markdown]
 # ::: {.callout-note collapse="true" title="The math"}
-# Write the negative log-likelihood of one example as $L(f)$, with $f$ the model's output, and $H = \nabla_f^2 L$.
-# Output factors are vectors $v_1, \dots, v_E$ with
-#
-# $$
-# H = \sum_{e=1}^{E} v_e v_e^\top .
-# $$
-#
-# For the softmax with probabilities $p$, $H = \operatorname{diag}(p) - p p^\top$, and the factors are $v_c = \sqrt{p_c}\,(e_c - p)$.
-# The GGN of a parameter block $\theta$ is $J^\top H J$ with $J = \partial f / \partial \theta$, so
-#
-# $$
-# J^\top H J = \sum_e (J^\top v_e)(J^\top v_e)^\top ,
-# $$
-#
-# and each $J^\top v_e$ is one backward pass.
+# For the softmax with probabilities $p$, the Hessian of the cross-entropy in the logits is $H = \operatorname{diag}(p) - p p^\top$.
+# Its factors are $v_c = \sqrt{p_c}\,(e_c - p)$, one per class $c$, with $e_c$ the $c$-th unit vector:
+# $\sum_c v_c v_c^\top = \operatorname{diag}(p) - 2 p p^\top + (\sum_c p_c)\, p p^\top = H$.
+# Each $J^\top v_c$ is one backward pass.
 # :::
 #
 # `hk.bernoulli` and `hk.gaussian` work the same way.
@@ -121,3 +117,96 @@ print(result.fisher, result.mc_samples)
 # %% [markdown]
 # Exact factors take one backward pass each, so the cost grows with the size of the output.
 # The default, `fisher="auto"`, uses them when the first batch needs at most `hk.EXACT_MAX_PASSES` (64) passes, and the [Monte Carlo Fisher](fisher.py) otherwise.
+#
+# ## The types side by side
+#
+# The [Monte Carlo Fisher](fisher.py) and the [empirical Fisher](empirical.py) replace $H_n$ by other matrices, so they give other blocks.
+# We take the last layer of the small classifier the factorization pages share (4 inputs, 8 hidden units, 3 classes, trained on 64 points), whose block is $27 \times 27$, and build it with `hk.dense` for each `fisher=`:
+
+# %%
+torch.manual_seed(0)
+inputs = torch.randn(64, 4, dtype=torch.float64)
+labels = inputs[:, :3].argmax(1)  # the largest of the first three inputs
+mlp = nn.Sequential(nn.Linear(4, 8), nn.Tanh(), nn.Linear(8, 3)).double()
+
+opt = torch.optim.Adam(mlp.parameters(), lr=0.05)
+for _ in range(100):
+    opt.zero_grad()
+    nn.functional.cross_entropy(mlp(inputs), labels).backward()
+    opt.step()
+
+mlp.eval()
+data = [(inputs, labels)]
+
+
+def block(fisher, **kwargs):
+    result = hk.dense(
+        mlp, data, hk.Categorical(), layers=["2"], fisher=fisher, **kwargs
+    )
+    return result.dense["2"].matrix
+
+
+exact = block("exact")
+mc_1 = block("mc", mc_samples=1, generator=torch.Generator().manual_seed(2))
+mc_16 = block("mc", mc_samples=16, generator=torch.Generator().manual_seed(2))
+emp = block("empirical")
+
+
+def error(approx):
+    return torch.linalg.norm(approx - exact) / torch.linalg.norm(exact)
+
+
+for name, m in [("1 sample", mc_1), ("16 samples", mc_16), ("empirical", emp)]:
+    print(f"{name}: relative error {error(m):.2f}")
+
+# %%
+#| code-fold: true
+#| code-summary: "The plotting code"
+#| fig-cap: "One Monte Carlo sample gives a noisy block, 16 samples come close to the exact GGN, and the empirical Fisher is a much smaller matrix, almost white on this scale."
+import matplotlib.pyplot as plt
+from matplotlib.colors import LinearSegmentedColormap
+
+grey = "#888888"  # reads on the light and on the dark theme
+plt.rcParams.update({
+    "figure.facecolor": "none",
+    "text.color": grey,
+    "axes.edgecolor": grey,
+    "axes.labelcolor": grey,
+    "xtick.color": grey,
+    "ytick.color": grey,
+})  # fmt: skip
+signed = LinearSegmentedColormap.from_list(
+    "signed", ["#C2410C", "#F3F4F6", "#0F766E"]
+)
+
+
+def heatmaps(panels):
+    """Matrices side by side, on one colour scale centred at 0."""
+
+    vmax = max(m.abs().max().item() for m in panels.values())
+    widths = [1] * len(panels) + [0.05]
+    fig, axes = plt.subplots(
+        1, len(panels) + 1, figsize=(7, 2.5), width_ratios=widths
+    )
+
+    for ax, (title, m) in zip(axes, panels.items(), strict=False):
+        image = ax.imshow(m, cmap=signed, vmin=-vmax, vmax=vmax)
+        ax.set_title(title, fontsize=10)
+        ax.set_xticks([])
+        ax.set_yticks([])
+
+    fig.colorbar(image, cax=axes[-1])
+    fig.tight_layout()
+    plt.show()
+
+
+heatmaps({
+    "exact GGN": exact,
+    f"1 sample ({error(mc_1):.2f})": mc_1,
+    f"16 samples ({error(mc_16):.2f})": mc_16,
+    f"empirical ({error(emp):.2f})": emp,
+})  # fmt: skip
+
+# %% [markdown]
+# The numbers in the titles are the relative errors against the exact GGN.
+# The Monte Carlo page shows how the error falls with the number of samples, and the empirical Fisher page why that one is so small here.

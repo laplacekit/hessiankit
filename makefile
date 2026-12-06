@@ -35,6 +35,10 @@ typecheck:
 # The same gate CI runs.
 check: lint typecheck test
 
+# The docs kernels run docs/ipython/profile_default/startup/ first, which sets the figures'
+# font to the Inter Display shipped in docs/assets/fonts.
+docs-reference docs docs-serve: export IPYTHONDIR = $(CURDIR)/docs/ipython
+
 docs-reference:
 	$(UV) --group docs python docs/quartodoc_build.py build --config docs/_quarto.yml
 

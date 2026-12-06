@@ -9,7 +9,7 @@ import yaml
 ROOT = pathlib.Path(__file__).parents[1]
 DOCS = ROOT / "docs"
 
-BINARY = {".png", ".woff2"}
+BINARY = {".png", ".ttf", ".woff2"}
 HOME_PATH = re.compile(r"/Users/|/home/|~/")
 
 
