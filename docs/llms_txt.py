@@ -50,7 +50,10 @@ COMMON_TASKS = [
     " (quickstart/predictions.py).",
     "- EKFAC (KFAC's eigenbases, the GGN's diagonal in them, exact trace):"
     " `hk.ekfac(model, batches, likelihood)`, two passes, so `batches` is a"
-    " list or a `DataLoader`. See KFAC (quickstart/kfac.py).",
+    " list or a `DataLoader`. See EKFAC (quickstart/ekfac.py).",
+    "- A layer's whole GGN block: `hk.dense(model, batches, likelihood,"
+    " layers=[...])`; its top eigenpairs: `hk.low_rank(result.dense, k)` or"
+    " `hk.low_rank(result.ekfac, k)`. See Dense blocks and Low-rank.",
     "- A layer type without a rule: a `LayerRule` in"
     " `rules={**hk.DEFAULT_RULES, MyLayer: MyRule()}`. See Your own layers.",
 ]
@@ -97,15 +100,29 @@ DESCRIPTIONS = {
     " and how other libraries compare.",
     "quickstart/basics.py": "The front door: `hk.kfac`, `hk.diagonal`,"
     " `hk.plan`, the defaults and their overrides.",
-    "quickstart/factors.py": "Output factors: the loss Hessian in the outputs"
-    " as a sum of outer products; exact, Monte Carlo, empirical.",
+    "quickstart/factors.py": "The GGN from exact output factors: the loss"
+    " Hessian in the outputs as a sum of outer products, likelihood objects.",
+    "quickstart/fisher.py": 'The Fisher by Monte Carlo (`fisher="mc"`):'
+    " when the front door picks it, `mc_samples`, generators.",
+    "quickstart/empirical.py": "The empirical Fisher"
+    ' (`fisher="empirical"`): the gradient outer product, and how far it is'
+    " from the GGN.",
+    "quickstart/any_loss.py": "Any loss: `hk.from_dense`, `hk.FromLoss`,"
+    " `hk.FromHessian`, and the signed GGN of a loss that isn't convex.",
     "quickstart/diagonal.py": "The exact GGN diagonal by hand: several"
     " positions, signed factors, models that return more than a tensor.",
     "quickstart/kfac.py": "KFAC's factors, expand and reduce, a Kronecker"
-    " Laplace posterior, grouped convolutions, EKFAC (`hk.ekfac`).",
+    " Laplace posterior, grouped convolutions.",
+    "quickstart/ekfac.py": "EKFAC (`hk.ekfac`): KFAC's eigenbases with the"
+    " GGN's diagonal in them, two passes, its posterior.",
+    "quickstart/dense.py": "Dense blocks (`hk.dense`): each layer's whole GGN"
+    " block, its posterior, and the memory limit.",
+    "quickstart/low_rank.py": "Low-rank (`hk.low_rank`): the top eigenpairs"
+    " of EKFAC or dense blocks across layers.",
     "quickstart/masks.py": "Masks and per-example weights: padding, void"
     " labels, weighted examples.",
-    "quickstart/predictions.py": "From the diagonal, KFAC or EKFAC to a"
+    "quickstart/predictions.py": "From the diagonal, KFAC, EKFAC, dense or"
+    " low-rank blocks to a"
     " posterior, the prior precision by marginal likelihood, and linearized"
     " predictions (probit, Monte Carlo, per-pixel variance), in plain torch.",
     "quickstart/by_hand.py": "`hk.compute`: one batch, every choice by hand.",
@@ -117,6 +134,7 @@ DESCRIPTIONS = {
     " `hk.estimate`, `hessiankit.testing.check_reduction`, unit-wise blocks,"
     " and KFOC by power iteration over several passes.",
     "conventions.qmd": "Every formula, the masks' rules, KFAC's form, EKFAC,"
+    " dense and low-rank blocks,"
     " bfloat16 and float16 models, and the correspondence with Curvlinops and"
     " BackPACK.",
     "use_cases/classifier.py": "A CNN classifier: pooled convolutions take"

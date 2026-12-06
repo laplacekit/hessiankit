@@ -1,6 +1,6 @@
 # %% [markdown]
 # ---
-# title: Exact diagonal
+# title: Diagonal
 # jupyter: python3
 # ---
 #
@@ -68,7 +68,7 @@ print(torch.allclose(small.diagonal["0"].weight, result.diagonal["0"].weight))
 #
 # ## Signed factors
 #
-# Factors from `hk.from_dense` can carry the sign $-1$ when the output Hessian is indefinite (the Student-t of the [Output factors](factors.py) page).
+# Factors from `hk.from_dense` can carry the sign $-1$ when the output Hessian is indefinite (the Student-t of the [Any loss](any_loss.py) page).
 # `compute` takes them as they are, so the result is the diagonal of $\sum_n J_n^\top H_n J_n$, which can be negative:
 
 # %%

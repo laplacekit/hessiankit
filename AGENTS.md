@@ -1,7 +1,8 @@
 # AGENTS.md
 
 **hessiankit**: Hessian approximations for PyTorch models. It computes the exact
-GGN diagonal, the KFAC factors (expand and reduce) and EKFAC, with masks and
+GGN diagonal, the KFAC factors (expand and reduce), EKFAC, the dense GGN block
+of each layer and low-rank approximations of the last two, with masks and
 per-example weights, from module hooks and plain autograd. It depends on
 `torch` alone.
 
@@ -25,7 +26,7 @@ import hessiankit as hk
 model.eval()  # batch statistics and dropout would make the result wrong
 likelihood = hk.Categorical()  # or Bernoulli, Gaussian, FromLoss, FromHessian
 print(hk.plan(model, next(iter(batches)), likelihood))  # first: what it will do
-result = hk.kfac(model, batches, likelihood)  # or hk.diagonal(...), hk.ekfac(...)
+result = hk.kfac(model, batches, likelihood)  # or hk.diagonal, hk.ekfac, hk.dense
 kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
 ```
 
@@ -126,6 +127,19 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   pass), so `batches` must be a list or a `DataLoader`; an iterator raises.
   No `create_graph`. The precision is
   `(Q_G ⊗ Q_A) diag(n_data * scale / W + tau) (Q_G ⊗ Q_A)^T`.
+- **Dense blocks:** `hk.dense` takes `hk.kfac`'s keywords minus `form` and
+  gives `result.dense[name]`, a `LayerDense` whose `matrix` `[P, P]` is in the
+  gradient-matrix order. It takes signed factors. Before any data it raises
+  `ConfigurationError` above `hk.DENSE_MAX_ENTRIES` entries in all; pass
+  `layers=`, or `hk.estimate` with `hk.Dense` to go past it.
+- **Low rank:** `hk.low_rank(result.ekfac, k)` or `hk.low_rank(result.dense, k)`
+  keeps the top `k` eigenpairs over all the given layers (`LayerLowRank`:
+  `vectors`, `values`, `total_weight`), ranked by `|value|`, with no pass of
+  its own.
+- The docs' Quickstart has a page per Hessian type (GGN, Monte Carlo Fisher,
+  empirical Fisher, any loss) and per Hessian factorization (diagonal, KFAC,
+  EKFAC, dense blocks, low-rank); Home and the README hold the type by
+  factorization table.
 - The docs' "Use cases" pages (classifier, encoder with LoRA, LLM,
   segmentation, diffusion, reward model) show each case end to end.
 

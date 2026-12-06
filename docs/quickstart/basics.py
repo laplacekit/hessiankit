@@ -87,3 +87,5 @@ print(variance["2.weight"][0])
 #
 # The defaults look at the likelihood, the shape of the output and, for KFAC's form, the output gradients on the first batch.
 # Padding in models with several positions per example (tokens) goes in `position_mask=`, and models that don't return their output as a tensor take `forward=`; [By hand](by_hand.py) shows the layer underneath, where we make every choice ourselves.
+#
+# The pages under Hessian type go through what we approximate (the GGN, the Fisher, the empirical Fisher, any loss), and those under Hessian factorization the structure we keep of each layer's block (the diagonal, KFAC, EKFAC, dense blocks, low-rank).

@@ -66,33 +66,45 @@ website:
       title: Quickstart
       style: floating
       contents:
-        - section: Start
+        - text: Basics
+          href: quickstart/basics.py
+        # What is approximated: the likelihood and `fisher=`.
+        - section: Hessian type
           contents:
-            - text: Basics
-              href: quickstart/basics.py
-            - text: Output factors
+            - text: GGN (exact)
               href: quickstart/factors.py
-            - text: Exact diagonal
-              href: quickstart/diagonal.py
-        - section: KFAC
+            - text: Fisher (Monte Carlo)
+              href: quickstart/fisher.py
+            - text: Empirical Fisher
+              href: quickstart/empirical.py
+            - text: Any loss
+              href: quickstart/any_loss.py
+        # The structure kept of each layer's block.
+        - section: Hessian factorization
           contents:
+            - text: Diagonal
+              href: quickstart/diagonal.py
             - text: KFAC
               href: quickstart/kfac.py
-            - text: Masks and weights
-              href: quickstart/masks.py
-        - section: Going further
-          contents:
-            - text: From factors to predictions
-              href: quickstart/predictions.py
-            - text: By hand
-              href: quickstart/by_hand.py
-            - text: Differentiating
-              href: quickstart/differentiating.py
-            - text: Your own layers
-              href: quickstart/layers.py
-            - text: Your own approximation
-              href: quickstart/extending.py
-        # The formulas of every page, the diagonal's and KFAC's alike.
+            - text: EKFAC
+              href: quickstart/ekfac.py
+            - text: Dense blocks
+              href: quickstart/dense.py
+            - text: Low-rank
+              href: quickstart/low_rank.py
+        - text: Masks and weights
+          href: quickstart/masks.py
+        - text: From factors to predictions
+          href: quickstart/predictions.py
+        - text: By hand
+          href: quickstart/by_hand.py
+        - text: Differentiating
+          href: quickstart/differentiating.py
+        - text: Your own layers
+          href: quickstart/layers.py
+        - text: Your own approximation
+          href: quickstart/extending.py
+        # The formulas of every page, for every type and factorization.
         - text: Conventions
           href: conventions.qmd
     # One page per use case, on tiny random models.
@@ -156,18 +168,20 @@ quartodoc:
         - kind: page
           path: front_door
           summary:
-            name: kfac, ekfac, diagonal, estimate, plan
-            desc: KFAC, EKFAC, the GGN diagonal, any reductions, and what they would do, with defaults.
+            name: kfac, ekfac, diagonal, dense, estimate, plan
+            desc: KFAC, EKFAC, the GGN diagonal, dense blocks, any reductions, and what they would do, with defaults.
           contents:
             - kfac
             - ekfac
             - diagonal
+            - dense
             - estimate
             - plan
         - Plan
         - LayerInfo
         - Batch
         - EXACT_MAX_PASSES
+        - DENSE_MAX_ENTRIES
         - MC_SAMPLES
         - REDUCE_COHERENCE
         - REDUCE_CANCEL_RATIO
@@ -185,6 +199,7 @@ quartodoc:
         - Diagonal
         - KFAC
         - EKFAC
+        - Dense
         - KFACType
         - APositions
         - ConvGroups
@@ -201,6 +216,12 @@ quartodoc:
         - LayerDiagonal
         - LayerKron
         - LayerEKFAC
+        - LayerDense
+        - LayerLowRank
+    - title: Low rank
+      desc: The top eigenpairs of EKFAC or dense blocks, across layers.
+      contents:
+        - low_rank
     - title: Output factors
       desc: Vectors at the model output whose outer products sum to the loss Hessian.
       contents:

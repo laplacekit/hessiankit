@@ -310,12 +310,12 @@ print(torch.allclose(logit_variance(x_test[:5], tau_kron), dense))
 
 
 # %%
-def probit(xb, tau, eig=eig):
+def probit(xb, tau, eig=eig, variance=logit_variance):
     with torch.no_grad():
         m = model(xb)
 
     C = torch.eye(4, dtype=torch.float64) - 1 / 4
-    v = (C @ logit_variance(xb, tau, eig) @ C).diagonal(dim1=1, dim2=2)
+    v = (C @ variance(xb, tau, eig) @ C).diagonal(dim1=1, dim2=2)
     return (m @ C / (1 + math.pi / 8 * v).sqrt()).softmax(-1)
 
 
@@ -396,7 +396,7 @@ report("MC far", linearized(x_far, tau_kron).softmax(-1).mean(0))
 #
 # ## EKFAC
 #
-# EKFAC keeps KFAC's eigenbases and puts the GGN's own diagonal in them in place of the products $\lambda^G_i \lambda^A_j$ (see [KFAC](kfac.py#ekfac)).
+# EKFAC keeps KFAC's eigenbases and puts the GGN's own diagonal in them in place of the products $\lambda^G_i \lambda^A_j$ (see [EKFAC](ekfac.py)).
 # Everything above runs on the eigenvalues and the two bases of each layer, so the EKFAC posterior is the same code with `n_data * scale / total_weight` as the eigenvalues:
 
 # %%
@@ -424,6 +424,70 @@ report("EKFAC far", probit(x_far, tau_ekfac, eig_ekfac))
 # %% [markdown]
 # EKFAC's trace is the GGN's, while KFAC's is about twice as large here.
 # The marginal likelihood prefers EKFAC, -46.0 against -57.1, and its probit is less confident than KFAC's: 0.872 against 0.924 on the test points, and 0.810 against 0.867 on the far ones.
+#
+# ## Dense blocks and low rank
+#
+# The layers here are small, so we can also keep each layer's whole GGN block ([Dense blocks](dense.py)), or its top eigenpairs across layers ([Low-rank](low_rank.py)).
+# With all eigenpairs, a low-rank posterior is the dense one, so one predictive covers both.
+# For the eigenvalues $\mu$ and vectors $U$ of a layer, $\Lambda^{-1} = \frac{1}{\tau}\big(I - U \operatorname{diag}(\frac{\mu}{\mu + \tau}) U^\top\big)$, and the eigenvalues left out are zero:
+
+
+# %%
+def low_rank_variance(xb, tau, low):
+    """V(x) = J Λ⁻¹ Jᵀ, [N, C, C], for a low-rank posterior."""
+
+    rows = by_layer(jacobian(xb))
+    V = 0
+
+    for name, layer in low.items():
+        j = rows[name].flatten(2)  # [N, C, P_l], [W, b] row by row
+        mu = n_data * layer.values / layer.total_weight
+        ju = j @ layer.vectors  # [N, C, k_l]
+        V = V + (j @ j.mT - ju * (mu / (mu + tau)) @ ju.mT) / tau
+
+    return V
+
+
+dense_blocks = hk.dense(model, batches, likelihood).dense
+lows = {
+    "dense": hk.low_rank(dense_blocks, P),
+    "top 20": hk.low_rank(dense_blocks, 20),
+}
+
+# %% [markdown]
+# We check the predictive with all pairs against the inverse of the dense precision, block by block, on the five test points from above:
+
+# %%
+blocks = [n_data * b.matrix / b.total_weight for b in dense_blocks.values()]
+precision = torch.block_diag(*blocks) + tau_kron * torch.eye(P)
+dense = J_test @ torch.linalg.inv(precision) @ J_test.mT
+low = low_rank_variance(x_test[:5], tau_kron, lows["dense"])
+
+print(torch.allclose(low, dense))
+
+# %% [markdown]
+# Then we tune $\tau$ and predict as before, with the eigenvalues that the top 20 leave out set to zero:
+
+# %%
+for name, low in lows.items():
+    mu = [n_data * layer.values / layer.total_weight for layer in low.values()]
+    lam = torch.cat(mu)
+    lam = torch.cat([lam, lam.new_zeros(P - len(lam))])
+    tau_low = tune(lam)
+
+    marglik = log_marglik(tau_low.log(), lam)
+    print(f"{name}: tau = {tau_low:.2f}, log marginal likelihood {marglik:.1f}")
+
+    variance = low_rank_variance
+    report(f"{name} probit", probit(x_test, tau_low, low, variance), y_test)
+    report(f"{name} far", probit(x_far, tau_low, low, variance))
+
+# %% [markdown]
+# The dense blocks keep all of each layer's block, and the marginal likelihood prefers them to EKFAC, -39.2 against -46.0.
+# Their probit is about as confident as EKFAC's: 0.878 on the test points and 0.800 on the far ones.
+# The top 20 of 388 eigenvalues set the rest to zero, so in those directions the posterior keeps the prior's variance $1 / \tau$.
+# The predictive is less confident, 0.812 and 0.726.
+# Its marginal likelihood, -33.8, is that of a smaller GGN, so we don't compare it with the others.
 #
 # ## Sampling the weights
 #

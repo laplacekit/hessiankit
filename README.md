@@ -6,7 +6,7 @@
 </p>
 
 <p align="center">
-The exact GGN diagonal, KFAC and EKFAC of PyTorch models, for the Laplace approximation.
+The exact GGN diagonal, KFAC, EKFAC, dense blocks and low-rank approximations of PyTorch models, for the Laplace approximation.
 Its only dependency is PyTorch.
 </p>
 
@@ -41,7 +41,7 @@ likelihood = hk.Categorical()  # softmax cross-entropy
 
 print(hk.plan(model, batches[0], likelihood))  # what it will do, and why
 
-result = hk.kfac(model, batches, likelihood)  # or hk.diagonal(...)
+result = hk.kfac(model, batches, likelihood)  # or hk.diagonal, hk.ekfac, hk.dense
 
 kron = result.kron["2"]
 print(kron.g.shape, kron.a.shape, kron.total_weight)  # KFAC: (g / W) ⊗ (a / W)
@@ -59,7 +59,23 @@ Call `model.eval()` first: in training mode, batch norm couples the examples and
 
 ## What is supported
 
-- **Approximations:** the exact GGN diagonal, KFAC (expand and reduce) and EKFAC, from the exact, Monte Carlo or empirical Fisher. See the [Quickstart](https://hessiankit.laplacekit.org/quickstart/basics.html).
+Rows are Hessian types, columns factorizations:
+
+| Hessian type | Diagonal | KFAC | EKFAC | Dense block | Low-rank | Whole network (small models) |
+|---|---|---|---|---|---|---|
+| GGN, `fisher="exact"` | `hk.diagonal` | `hk.kfac` | `hk.ekfac` | `hk.dense` | `hk.low_rank` | `testing.dense_ggn` |
+| Fisher by Monte Carlo, `fisher="mc"` | `hk.diagonal` | `hk.kfac` | `hk.ekfac` | `hk.dense` | `hk.low_rank` | `testing.dense_ggn` |
+| Empirical Fisher, `fisher="empirical"` | `hk.diagonal` | `hk.kfac` | `hk.ekfac` | `hk.dense` | `hk.low_rank` | `testing.dense_ggn` |
+| GGN of any loss, `hk.FromLoss`, `hk.FromHessian` | `hk.diagonal` | `hk.kfac` | `hk.ekfac` | `hk.dense` | `hk.low_rank` | `testing.dense_ggn` |
+| Signed GGN, a loss that isn't convex | `hk.diagonal` | refused | refused | `hk.dense` | `hk.low_rank` of `hk.dense` | `testing.dense_ggn` |
+| Full Hessian, with the network's second derivatives | not supported | not supported | not supported | not supported | not supported | not supported: `torch.func.hessian` |
+
+Each `hk` call takes `model, batches, likelihood` and the row's `fisher=`; `hk.low_rank(result, k)` takes the `ekfac` or `dense` blocks of a result.
+`hk.FromHessian` gives only the GGN, and `hk.FromLoss` the GGN and the empirical Fisher.
+KFAC refuses signed factors, and so does `hk.ekfac`, whose first pass is KFAC.
+`testing.dense_ggn` gives each layer's block from `torch.func`, not the blocks between layers.
+KFAC comes in its expand and reduce forms. See the [Quickstart](https://hessiankit.laplacekit.org/quickstart/basics.html).
+
 - **Likelihoods:** `hk.Categorical`, `hk.Bernoulli` and `hk.Gaussian`. For any other loss, `hk.FromLoss` takes the loss of one example (a torch loss with `reduction="sum"` works), and `hk.FromHessian` takes its Hessian.
 - **Layers:** the weights and biases of `nn.Linear`, `nn.Conv1d` and `nn.Conv2d` (any stride, dilation, groups and padding), and of `nn.LayerNorm`, `nn.RMSNorm`, `nn.GroupNorm` and `nn.BatchNorm1d`, `2d` and `3d` (in eval mode). Autograd carries the gradients through any module between them; the parameters of other modules, such as `nn.Embedding`, go to `result.uncovered`.
 - **Models:** classifiers, Hugging Face models with LoRA, LLMs, segmentation, diffusion and reward models. See the [Use cases](https://hessiankit.laplacekit.org/use_cases/classifier.html).

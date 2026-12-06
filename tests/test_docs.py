@@ -161,16 +161,45 @@ def llms_txt():
     return module
 
 
-def test_predictions_page_in_going_further():
-    sidebars = {s["id"]: s for s in config()["website"]["sidebar"]}
-    sections = {
-        item["section"]: hrefs(item["contents"])
-        for item in sidebars["quickstart"]["contents"]
-        if "section" in item
-    }
+QUICKSTART = [
+    "quickstart/basics.py",
+    (
+        "Hessian type",
+        [
+            "quickstart/factors.py",
+            "quickstart/fisher.py",
+            "quickstart/empirical.py",
+            "quickstart/any_loss.py",
+        ],
+    ),
+    (
+        "Hessian factorization",
+        [
+            "quickstart/diagonal.py",
+            "quickstart/kfac.py",
+            "quickstart/ekfac.py",
+            "quickstart/dense.py",
+            "quickstart/low_rank.py",
+        ],
+    ),
+    "quickstart/masks.py",
+    "quickstart/predictions.py",
+    "quickstart/by_hand.py",
+    "quickstart/differentiating.py",
+    "quickstart/layers.py",
+    "quickstart/extending.py",
+    "conventions.qmd",
+]
 
-    assert "quickstart/predictions.py" in sections["Going further"]
-    assert (DOCS / "quickstart" / "predictions.py").is_file()
+
+def test_quickstart_sidebar_by_hessian_type_and_factorization():
+    sidebars = {s["id"]: s for s in config()["website"]["sidebar"]}
+    layout = [
+        (item["section"], hrefs(item["contents"])) if "section" in item else item["href"]
+        for item in sidebars["quickstart"]["contents"]
+    ]
+
+    assert layout == QUICKSTART
 
 
 @pytest.mark.parametrize("name", ["classifier", "llm", "segmentation", "diffusion"])

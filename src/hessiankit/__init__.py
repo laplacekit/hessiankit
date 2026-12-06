@@ -2,7 +2,8 @@
 
 hessiankit computes the exact diagonal of the generalized Gauss-Newton (GGN) matrix, the
 Kronecker factors of KFAC, in its expand and reduce forms, EKFAC, and the dense GGN block of
-each layer, for the layers of a model.
+each layer (`Dense`, `LayerDense`), for the layers of a model. `low_rank` keeps the top
+eigenpairs of EKFAC's or the dense blocks across layers (`LayerLowRank`).
 It takes the model, a batch, and output factors of the loss Hessian, and returns per-batch
 sums together with the total weight of the examples that counted. Masks and per-example
 weights are supported. The model runs forward once per batch, with hooks on the layers; the
