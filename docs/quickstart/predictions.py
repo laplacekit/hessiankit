@@ -414,10 +414,7 @@ low = low_rank_variance(x_test[:5], tau_kron, lows["dense"])
 
 print(torch.allclose(low, dense))
 
-# %% [markdown]
-# Then we tune $\tau$ and predict as before, with the eigenvalues that the top 20 leave out set to zero:
-
-# %%
+# Tune tau and predict as before; the top 20 set the other eigenvalues to 0.
 taus = {}
 
 for name, low in lows.items():
@@ -440,7 +437,7 @@ for name, low in lows.items():
 #
 # ## Side by side
 #
-# We draw the probit's confidence, the largest class probability, over the plane for the diagonal, KFAC and the dense blocks, each with its own $\tau$.
+# We draw the confidence, the largest class probability, over the plane for the MAP net and for the probit with the diagonal, KFAC and the dense blocks, each with its own $\tau$.
 # The diagonal posterior's precision is `d + tau`, so its $\Lambda^{-1}$ divides each parameter by $d_i + \tau$:
 
 
@@ -462,7 +459,9 @@ posteriors = {
     "KFAC": (tau_kron, eig, logit_variance),
     "dense blocks": (taus["dense"], lows["dense"], low_rank_variance),
 }
-confidence = {
+with torch.no_grad():
+    confidence = {"MAP": model(plane).softmax(-1).max(-1).values}
+confidence |= {
     name: probit(plane.reshape(-1, 2), *post).max(-1).values.reshape(61, 61)
     for name, post in posteriors.items()
 }
@@ -470,7 +469,7 @@ confidence = {
 # %%
 #| code-fold: true
 #| code-summary: "The plotting code"
-#| fig-cap: "Away from the four blobs, the MAP net is near certain; the diagonal posterior lowers its confidence the most there (0.763 on average over the far points), KFAC the least (0.867)."
+#| fig-cap: "The MAP net is near certain everywhere away from the class borders; the Laplace predictives lower it away from the data. Over the far points, the mean confidence drops from 0.985 (MAP) to 0.763 (diagonal), 0.867 (KFAC) and 0.800 (dense blocks); over the test points, from 0.984 to 0.831, 0.924 and 0.878."
 from matplotlib.colors import LinearSegmentedColormap
 
 grey = "#888888"  # reads on the light and on the dark theme
@@ -486,7 +485,7 @@ teal = LinearSegmentedColormap.from_list(
     "teal", ["#F3F4F6", "#0F766E", "#134E4A"]
 )
 
-fig, axes = plt.subplots(1, 4, figsize=(7, 2.5), width_ratios=[1, 1, 1, 0.05])
+fig, axes = plt.subplots(1, 5, figsize=(7, 2.5), width_ratios=[1] * 4 + [0.05])
 
 for ax, (name, conf) in zip(axes, confidence.items(), strict=False):
     image = ax.imshow(
