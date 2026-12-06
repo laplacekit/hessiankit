@@ -243,7 +243,8 @@ layer.
   `hk.Bernoulli` (`FactorError`). Without the check, a void label such as 255 or -100
   passed without `ignore_index=` would count as a real position.
 - Results computed with different choices, added with `+`: an exact and a Monte Carlo
-  result, say, or different KFAC forms (`FactorError`).
+  result, say, different KFAC forms, or a `compute` result, which records no Fisher, and
+  a front-door one (`FactorError`).
 - An option where it has no effect: `compute(a_positions=...)` or `conv_groups=` without
   `kfac=` (`ConfigurationError`). A KFAC in `reductions=` takes them as `hk.KFAC(...)`.
 

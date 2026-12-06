@@ -285,14 +285,42 @@ def test_result_add_keeps_equal_records_and_refuses_different_ones():
     mc = hk.diagonal(model, [batch], hk.Categorical(), fisher="mc")
 
     assert (exact + exact).fisher == "exact"
-    assert (hk.Result() + exact).fisher == "exact"
-    assert (exact + hk.Result()).fisher == "exact"
+    assert ((mc + mc).fisher, (mc + mc).mc_samples) == ("mc", hk.MC_SAMPLES["diagonal"])
 
-    with pytest.raises(hk.FactorError, match="fisher 'exact' can't be added to 'mc'"):
+    for r in (hk.Result() + mc, mc + hk.Result()):
+        assert (r.fisher, r.mc_samples, r.form) == (mc.fisher, mc.mc_samples, mc.form)
+
+    with pytest.raises(hk.FactorError, match="fisher: .*fisher='exact' .*fisher='mc'"):
         exact + mc
 
-    with pytest.raises(hk.FactorError, match="mc_samples"):
+    with pytest.raises(hk.FactorError, match="mc_samples: .*mc_samples=32 .*mc_samples=2"):
         mc + hk.diagonal(model, [batch], hk.Categorical(), fisher="mc", mc_samples=2)
+
+
+def test_result_add_refuses_a_compute_result_with_a_front_door_one():
+    model, batch = mlp_case()
+    front = hk.kfac(model, [batch], hk.Categorical())
+    by_hand = hk.compute(model, None, batch[0], categorical, layers=["0", "2"], kfac="expand")
+
+    for a, b in ((by_hand, front), (front, by_hand)):
+        with pytest.raises(hk.FactorError, match="fisher='exact' .*records none.*compute"):
+            a + b
+
+    # compute results add among themselves, unrecorded.
+    assert (by_hand + by_hand).fisher is None
+
+
+def test_result_add_takes_a_form_from_one_side_and_refuses_different_forms():
+    model, batch = mlp_case()
+    expand = hk.kfac(model, [batch], hk.Categorical(), form="expand")
+    reduce = hk.kfac(model, [batch], hk.Categorical(), form="reduce", layers=["2"])
+    diag = hk.diagonal(model, [batch], hk.Categorical())
+
+    assert (expand + diag).form == "expand"
+    assert (diag + expand).form == "expand"
+
+    with pytest.raises(hk.FactorError, match="form: .*'expand' and the other 'reduce'"):
+        expand + reduce
 
 
 # Options that need kfac= ------------------------------------------------------------------

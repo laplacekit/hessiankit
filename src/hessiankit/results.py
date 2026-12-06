@@ -147,9 +147,12 @@ class Result:
             it, `"per layer"` when `form="auto"` picked different forms (each
             `LayerKron.form` says which). `None` for the other calls and from `compute`.
 
-    `+` keeps `fisher`, `mc_samples` and `form` when both sides agree or one side has
-    `None`, and raises `FactorError` when they differ: the sum of an exact and a Monte Carlo
-    result, say, is neither.
+    `+` keeps `fisher` and `mc_samples` when both sides agree, and raises `FactorError`
+    when they differ: the sum of an exact and a Monte Carlo result, say, is neither. A
+    `compute` result records no Fisher, so adding it to a front-door result raises too;
+    only an empty result (`Result()`, no diagonal, KFAC or other states) takes the other
+    side's. `form` is kept when equal or when one side has none (a diagonal), and raises
+    when the two forms differ.
     """
 
     diagonal: Mapping[str, LayerDiagonal] = field(default_factory=dict)
@@ -162,9 +165,8 @@ class Result:
     form: Literal["expand", "reduce", "per layer"] | None = None
 
     def __add__(self, other: "Result") -> "Result":
-        fisher = _record("fisher", self.fisher, other.fisher)
-        mc_samples = _record("mc_samples", self.mc_samples, other.mc_samples)
-        form = _record("form", self.form, other.form)
+        fisher, mc_samples = _fisher(self, other)
+        form = _form(self.form, other.form)
         uncovered = dict(self.uncovered)
 
         for name, reason in other.uncovered.items():
@@ -258,16 +260,56 @@ def _merge(left: Mapping[str, T], right: Mapping[str, T]) -> dict[str, T]:
     return out
 
 
-R = TypeVar("R")
+def _empty(r: Result) -> bool:
+    """Whether `r` holds no states: `Result()`, the zero of `+`."""
+
+    return not (r.diagonal or r.kron or r.extra)
 
 
-def _record(what: str, a: R | None, b: R | None) -> R | None:
-    """`a` and `b` when equal, the one that isn't `None`, else `FactorError`."""
+def _fisher(a: Result, b: Result) -> tuple[Fisher | None, int | None]:
+    """The `fisher` and `mc_samples` of `a + b`; `FactorError` unless they agree."""
+
+    if _empty(a):
+        return b.fisher, b.mc_samples
+
+    if _empty(b):
+        return a.fisher, a.mc_samples
+
+    if (a.fisher is None) != (b.fisher is None):
+        recorded = a.fisher if a.fisher is not None else b.fisher
+        raise FactorError(
+            f"fisher: one result records fisher={recorded!r} (from the front door) and the "
+            f"other records none (from compute, which takes its factors as given), so the "
+            f"sum's Fisher is unknown. Add results of the same call, or results of compute "
+            f"only, whose factors you know"
+        )
+
+    if a.fisher != b.fisher:
+        raise FactorError(
+            f"fisher: one result used fisher={a.fisher!r} and the other fisher={b.fisher!r}; "
+            f"their sum is neither. Pass the same fisher= to both calls"
+        )
+
+    if a.mc_samples != b.mc_samples:
+        raise FactorError(
+            f"mc_samples: one result used mc_samples={a.mc_samples!r} and the other "
+            f"mc_samples={b.mc_samples!r}; pass the same mc_samples= to both calls"
+        )
+
+    return a.fisher, a.mc_samples
+
+
+Form = Literal["expand", "reduce", "per layer"]
+
+
+def _form(a: Form | None, b: Form | None) -> Form | None:
+    """The `form` of a sum: the one both have, or the one that isn't `None`."""
 
     if a is not None and b is not None and a != b:
         raise FactorError(
-            f"{what} {a!r} can't be added to {b!r}: the results were computed with different "
-            f"choices; pass the same {what}= to both calls"
+            f"form: one result has KFAC form {a!r} and the other {b!r}, so their factors "
+            f'don\'t add up to one KFAC. Pass the same form= ("expand" or "reduce") to '
+            f"both kfac calls"
         )
 
     return a if a is not None else b
