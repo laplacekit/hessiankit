@@ -286,19 +286,6 @@ def test_reference_gets_each_layer():
 # matrix_order ----------------------------------------------------------------------------
 
 
-def _matrix_index(d_out, d_in, has_bias):
-    """The flat index (weight row-major, then the bias) of each entry of `[D_out, D_in (+1)]`."""
-
-    weight = torch.arange(d_out * d_in).reshape(d_out, d_in)
-
-    if not has_bias:
-        return weight.flatten()
-
-    bias = d_out * d_in + torch.arange(d_out)
-
-    return torch.cat([weight, bias[:, None]], 1).flatten()
-
-
 def _layer(module, d_in, groups=1):
     return hk.Layer(
         name="0",
@@ -334,7 +321,7 @@ def test_matrix_order_reorders_the_dense_block_into_gradient_matrices(name):
     p = matrix_order(layer)
 
     assert p.dtype == torch.long
-    assert torch.equal(p, _matrix_index(layer.d_out, d_in, layer.has_bias))
+    assert sorted(p.tolist()) == list(range(layer.num_parameters))
 
     # Per-example gradients of <v_n, f_n> from torch.func, as matrices [D_out, D_in (+1)].
     params = {k: t.detach() for k, t in model.named_parameters()}

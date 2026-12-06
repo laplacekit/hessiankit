@@ -19,7 +19,7 @@ import torch
 from torch import Tensor, nn
 from torch.func import jacrev
 
-from hessiankit.compute import check_reduction_type
+from hessiankit.compute import _check_reduction_type
 from hessiankit.defaults import check_position_mask, output_layout
 from hessiankit.errors import ConfigurationError
 from hessiankit.factors import Fisher, Grouping, OutputFactors, from_dense
@@ -153,10 +153,11 @@ def check_reduction(
     factors have sign -1. Its event is the whole output of an example, so that run takes
     one backward pass per output entry.
 
-    With `position_mask`, every run deletes the masked positions, as `hk.estimate` does,
-    and the reference block leaves the deleted output positions out of the loss, as it
-    does void labels. The two agree when deleted positions don't feed kept outputs, as
-    with padding behind an attention mask.
+    With `position_mask`, every run deletes the masked positions, as `hk.estimate` does.
+    When the output has the mask's positions, the reference block also leaves the
+    deleted output positions out of the loss, as it does void labels, again as
+    `hk.estimate` does; otherwise only the layers delete them. The two agree when
+    deleted positions don't feed kept outputs, as with padding behind an attention mask.
 
     An exception the reduction raises in `init`, `update` or `merge` becomes an
     `AssertionError` that names the run (`float64`, `halves`, `thirds`, `weights`,
@@ -206,7 +207,7 @@ def check_reduction(
         ... )
     """
 
-    check_reduction_type(reduction, "reduction")
+    _check_reduction_type(reduction, "reduction")
     inputs, targets, weights = _unpack(batch, 0)
     n = _batch_size(inputs)
 

@@ -16,7 +16,7 @@ from torch import Tensor, nn
 from torch.func import functional_call
 
 from hessiankit._form import Coherence, Form, pick, ratio
-from hessiankit.compute import Masks, _run, check_reductions, warn_if_training
+from hessiankit.compute import Masks, _check_reductions, _run, _warn_if_training
 from hessiankit.defaults import FisherOption, Method, Plan, build_masks, make_plan
 from hessiankit.errors import ArgumentTypeError, ConfigurationError, FactorError
 from hessiankit.factors import OutputFactors
@@ -146,9 +146,9 @@ def _front(
     _check_likelihood(likelihood)
 
     if method == "estimate":
-        check_reductions(reductions or {})
+        _check_reductions(reductions or {})
 
-    warn_if_training(model, stacklevel=4)
+    _warn_if_training(model, stacklevel=4)
     it = iter(batches)
     first = next(it, None)
 

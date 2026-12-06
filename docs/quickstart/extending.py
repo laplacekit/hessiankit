@@ -49,6 +49,7 @@ class DenseBlock:
 # ::: {.callout-note}
 # A state is a value. `update` and `merge` return a new one and never change their arguments: `block + ...`, not `block += ...`.
 # And `init` may get a `layer.device` that is `meta`: `hk.plan` and `hk.estimate` call it once per layer before the first batch, to size the states without allocating them.
+# An `init` that needs data fails there, which only leaves the plan's memory unknown, so `hk.estimate` goes on.
 # :::
 #
 # Before we trust it, we check it.

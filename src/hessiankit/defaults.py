@@ -48,7 +48,7 @@ from hessiankit._form import (
     ratio,
 )
 from hessiankit._layers import Call, check_names, choose, probe
-from hessiankit.compute import Masks, _run, check_reductions
+from hessiankit.compute import Masks, _check_reductions, _run
 from hessiankit.errors import CaptureError, ConfigurationError, FactorError
 from hessiankit.factors import Fisher, Grouping, OutputFactors
 from hessiankit.likelihoods import Likelihood
@@ -449,7 +449,7 @@ def make_plan(
     grouping: Grouping = "full"
 
     if reductions is not None:
-        check_reductions(reductions)
+        _check_reductions(reductions)
         grouping = _grouping(reductions)
 
     if mc_samples is not None and (not isinstance(mc_samples, int) or isinstance(mc_samples, bool)):

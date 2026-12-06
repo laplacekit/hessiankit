@@ -231,7 +231,7 @@ def compute(
     def given(f: Tensor, positions: Mapping[str, int]) -> Masks:
         return masks, output_mask, event_axes, None
 
-    warn_if_training(module, stacklevel=3)
+    _warn_if_training(module, stacklevel=3)
 
     return _run(
         module,
@@ -287,7 +287,7 @@ def _run(
     shape.
     """
 
-    check_reductions(reductions)
+    _check_reductions(reductions)
     found = resolve(module, layers, rules)
     call_params, copies = parameters(module, params, found, create_graph)
 
@@ -412,7 +412,7 @@ def _run(
     )
 
 
-def warn_if_training(module: nn.Module, stacklevel: int) -> None:
+def _warn_if_training(module: nn.Module, stacklevel: int) -> None:
     """Warn (`HessiankitWarning`) when the module or one of its submodules is in training mode."""
 
     training = [name or type(module).__name__ for name, m in module.named_modules() if m.training]
@@ -429,7 +429,7 @@ def warn_if_training(module: nn.Module, stacklevel: int) -> None:
     )
 
 
-def check_reductions(reductions: Mapping[str, Reduction]) -> None:
+def _check_reductions(reductions: Mapping[str, Reduction]) -> None:
     """Refuse an empty mapping, a value that isn't a `Reduction`, and misused built-in names.
 
     Raises:
@@ -446,7 +446,7 @@ def check_reductions(reductions: Mapping[str, Reduction]) -> None:
         )
 
     for name, red in reductions.items():
-        check_reduction_type(red, f"reductions[{name!r}]")
+        _check_reduction_type(red, f"reductions[{name!r}]")
 
     for name, kind in (("diagonal", Diagonal), ("kron", KFAC)):
         if name in reductions and not isinstance(reductions[name], kind):
@@ -457,7 +457,7 @@ def check_reductions(reductions: Mapping[str, Reduction]) -> None:
             )
 
 
-def check_reduction_type(reduction: object, label: str) -> None:
+def _check_reduction_type(reduction: object, label: str) -> None:
     """Refuse a value that isn't a `Reduction`, naming what it lacks.
 
     Args:
