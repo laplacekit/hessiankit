@@ -121,9 +121,14 @@ There is no registry and no entry point.
   reference=...)`: identity, monoid over two halves, associativity over three
   parts, a weight `k` equal to `k` copies, float32 against float64, the same
   laws again with signed factors when `requires.signs_allowed`, and, with
-  `reference`, a function of the dense GGN block of each layer
-  (`hessiankit.testing.dense_ggn`). The built-ins are written against the same
-  protocol, so new behaviour of the diagonal or KFAC goes into their
+  `reference(block, layer)`, a function of the dense GGN block of each layer
+  (`hessiankit.testing.dense_ggn`; `hessiankit.testing.matrix_order` reorders
+  it into the gradient matrices' order). `position_mask=` runs every check
+  with deleted positions. The laws check only how states compose: pass a
+  reference. States are values (no in-place updates); `init` runs on the
+  `meta` device in `hk.plan` and `hk.estimate`; fields from an earlier pass
+  are cast to `layer.dtype` and `layer.device`. The built-ins are written
+  against the same protocol, so new behaviour of the diagonal or KFAC goes into their
   reduction, not into the engine.
 
 ## Where things are
@@ -139,8 +144,8 @@ There is no registry and no entry point.
   `Diagonal` and `KFAC`), `compute.py` (`compute`, one batch by hand, and the
   engine that feeds the reductions), `defaults.py` (the default rule and
   `Plan`), `front.py` (`kfac`, `diagonal`, `estimate`, `plan`, the front
-  door), `testing.py` (`check_reduction`, `dense_ggn`). Modules with a leading
-  `_` hold internals: `_capture.py` (forward with hooks, backward per factor),
+  door), `testing.py` (`check_reduction`, `dense_ggn`, `matrix_order`).
+  Modules with a leading `_` hold internals: `_capture.py` (forward with hooks, backward per factor),
   `_reduce.py` (the diagonal's and KFAC's math, masks and weights),
   `_layers.py` (the front door's default layers), `_form.py` (KFAC's form
   under `form="auto"`). `__init__.py` holds the docstring, the re-exports and

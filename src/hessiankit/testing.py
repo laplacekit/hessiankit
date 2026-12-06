@@ -6,6 +6,7 @@ in either order give the whole batch, a weight 2 equals the example repeated, si
 factors work when the reduction takes them, and float32 agrees with float64. Given
 `reference=`, it also compares the result with a function of the dense GGN block of each
 layer, which `dense_ggn` computes with `torch.func`, independently of the hooks.
+`matrix_order` reorders such a block into the order of the per-example gradient matrices.
 """
 
 import copy
@@ -18,6 +19,8 @@ import torch
 from torch import Tensor, nn
 from torch.func import jacrev
 
+from hessiankit.compute import check_reduction_type
+from hessiankit.defaults import check_position_mask, output_layout
 from hessiankit.errors import ConfigurationError
 from hessiankit.factors import Fisher, Grouping, OutputFactors, from_dense
 from hessiankit.front import Batch, Forward, _caller, _unpack, estimate
@@ -26,7 +29,7 @@ from hessiankit.reductions import Capture, Layer, Reduction, Requirements
 from hessiankit.results import Result
 from hessiankit.rules import DEFAULT_RULES, LayerRule
 
-__all__ = ["check_reduction", "dense_ggn"]
+__all__ = ["check_reduction", "dense_ggn", "matrix_order"]
 
 FLOAT32_RTOL = 1e-4
 """How far float32 may be from float64, relative to the norm, in `check_reduction`."""
@@ -115,10 +118,11 @@ def check_reduction(
     batch: Batch,
     likelihood: Likelihood,
     *,
-    reference: Callable[[Tensor], Tensor] | None = None,
+    reference: Callable[[Tensor, Layer], Tensor] | None = None,
     view: Callable[[Any], Tensor] | None = None,
     layers: Sequence[str] | None = None,
     forward: Forward | None = None,
+    position_mask: Callable[[Any], Tensor] | None = None,
     rules: Mapping[type[nn.Module], LayerRule] = DEFAULT_RULES,
     rtol: float = 1e-8,
     float32_rtol: float = FLOAT32_RTOL,
@@ -135,13 +139,29 @@ def check_reduction(
     - weights: the batch with its first example's weight doubled equals the batch with
       that example repeated (a weight `k` counts the example `k` times);
     - float32: the state computed in float32 equals the float64 one up to `float32_rtol`;
-    - reference (given `reference`): `view(state)` equals `reference(block)`, `block` the
-      layer's dense GGN block from `dense_ggn`, with the likelihood's void labels masked.
+    - reference (given `reference`): `view(state)` equals `reference(block, layer)`,
+      `block` the layer's dense GGN block from `dense_ggn`, with the likelihood's void
+      labels masked, and `layer` its `Layer`.
+
+    The laws check only how states compose. A reduction that ignores
+    the signs, is off by a constant factor, adds a per-batch term once per output factor,
+    or uses one group of a grouped convolution for all of them passes them all. Give
+    `reference` whenever the exact answer is a function of the dense block.
 
     When `reduction.requires.signs_allowed`, every check but float32 runs again with the
     output factors of an indefinite output Hessian, through `hk.from_dense`, so some
     factors have sign -1. Its event is the whole output of an example, so that run takes
     one backward pass per output entry.
+
+    With `position_mask`, every run deletes the masked positions, as `hk.estimate` does,
+    and the reference block leaves the deleted output positions out of the loss, as it
+    does void labels. The two agree when deleted positions don't feed kept outputs, as
+    with padding behind an attention mask.
+
+    An exception the reduction raises in `init`, `update` or `merge` becomes an
+    `AssertionError` that names the run (`float64`, `halves`, `thirds`, `weights`,
+    `float32`, with `signed factors` and `position_mask` when they apply), the layer and
+    the method, chained to the original.
 
     States compare tensor by tensor, through dataclasses, mappings, tuples and lists, by
     the relative error `||a - b|| / max(||a||, ||b||)`; other values must be equal.
@@ -152,12 +172,15 @@ def check_reduction(
         batch: `(inputs, targets)` or `(inputs, targets, weights)`, at least 3 examples,
             the inputs a tensor or a mapping, tuple or list of tensors with the batch first.
         likelihood: The likelihood; it must give exact factors.
-        reference: Maps a layer's dense GGN block `[P, P]` (the order of
-            `LayerDiagonal.flat()`) to what the reduction should give for it.
+        reference: `reference(block, layer)` maps a layer's dense GGN block `[P, P]` (in the
+            order of `LayerDiagonal.flat()`; see `matrix_order`) and its `Layer` to what the
+            reduction should give for it.
         view: Maps the reduction's state to the tensor `reference` gives. The default
             takes the state as it is.
         layers: The layers, as for `hk.estimate`; `None` takes the default.
         forward: `forward(model, inputs)`, as for `hk.estimate`.
+        position_mask: `position_mask(inputs)` returns a mask `[N, T]`, True at the
+            positions to keep, as for `hk.estimate`.
         rules: Layer rules by module type.
         rtol: The relative error allowed in float64.
         float32_rtol: The relative error allowed between float32 and float64.
@@ -167,7 +190,8 @@ def check_reduction(
 
     Raises:
         AssertionError: A check fails; the message names the check, the layer and the
-            relative error.
+            relative error. Or the reduction raised, as above.
+        ArgumentTypeError: `reduction` is not a `Reduction`, as for `hk.estimate`.
         ConfigurationError: The batch has fewer than 3 examples.
 
     Examples:
@@ -178,10 +202,11 @@ def check_reduction(
         >>> batch = (torch.randn(16, 4), torch.randint(0, 3, (16,)))
         >>> _ = check_reduction(
         ...     hk.Diagonal(), model, batch, hk.Categorical(),
-        ...     reference=torch.diagonal, view=lambda s: s.flat(),
+        ...     reference=lambda block, layer: block.diagonal(), view=lambda s: s.flat(),
         ... )
     """
 
+    check_reduction_type(reduction, "reduction")
     inputs, targets, weights = _unpack(batch, 0)
     n = _batch_size(inputs)
 
@@ -195,18 +220,19 @@ def check_reduction(
         ones = torch.ones(n, dtype=torch.float64, device=_device(inputs))
         batch64 = (batch64[0], batch64[1], ones)
 
-    laws = _Laws(reduction, model64, layers, forward, rules, rtol)
-    result = laws.check(batch64, likelihood, reference, view, "")
+    laws = _Laws(reduction, model64, layers, forward, position_mask, rules, rtol)
+    result = laws.check(batch64, likelihood, likelihood, reference, view, "")
     whole = result.extra["checked"]
 
     model32 = copy.deepcopy(model).to(torch.float32)
-    single = laws.run(model32, _cast(batch64, torch.float32), likelihood, torch.float32)
+    batch32 = _cast(batch64, torch.float32)
+    single = laws.run("float32", model32, batch32, likelihood, torch.float32)
 
     for name, state in whole.items():
-        _assert_close("float32 vs float64", name, single[name], state, float32_rtol)
+        _assert_close(laws.label("float32 vs float64"), name, single[name], state, float32_rtol)
 
     if reduction.requires.signs_allowed:
-        laws.check(batch64, _Indefinite(), reference, view, "signed factors: ")
+        laws.check(batch64, _Indefinite(), likelihood, reference, view, "signed factors: ")
 
     return result
 
@@ -219,6 +245,7 @@ class _Laws:
     model: nn.Module
     layers: Sequence[str] | None
     forward: Forward | None
+    position_mask: Callable[[Any], Tensor] | None
     rules: Mapping[type[nn.Module], LayerRule]
     rtol: float
     recorder: "_Recorder" = field(init=False)
@@ -226,22 +253,33 @@ class _Laws:
     def __post_init__(self) -> None:
         self.recorder = _Recorder(self.reduction)
 
+    def label(self, check: str) -> str:
+        """`check`, with the position mask when one is given."""
+
+        return check if self.position_mask is None else f"{check} (position_mask)"
+
     def run(
         self,
+        name: str,
         model: nn.Module,
         batch: tuple[Any, Any, Any],
         likelihood: Likelihood,
         dtype: torch.dtype = torch.float64,
     ) -> Mapping[str, Any]:
-        return self.result(model, batch, likelihood, dtype).extra["checked"]
+        return self.result(name, model, batch, likelihood, dtype).extra["checked"]
 
     def result(
         self,
+        name: str,
         model: nn.Module,
         batch: tuple[Any, Any, Any],
         likelihood: Likelihood,
         dtype: torch.dtype,
     ) -> Result:
+        """`hk.estimate` on one batch; an error of the reduction's own names the run `name`."""
+
+        self.recorder.run = self.label(f"{name} run")
+
         return estimate(
             model,
             [batch],
@@ -250,6 +288,7 @@ class _Laws:
             layers=self.layers,
             fisher="exact",
             forward=self.forward,
+            position_mask=self.position_mask,
             dtype=dtype,
             rules=self.rules,
         )
@@ -258,49 +297,67 @@ class _Laws:
         self,
         batch: tuple[Any, Any, Any],
         likelihood: Likelihood,
-        reference: Callable[[Tensor], Tensor] | None,
+        layout: Likelihood,
+        reference: Callable[[Tensor, Layer], Tensor] | None,
         view: Callable[[Any], Tensor] | None,
         prefix: str,
     ) -> Result:
-        """Identity, two halves, three thirds, weights and the reference; the whole batch."""
+        """Identity, two halves, three thirds, weights and the reference; the whole batch.
 
-        red, rtol = self.reduction, self.rtol
+        `layout` is the likelihood whose output positions the position mask deletes; the
+        signed run's likelihood takes the whole output as one event.
+        """
+
+        rtol = self.rtol
         n = batch[2].shape[0]
-        result = self.result(self.model, batch, likelihood, torch.float64)
+        result = self.result(prefix + "float64", self.model, batch, likelihood, torch.float64)
         whole = result.extra["checked"]
+        layers = dict(self.recorder.layers)
 
         def close(check: str, name: str, got: Any, want: Any) -> None:
-            _assert_close(prefix + check, name, got, want, rtol)
+            _assert_close(self.label(prefix + check), name, got, want, rtol)
+
+        def merge(check: str, name: str, a: Any, b: Any) -> Any:
+            label = self.label(prefix + check)
+
+            return self.recorder.call(label, name, "merge", self.reduction.merge, a, b)
 
         for name, state in whole.items():
-            zero = red.init(self.recorder.layers[name])
-            close("identity: merge(init, s)", name, red.merge(zero, state), state)
-            close("identity: merge(s, init)", name, red.merge(state, zero), state)
+            check = "identity"
+            label = self.label(prefix + check)
+            zero = self.recorder.call(label, name, "init", self.reduction.init, layers[name])
+            close("identity: merge(init, s)", name, merge(check, name, zero, state), state)
+            close("identity: merge(s, init)", name, merge(check, name, state, zero), state)
 
         k = n // 2
-        first = self.run(self.model, _take(batch, slice(0, k)), likelihood)
-        second = self.run(self.model, _take(batch, slice(k, n)), likelihood)
+        halves = prefix + "halves"
+        first = self.run(halves, self.model, _take(batch, slice(0, k)), likelihood)
+        second = self.run(halves, self.model, _take(batch, slice(k, n)), likelihood)
 
         for name, state in whole.items():
-            merged = red.merge(first[name], second[name])
+            merged = merge("monoid", name, first[name], second[name])
             close("monoid: merge(half, half) vs the whole batch", name, merged, state)
 
         i, j = n // 3, 2 * n // 3
-        a = self.run(self.model, _take(batch, slice(0, i)), likelihood)
-        b = self.run(self.model, _take(batch, slice(i, j)), likelihood)
-        c = self.run(self.model, _take(batch, slice(j, n)), likelihood)
+        thirds = prefix + "thirds"
+        a = self.run(thirds, self.model, _take(batch, slice(0, i)), likelihood)
+        b = self.run(thirds, self.model, _take(batch, slice(i, j)), likelihood)
+        c = self.run(thirds, self.model, _take(batch, slice(j, n)), likelihood)
 
         for name, state in whole.items():
-            left = red.merge(red.merge(a[name], b[name]), c[name])
-            right = red.merge(a[name], red.merge(b[name], c[name]))
+            ab = merge("associativity", name, a[name], b[name])
+            bc = merge("associativity", name, b[name], c[name])
+            left = merge("associativity", name, ab, c[name])
+            right = merge("associativity", name, a[name], bc)
             close("associativity: merge(merge(a, b), c) vs the whole batch", name, left, state)
             close("associativity: merge(a, merge(b, c)) vs the whole batch", name, right, state)
 
         x, y, w = batch
         doubled = w.clone()
         doubled[0] = 2 * doubled[0]
-        weighted = self.run(self.model, (x, y, doubled), likelihood)
-        repeated = self.run(self.model, _cat(_take(batch, slice(0, 1)), batch), likelihood)
+        weights = prefix + "weights"
+        weighted = self.run(weights, self.model, (x, y, doubled), likelihood)
+        repeated = self.run(weights, self.model, _cat(_take(batch, slice(0, 1)), batch), likelihood)
 
         for name, state in weighted.items():
             close("weights: weight 2 vs the example repeated", name, state, repeated[name])
@@ -308,9 +365,17 @@ class _Laws:
         if reference is None:
             return result
 
+        kept = None if self.position_mask is None else check_position_mask(self.position_mask(x), n)
+
         def factors(f: Tensor) -> OutputFactors:
             fac = likelihood.factors(f, y, fisher="exact", grouping="full")
             mask = likelihood.output_mask(f, y)
+            _, shape, p = output_layout(f, layout)
+
+            # Deleted output positions leave the loss, as void labels do.
+            if kept is not None and kept.shape[1] == p:
+                kept_out = kept.reshape(shape)
+                mask = kept_out if mask is None else mask & kept_out
 
             return fac if mask is None else fac.masked(mask)
 
@@ -320,7 +385,7 @@ class _Laws:
 
         for name, state in whole.items():
             got = state if view is None else view(state)
-            close("reference", name, got, reference(blocks[name]))
+            close("reference", name, got, reference(blocks[name], layers[name]))
 
         return result
 
@@ -365,9 +430,14 @@ class _Indefinite:
 
 @dataclass
 class _Recorder:
-    """The reduction, recording the `Layer` each `init` gets."""
+    """The reduction, recording the `Layer` each `init` gets.
+
+    An exception the reduction raises becomes an `AssertionError` that names the run, the
+    layer and the method, chained to the original.
+    """
 
     inner: Reduction[Any]
+    run: str = ""
     layers: dict[str, Layer] = field(default_factory=dict)
 
     @property
@@ -377,13 +447,28 @@ class _Recorder:
     def init(self, layer: Layer, /) -> Any:
         self.layers[layer.name] = layer
 
-        return self.inner.init(layer)
+        return self.call(self.run, layer.name, "init", self.inner.init, layer)
 
     def update(self, state: Any, capture: Capture, /) -> Any:
-        return self.inner.update(state, capture)
+        return self.call(self.run, capture.layer.name, "update", self.inner.update, state, capture)
 
     def merge(self, a: Any, b: Any, /) -> Any:
-        return self.inner.merge(a, b)
+        return self.call(self.run, None, "merge", self.inner.merge, a, b)
+
+    def call(
+        self, run: str, layer: str | None, method: str, fn: Callable[..., Any], *args: Any
+    ) -> Any:
+        """`fn(*args)`, the reduction's `method`; its exceptions as an `AssertionError`."""
+
+        try:
+            return fn(*args)
+        except Exception as error:
+            where = "" if layer is None else f": layer {layer!r}"
+
+            raise AssertionError(
+                f"{run}{where}: {type(self.inner).__name__}.{method} raised "
+                f"{type(error).__name__}: {error}"
+            ) from error
 
 
 def _assert_close(check: str, layer: str, got: Any, want: Any, rtol: float, at: str = "") -> None:
@@ -517,3 +602,41 @@ def _map(value: Any, fn: Callable[[Tensor], Tensor]) -> Any:
         return type(value)(_map(v, fn) for v in value)
 
     return value
+
+
+def matrix_order(layer: Layer) -> Tensor:
+    """The permutation from the order of `LayerDiagonal.flat()` to the gradient-matrix order.
+
+    `dense_ggn`'s blocks and `LayerDiagonal.flat()` put the weight first, flattened
+    row-major, then the bias. The per-example gradient of `Capture`'s docstring,
+    `grad.reshape(N, -1)`, is in the order of its matrices `[G, D_out / G, D_in (+1)]`:
+    row by row, each row's bias entry last. With `p = matrix_order(layer)`, `block[p][:, p]`
+    is a `[P, P]` block in the gradient-matrix order and `v[p]` a vector;
+    `torch.argsort(p)` goes back.
+
+    Args:
+        layer: The layer, as `init` and `reference` get it.
+
+    Returns:
+        A long tensor of length `layer.num_parameters`, on the CPU.
+
+    Examples:
+        >>> import torch, hessiankit as hk
+        >>> from torch import nn
+        >>> from hessiankit.testing import matrix_order
+        >>> layer = hk.Layer(
+        ...     "0", nn.Linear(2, 2), (2, 2), d_in=2, d_out=2, groups=1, has_bias=True,
+        ...     dtype=torch.float64, device=torch.device("cpu"),
+        ... )
+        >>> matrix_order(layer)
+        tensor([0, 1, 4, 2, 3, 5])
+    """
+
+    rows = layer.d_out * layer.d_in
+    order = torch.arange(rows).reshape(layer.d_out, layer.d_in)
+
+    if layer.has_bias:
+        bias = torch.arange(rows, rows + layer.d_out)
+        order = torch.cat([order, bias[:, None]], 1)
+
+    return order.flatten()

@@ -446,15 +446,7 @@ def check_reductions(reductions: Mapping[str, Reduction]) -> None:
         )
 
     for name, red in reductions.items():
-        if not isinstance(red, Reduction):
-            members = ("requires", "init", "update", "merge")
-            # Only to say what is missing; dispatch never looks at names.
-            missing = [m for m in members if not hasattr(red, m)]
-            raise ArgumentTypeError(
-                f"reductions[{name!r}] is a {type(red).__name__}, which lacks "
-                f"{', '.join(missing)}; a reduction has requires (hk.Requirements), "
-                f"init(layer), update(state, capture) and merge(a, b)"
-            )
+        check_reduction_type(red, f"reductions[{name!r}]")
 
     for name, kind in (("diagonal", Diagonal), ("kron", KFAC)):
         if name in reductions and not isinstance(reductions[name], kind):
@@ -463,6 +455,31 @@ def check_reductions(reductions: Mapping[str, Reduction]) -> None:
                 f"states. Give a reduction of your own another name; its states go to "
                 f"Result.extra[name]"
             )
+
+
+def check_reduction_type(reduction: object, label: str) -> None:
+    """Refuse a value that isn't a `Reduction`, naming what it lacks.
+
+    Args:
+        reduction: The value.
+        label: How the message names it, such as `"reductions['dense']"`.
+
+    Raises:
+        ArgumentTypeError: `reduction` lacks part of the protocol.
+    """
+
+    if isinstance(reduction, Reduction):
+        return
+
+    members = ("requires", "init", "update", "merge")
+    # Only to say what is missing; dispatch never looks at names.
+    missing = [m for m in members if not hasattr(reduction, m)]
+
+    raise ArgumentTypeError(
+        f"{label} is a {type(reduction).__name__}, which lacks {', '.join(missing)}; a "
+        f"reduction has requires (hk.Requirements), init(layer), update(state, capture) and "
+        f"merge(a, b)"
+    )
 
 
 def _check_mapping(reductions: object) -> None:

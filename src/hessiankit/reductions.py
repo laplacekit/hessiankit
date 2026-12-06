@@ -70,7 +70,9 @@ class Layer:
             `(g + 1) * D_out / G - 1`, and sees only its own inputs `x[:, :, g]`.
         has_bias: Whether the layer has a bias.
         dtype: The dtype of the sums, `compute`'s `dtype`. `x` and `d` come in it.
-        device: The device of the sums.
+        device: The device of the sums. `meta` when `hk.plan` or `hk.estimate` sizes the
+            states (see `Reduction`).
+        num_parameters: `P`, the entries of the weight and the bias (a property).
     """
 
     name: str
@@ -171,7 +173,24 @@ class Reduction(Protocol[S]):
     - `merge` is associative.
 
     In practice: `update` adds to the state what one capture contributes, and `merge` adds
-    two states. A state can be any value: a tensor, a dataclass of tensors, a tuple.
+    two states. A state can be any value: a tensor, a dataclass of tensors, a tuple. It is
+    a value: `update` and `merge` return a new state and never change their arguments
+    (`s = s + ...`, not `s += ...`), since the same state can be merged more than once.
+
+    The laws check only how states compose. A reduction that ignores the
+    signs, is off by a constant factor, adds a per-batch term once per output factor
+    instead of once per batch, or uses one group of a grouped convolution for all of them
+    passes them. Give `check_reduction` a `reference` whenever an exact answer exists.
+
+    `hk.plan(..., reductions=...)` and `hk.estimate` call `init` once per layer with
+    `layer.device` the `meta` device before the first batch, to size the states without
+    allocating them. An `init` that reads data then fails there; the plan only reports
+    its memory as unknown, and `estimate` goes on. `compute` never does this.
+
+    A reduction of a later pass holds tensors of an earlier one as fields (eigenbases,
+    factors). `x` and `d` arrive in the run's dtype (`layer.dtype`, float32 in
+    `check_reduction`'s float32 run), so cast such fields to `layer.dtype` and
+    `layer.device` in `init` or `update`.
 
     `requires` is read only: a class attribute (`requires = hk.Requirements()`) does.
     """

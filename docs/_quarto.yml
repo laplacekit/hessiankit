@@ -191,6 +191,7 @@ quartodoc:
       contents:
         - testing.check_reduction
         - testing.dense_ggn
+        - testing.matrix_order
     - title: Results
       desc: Per-batch sums that add, with the total weight of the examples that counted.
       contents:
