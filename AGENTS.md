@@ -1,7 +1,7 @@
 # AGENTS.md
 
 **hessiankit**: Hessian approximations for PyTorch models. It computes the exact
-GGN diagonal and the KFAC factors (expand and reduce), with masks and
+GGN diagonal, the KFAC factors (expand and reduce) and EKFAC, with masks and
 per-example weights, from module hooks and plain autograd. It depends on
 `torch` alone.
 
@@ -25,7 +25,7 @@ import hessiankit as hk
 model.eval()  # batch statistics and dropout would make the result wrong
 likelihood = hk.Categorical()  # or Bernoulli, Gaussian, FromHessian
 print(hk.plan(model, next(iter(batches)), likelihood))  # first: what it will do
-result = hk.kfac(model, batches, likelihood)  # or hk.diagonal(...)
+result = hk.kfac(model, batches, likelihood)  # or hk.diagonal(...), hk.ekfac(...)
 kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
 ```
 
@@ -89,6 +89,14 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   predictions" builds the posterior, the prior precision by marginal
   likelihood and the linearized predictive in plain torch. For a diagonal
   posterior of a conv net, use `hk.diagonal`, not KFAC's diagonal.
+- **EKFAC:** `hk.ekfac` runs `hk.kfac`, then `hk.estimate` with
+  `hk.EKFAC.from_kfac(result.kron)`: KFAC's eigenbases `qa`, `qg` and `scale`,
+  the GGN's diagonal in them (`result.ekfac[name]`, a `LayerEKFAC`). Both
+  passes take the same layers, Fisher, `mc_samples` (`MC_SAMPLES["ekfac"]`,
+  32) and draws (a given generator's state is restored before the second
+  pass), so `batches` must be a list or a `DataLoader`; an iterator raises.
+  No `create_graph`. The precision is
+  `(Q_G ⊗ Q_A) diag(n_data * scale / W + tau) (Q_G ⊗ Q_A)^T`.
 - The docs' "Use cases" pages (classifier, encoder with LoRA, LLM,
   segmentation, diffusion, reward model) show each case end to end.
 
@@ -113,9 +121,9 @@ There is no registry and no entry point.
   (`hk.Requirements`: `signs_allowed`, `grouping`), `init(layer)` (the zero
   for an `hk.Layer`), `update(state, capture)` (one `hk.Capture`: one layer,
   one output factor, one batch) and `merge(a, b)`. States are per-batch sums
-  that form a monoid; `Result.__add__` merges them. `"diagonal"` and `"kron"`
-  are kept for `hk.Diagonal` and `hk.KFAC`; other names land in
-  `Result.extra`. A multi-pass method takes the previous result as a field,
+  that form a monoid; `Result.__add__` merges them. `"diagonal"`, `"kron"`
+  and `"ekfac"` are kept for `hk.Diagonal`, `hk.KFAC` and `hk.EKFAC`; other
+  names land in `Result.extra`. A multi-pass method takes the previous result as a field,
   and the caller loops. Test it with
   `hessiankit.testing.check_reduction(r, model, batch, likelihood,
   reference=...)`: identity, monoid over two halves, associativity over three
@@ -141,12 +149,12 @@ There is no registry and no entry point.
   factors), `rules.py` (layer rules and `DEFAULT_RULES`), `results.py`
   (result types), `likelihoods.py` (likelihood objects), `reductions.py` (the
   `Reduction` protocol, `Capture`, `Layer`, `Requirements`, and the built-in
-  `Diagonal` and `KFAC`), `compute.py` (`compute`, one batch by hand, and the
+  `Diagonal`, `KFAC` and `EKFAC`), `compute.py` (`compute`, one batch by hand, and the
   engine that feeds the reductions), `defaults.py` (the default rule and
-  `Plan`), `front.py` (`kfac`, `diagonal`, `estimate`, `plan`, the front
-  door), `testing.py` (`check_reduction`, `dense_ggn`, `matrix_order`).
+  `Plan`), `front.py` (`kfac`, `ekfac`, `diagonal`, `estimate`, `plan`, the
+  front door), `testing.py` (`check_reduction`, `dense_ggn`, `matrix_order`).
   Modules with a leading `_` hold internals: `_capture.py` (forward with hooks, backward per factor),
-  `_reduce.py` (the diagonal's and KFAC's math, masks and weights),
+  `_reduce.py` (the diagonal's, KFAC's and EKFAC's math, masks and weights),
   `_layers.py` (the front door's default layers), `_form.py` (KFAC's form
   under `form="auto"`). `__init__.py` holds the docstring, the re-exports and
   `__all__`.

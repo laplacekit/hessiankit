@@ -150,7 +150,7 @@ block = result.extra["dense"]["3"]
 print(block.shape)
 
 # %% [markdown]
-# The states of a reduction we name go to `result.extra[name]`, one per layer; the names `"diagonal"` and `"kron"` are kept for `hk.Diagonal` and `hk.KFAC`, whose states fill `result.diagonal` and `result.kron`.
+# The states of a reduction we name go to `result.extra[name]`, one per layer; the names `"diagonal"`, `"kron"` and `"ekfac"` are kept for `hk.Diagonal`, `hk.KFAC` and `hk.EKFAC`, whose states fill `result.diagonal`, `result.kron` and `result.ekfac`.
 # Both can run in the same pass, and the diagonal of our block is the diagonal:
 
 # %%
@@ -166,6 +166,38 @@ for name, block in both.extra["dense"].items():
 # %% [markdown]
 # Results add with `+`, through each reduction's `merge`, so `hk.compute` on batches we loop over ourselves works the same way.
 #
+# A variation keeps less of the block: one block per output unit, its row of the weight and its bias, `[D_out, D_in + 1, D_in + 1]`.
+# In the gradient matrix that is one row, so we skip the reordering, and the reference is the diagonal blocks of the block in matrix order:
+
+
+# %%
+@dataclass(frozen=True)
+class UnitWise(DenseBlock):
+    def init(self, layer):
+        k = layer.d_in + layer.has_bias
+        return torch.zeros(
+            layer.d_out, k, k, dtype=layer.dtype, device=layer.device
+        )
+
+    def update(self, blocks, c):
+        d = c.d.unflatten(-1, (c.layer.groups, -1))
+        # One row of the gradient matrix per unit: [N, D_out, D_in + 1]
+        g = torch.einsum("ntgo,ntgi->ngoi", d, c.x).flatten(1, 2)
+        return blocks + torch.einsum("n,noi,noj->oij", c.weight * c.sign, g, g)
+
+
+def unit_blocks(b, layer):
+    k = layer.d_in + layer.has_bias
+    b = in_matrix_order(b, layer).reshape(layer.d_out, k, layer.d_out, k)
+    return b.diagonal(dim1=0, dim2=2).movedim(-1, 0)
+
+
+check_reduction(
+    UnitWise(), model, batches[0], hk.Categorical(), reference=unit_blocks
+)
+print("passed")
+
+# %% [markdown]
 # ::: {.callout-note collapse="true" title="The math"}
 # For a layer with parameters $\theta$ (the weight, then the bias), example $n$ and output factor $v_{n,e}$ with sign $s_{n,e}$, the gradient of $v_{n,e}^\top f_n$ in $\theta$ is
 #
@@ -187,75 +219,209 @@ for name, block in both.extra["dense"].items():
 # ## Several passes
 #
 # Some approximations need a result first.
-# EKFAC keeps KFAC's eigenvectors, $U_G$ and $U_A$, and replaces its eigenvalues by the GGN's own diagonal in that basis, which takes a second pass over the data.
-# The reduction of the second pass takes the first pass's result as a field, and we write the loop.
-# A grouped convolution has one pair of factors per group, so we keep the bases as `[G, ., .]`, and we cast them to the run's dtype and device, in which `c.x` and `c.d` arrive:
+# EKFAC is one, and it is built in: `hk.EKFAC` is a reduction that holds KFAC's eigenbases from a first pass, and `hk.ekfac` runs both passes with the same choices (see [KFAC](kfac.py#ekfac)).
+# Here we write another one, KFOC: the Kronecker product $G \otimes A$ closest to the GGN block in Frobenius norm.
+# The closest pair is the top singular pair of a rearrangement $R$ of the block, which we find by power iteration, one pass over the data per step.
+# A step needs $R \operatorname{vec}(A)$ and $R^\top \operatorname{vec}(G)$, and both are sums over the examples, so a step is a reduction that takes the current pair as a field, and the loop is ours (see the math below).
+# A grouped convolution gets one pair per group, so we keep every factor as `[groups, ., .]`, and we cast the fields to the dtype and device that `c.x` and `c.d` arrive in:
 
 
 # %%
 @dataclass(frozen=True)
-class EigenScales:
-    bases: dict  # layer -> (U_G, U_A), [G, ., .], from KFAC's factors
+class KFOCStep:
+    factors: dict  # layer -> (G, A), each [groups, ., .]: the current pair
     requires = hk.Requirements()
 
     def init(self, layer):
-        ug, ua = self.bases[layer.name]
-        return torch.zeros(
-            len(ug),
-            ug.shape[-1],
-            ua.shape[-1],
-            dtype=layer.dtype,
-            device=layer.device,
-        )
+        g, a = self.factors[layer.name]
+        zeros = {"dtype": layer.dtype, "device": layer.device}
+        return torch.zeros(g.shape, **zeros), torch.zeros(a.shape, **zeros)
 
-    def update(self, scales, c):
-        ug, ua = (b.to(c.x) for b in self.bases[c.layer.name])
+    def update(self, state, c):
+        g, a = (f.to(c.x) for f in self.factors[c.layer.name])
         d = c.d.unflatten(-1, (c.layer.groups, -1))
-        g = torch.einsum("ntgo,ntgi->ngoi", d, c.x)
-        g = ug.mT @ g @ ua  # each example's gradient in the eigenbasis
-        return scales + torch.einsum("n,ngoi->goi", c.weight * c.sign, g**2)
+        grads = torch.einsum("ntgo,ntgi->ngoi", d, c.x)
+        w = c.weight * c.sign
+        # R vec(A) and Rᵀ vec(G), group by group
+        ra = torch.einsum("n,ngoi,gij,ngpj->gop", w, grads, a, grads)
+        rg = torch.einsum("n,ngoi,gop,ngpj->gij", w, grads, g, grads)
+        return state[0] + ra, state[1] + rg
 
-    def merge(self, a, b):
-        return a + b
+    def merge(self, x, y):
+        return x[0] + y[0], x[1] + y[1]
 
-
-mlp = nn.Sequential(nn.Linear(6, 16), nn.ReLU(), nn.Linear(16, 3)).double()
-data = [
-    (torch.randn(16, 6, dtype=torch.float64), torch.randint(0, 3, (16,)))
-    for _ in range(4)
-]
-
-kfac = hk.kfac(mlp.eval(), data, hk.Categorical(), fisher="exact")
-
-
-def eigenvectors(f):  # [G, m, m]; a layer without groups has G = 1
-    return torch.linalg.eigh(f.reshape(-1, *f.shape[-2:])).eigenvectors
-
-
-bases = {
-    name: (eigenvectors(k.g), eigenvectors(k.a))
-    for name, k in kfac.kron.items()
-}
-second = hk.estimate(
-    mlp,
-    data,
-    hk.Categorical(),
-    {"scales": EigenScales(bases), "dense": DenseBlock()},
-    fisher="exact",
-)
 
 # %% [markdown]
-# A change of basis keeps the trace, so the scales sum to the trace of the exact block, which KFAC's own eigenvalues don't:
+# We start from KFAC's factors, on a small net with a grouped convolution, each group's factor scaled to norm 1:
 
 # %%
-k = kfac.kron["2"]
-print("exact", second.extra["dense"]["2"].trace().item())
-print("EKFAC", second.extra["scales"]["2"].sum().item())
-print("KFAC ", (k.g.trace() * k.a.trace() / k.total_weight).item())
+cnn = nn.Sequential(
+    nn.Conv2d(2, 4, 3, padding=1, groups=2),
+    nn.Tanh(),
+    nn.Flatten(),
+    nn.Linear(4 * 4 * 4, 3),
+).double()
+data = [
+    (torch.randn(16, 2, 4, 4, dtype=torch.float64), torch.randint(0, 3, (16,)))
+    for _ in range(4)
+]
+lik = hk.Categorical()
+kron = hk.kfac(cnn.eval(), data, lik, fisher="exact").kron
+
+
+def stacked(f):  # [groups, ., .]; a layer without groups has one
+    return f.reshape(-1, *f.shape[-2:])
+
+
+def unit(f):  # each group's factor with Frobenius norm 1
+    return f / torch.linalg.matrix_norm(f)[:, None, None]
+
+
+factors = {n: (unit(stacked(k.g)), unit(stacked(k.a))) for n, k in kron.items()}
 
 # %% [markdown]
-# Both passes must see the same output Hessian, so we pass them the same `fisher=`, and with Monte Carlo the same `mc_samples=` and generator seed.
-# The defaults differ between calls: `hk.MC_SAMPLES` takes 4 samples for `hk.kfac` and 32 for `hk.estimate`.
-# With `generator=None`, every call seeds a new generator with 0, so both passes draw the same labels; one generator passed to both goes on drawing new ones.
+# The reference for one step is the same contraction of the dense block, group by group:
+
+
+# %%
+def contractions(b, layer):
+    g, a = factors[layer.name]
+    groups, m, k = len(g), g.shape[-1], a.shape[-1]
+    b = in_matrix_order(b, layer).reshape(groups, m, k, groups, m, k)
+    b = b.diagonal(dim1=0, dim2=3).movedim(-1, 0)  # each group's own block
+    ra = torch.einsum("goipj,gij->gop", b, a)
+    rg = torch.einsum("goipj,gop->gij", b, g)
+    return torch.cat([ra.flatten(), rg.flatten()])
+
+
+check_reduction(
+    KFOCStep(factors),
+    cnn,
+    data[0],
+    lik,
+    reference=contractions,
+    view=lambda s: torch.cat([s[0].flatten(), s[1].flatten()]),
+)
+print("passed")
+
+# %% [markdown]
+# The state is a pair, so `view` flattens it into what `contractions` gives.
 #
-# The library never loops over the data on its own: a method with more passes, or power iterations, is the same loop with the previous result passed in.
+# For the whole loop, we want the answer itself: the top singular pair of each group's $R$, by `torch.linalg.svd` of the dense block summed over the data.
+# `matrix_order` takes an `hk.Layer`, which we build from the module:
+
+# %%
+from hessiankit.testing import dense_ggn
+
+
+def layer_of(name):
+    m = cnn.get_submodule(name)
+    return hk.Layer(
+        name,
+        m,
+        tuple(m.weight.shape),
+        d_in=m.weight[0].numel(),
+        d_out=len(m.weight),
+        groups=getattr(m, "groups", 1),
+        has_bias=True,
+        dtype=torch.float64,
+        device=torch.device("cpu"),
+    )
+
+
+blocks = {n: 0 for n in kron}
+for x, y in data:
+    b = dense_ggn(
+        cnn,
+        None,
+        x,
+        lambda f, y=y: lik.factors(f, y, fisher="exact"),
+        layers=list(kron),
+    )
+    blocks = {n: blocks[n] + in_matrix_order(b[n], layer_of(n)) for n in b}
+
+
+def nearest(name):
+    """The block-diagonal sum of each group's closest Kronecker product."""
+
+    g, a = factors[name]
+    groups, m, k = len(g), g.shape[-1], a.shape[-1]
+    out = []
+    for i in range(groups):
+        own = slice(i * m * k, (i + 1) * m * k)
+        r = blocks[name][own, own].reshape(m, k, m, k).permute(0, 2, 1, 3)
+        u, s, vh = torch.linalg.svd(r.reshape(m * m, k * k))
+        out.append(s[0] * torch.kron(u[:, 0].view(m, m), vh[0].view(k, k)))
+    return torch.block_diag(*out)
+
+
+best = {n: nearest(n) for n in kron}
+
+# %% [markdown]
+# Now the loop.
+# Each pass gives $R \operatorname{vec}(A)$ and $R^\top \operatorname{vec}(G)$ for the current pair, and with them its scale $\sigma = \langle G, R \operatorname{vec}(A) \rangle$.
+# We print how far $\sigma\, G \otimes A$ is from the SVD's answer, then normalize for the next pass:
+
+
+# %%
+def kron_blocks(g, a, scale):
+    pairs = zip(scale, g, a, strict=True)
+    return torch.block_diag(*[s * torch.kron(gi, ai) for s, gi, ai in pairs])
+
+
+def distance(x, y):
+    return (torch.linalg.norm(x - y) / torch.linalg.norm(y)).item()
+
+
+for step in range(6):
+    sums = hk.estimate(
+        cnn, data, lik, {"kfoc": KFOCStep(factors)}, fisher="exact"
+    ).extra["kfoc"]
+    kfoc = {}
+    for n, (ra, _) in sums.items():
+        g, a = factors[n]
+        kfoc[n] = kron_blocks(g, a, (ra * g).sum((-2, -1)))
+    print(step, {n: f"{distance(kfoc[n], best[n]):.0e}" for n in kfoc})
+    factors = {n: (unit(ra), unit(rg)) for n, (ra, rg) in sums.items()}
+
+# %% [markdown]
+# The head converges in a couple of passes, the convolution more slowly, since the second singular value of its $R$ is closer to the first.
+# Against the exact block, KFOC is closer than KFAC, as it is by construction:
+
+# %%
+for n, k in kron.items():
+    ones = torch.ones(len(stacked(k.g)), dtype=torch.float64)
+    kfac_n = kron_blocks(stacked(k.g), stacked(k.a), ones / k.total_weight)
+    print(
+        f"layer {n}: KFAC {distance(kfac_n, blocks[n]):.3f}, "
+        f"KFOC {distance(kfoc[n], blocks[n]):.3f}"
+    )
+
+# %% [markdown]
+# For the convolution both errors include the blocks between groups, which neither keeps.
+#
+# ::: {.callout-note collapse="true" title="The math"}
+# Write a layer's block, summed over the data, as $B = \sum_k c_k \operatorname{vec}(g_k) \operatorname{vec}(g_k)^\top$, with $k$ running over the pairs $(n, e)$ of example and output factor, $c_k = w_n s_{n,e}$, and $g_k$ the gradient matrix `[D_out, D_in + 1]`, flattened row by row.
+# Rearranging $B$ into $R$, with $R_{(o,o'),(i,i')} = B_{(o,i),(o',i')}$, turns a Kronecker product into an outer product, so
+#
+# $$
+# \lVert B - G \otimes A \rVert_F = \lVert R - \operatorname{vec}(G) \operatorname{vec}(A)^\top \rVert_F ,
+# $$
+#
+# and the closest $G \otimes A$ is $\sigma_1\, U_1 \otimes V_1$, from the top singular pair of $R$ (Van Loan and Pitsianis, 1993).
+# The two products power iteration needs are sums over the data,
+#
+# $$
+# R \operatorname{vec}(A) = \sum_k c_k\, g_k A g_k^\top , \qquad
+# R^\top \operatorname{vec}(G) = \sum_k c_k\, g_k^\top G g_k ,
+# $$
+#
+# which is what `update` adds.
+# For a grouped convolution, the same holds for each group's own block.
+# :::
+#
+# Both passes of a method like this must see the same output Hessian: the same `fisher=`, and with Monte Carlo the same `mc_samples=` and the same draws.
+# The defaults differ between calls: `hk.MC_SAMPLES` takes 4 samples for `hk.kfac` and 32 for `hk.estimate`.
+# With `generator=None`, every call seeds a new generator with 0, so every pass draws the same labels; one generator passed to every call goes on drawing new ones, unless we save its state with `get_state()` and restore it before each pass, as `hk.ekfac` does.
+#
+# Apart from `hk.ekfac`'s two passes, the library makes one pass per call: a method with more passes, or power iterations as here, is our loop with the previous result passed in.

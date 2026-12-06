@@ -48,6 +48,9 @@ COMMON_TASKS = [
     "- A posterior, the prior precision, and predictions (linearized, probit,"
     " Monte Carlo, per-pixel variance): see From factors to predictions"
     " (quickstart/predictions.py).",
+    "- EKFAC (KFAC's eigenbases, the GGN's diagonal in them, exact trace):"
+    " `hk.ekfac(model, batches, likelihood)`, two passes, so `batches` is a"
+    " list or a `DataLoader`. See KFAC (quickstart/kfac.py).",
     "- A layer type without a rule: a `LayerRule` in"
     " `rules={**hk.DEFAULT_RULES, MyLayer: MyRule()}`. See Your own layers.",
 ]
@@ -78,7 +81,8 @@ GOTCHAS = [
     "- Results are sums: divide by `total_weight` for the per-example average."
     " For a posterior, the precision is `n_data * sum / total_weight + tau`"
     " for the diagonal, and `n_data * (G / W) ⊗ (A / W) + tau * I` for KFAC,"
-    " `W` the `total_weight` (per group for a grouped convolution).",
+    " `W` the `total_weight` (per group for a grouped convolution). For"
+    " EKFAC it is `(Q_G ⊗ Q_A) diag(n_data * scale / W + tau) (Q_G ⊗ Q_A)ᵀ`.",
     "- For a diagonal posterior of a conv net, use `hk.diagonal`: KFAC's"
     " diagonal can be far from the exact one there.",
 ]
@@ -95,21 +99,22 @@ DESCRIPTIONS = {
     "quickstart/diagonal.py": "The exact GGN diagonal by hand: several"
     " positions, signed factors, models that return more than a tensor.",
     "quickstart/kfac.py": "KFAC's factors, expand and reduce, a Kronecker"
-    " Laplace posterior, grouped convolutions.",
+    " Laplace posterior, grouped convolutions, EKFAC (`hk.ekfac`).",
     "quickstart/masks.py": "Masks and per-example weights: padding, void"
     " labels, weighted examples.",
-    "quickstart/predictions.py": "From the diagonal or KFAC to a posterior,"
-    " the prior precision by marginal likelihood, and linearized predictions"
-    " (probit, Monte Carlo, per-pixel variance), in plain torch.",
+    "quickstart/predictions.py": "From the diagonal, KFAC or EKFAC to a"
+    " posterior, the prior precision by marginal likelihood, and linearized"
+    " predictions (probit, Monte Carlo, per-pixel variance), in plain torch.",
     "quickstart/by_hand.py": "`hk.compute`: one batch, every choice by hand.",
     "quickstart/differentiating.py": "Gradients through the result, for"
     " marginal-likelihood training (`create_graph=True`).",
     "quickstart/layers.py": "A `LayerRule` for a layer type without one, and"
     " how to test it.",
     "quickstart/extending.py": "A `Reduction` of one's own: the protocol,"
-    " `hk.estimate`, and `hessiankit.testing.check_reduction`.",
-    "conventions.qmd": "Every formula, the masks' rules, KFAC's form, and the"
-    " correspondence with Curvlinops and BackPACK.",
+    " `hk.estimate`, `hessiankit.testing.check_reduction`, unit-wise blocks,"
+    " and KFOC by power iteration over several passes.",
+    "conventions.qmd": "Every formula, the masks' rules, KFAC's form, EKFAC,"
+    " and the correspondence with Curvlinops and BackPACK.",
     "use_cases/classifier.py": "A CNN classifier: pooled convolutions take"
     " KFAC's reduce form; a closed-form check of the head's diagonal.",
     "use_cases/encoder.py": "A BERT classifier with LoRA: dict inputs,"
@@ -127,8 +132,8 @@ DESCRIPTIONS = {
 # The reference's pages that hold several names.
 REFERENCE_PAGES = {
     "index": "Every public name, by section.",
-    "front_door": "`kfac`, `diagonal`, `estimate` and `plan`: one call over"
-    " the batches, with defaults.",
+    "front_door": "`kfac`, `ekfac`, `diagonal`, `estimate` and `plan`: one"
+    " call over the batches, with defaults.",
     "likelihoods": "The built-in likelihoods: `Categorical`, `Bernoulli`,"
     " `Gaussian`, `FromHessian`.",
 }

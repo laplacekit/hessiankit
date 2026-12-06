@@ -156,10 +156,11 @@ quartodoc:
         - kind: page
           path: front_door
           summary:
-            name: kfac, diagonal, estimate, plan
-            desc: KFAC, the GGN diagonal, any reductions, and what they would do, with defaults.
+            name: kfac, ekfac, diagonal, estimate, plan
+            desc: KFAC, EKFAC, the GGN diagonal, any reductions, and what they would do, with defaults.
           contents:
             - kfac
+            - ekfac
             - diagonal
             - estimate
             - plan
@@ -183,6 +184,7 @@ quartodoc:
         - Requirements
         - Diagonal
         - KFAC
+        - EKFAC
         - KFACType
         - APositions
         - ConvGroups
@@ -198,6 +200,7 @@ quartodoc:
         - Result
         - LayerDiagonal
         - LayerKron
+        - LayerEKFAC
     - title: Output factors
       desc: Vectors at the model output whose outer products sum to the loss Hessian.
       contents:

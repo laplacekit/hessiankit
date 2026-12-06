@@ -275,7 +275,7 @@ def by_layer(flat):
     return out
 
 
-def logit_variance(xb, tau):
+def logit_variance(xb, tau, eig=eig):
     """V(x) = J Λ⁻¹ Jᵀ, [N, C, C], for the KFAC posterior."""
 
     rows = by_layer(jacobian(xb))  # name -> [N, C, D_out, D_in + 1]
@@ -310,12 +310,12 @@ print(torch.allclose(logit_variance(x_test[:5], tau_kron), dense))
 
 
 # %%
-def probit(xb, tau):
+def probit(xb, tau, eig=eig):
     with torch.no_grad():
         m = model(xb)
 
     C = torch.eye(4, dtype=torch.float64) - 1 / 4
-    v = (C @ logit_variance(xb, tau) @ C).diagonal(dim1=1, dim2=2)
+    v = (C @ logit_variance(xb, tau, eig) @ C).diagonal(dim1=1, dim2=2)
     return (m @ C / (1 + math.pi / 8 * v).sqrt()).softmax(-1)
 
 
@@ -393,6 +393,37 @@ report("MC far", linearized(x_far, tau_kron).softmax(-1).mean(0))
 # On the test points the drop costs NLL, which rises from 0.025 to 0.160: the MAP gets 99% of them right, so any doubt about those is paid for.
 # The far points have no labels to pay for it, and there the lower confidence is what we want.
 # The probit approximates the Monte Carlo average, but it is clearly more confident here, 0.924 against 0.859 on the test points, with an NLL of 0.087.
+#
+# ## EKFAC
+#
+# EKFAC keeps KFAC's eigenbases and puts the GGN's own diagonal in them in place of the products $\lambda^G_i \lambda^A_j$ (see [KFAC](kfac.py#ekfac)).
+# Everything above runs on the eigenvalues and the two bases of each layer, so the EKFAC posterior is the same code with `n_data * scale / total_weight` as the eigenvalues:
+
+# %%
+ekfac = hk.ekfac(model, batches, likelihood)
+eig_ekfac = {
+    name: (n_data * e.scale / e.total_weight, e.qg, e.qa)
+    for name, e in ekfac.ekfac.items()
+}
+lam_ekfac = torch.cat([lam.flatten() for lam, _, _ in eig_ekfac.values()])
+tau_ekfac = tune(lam_ekfac)
+
+print(f"EKFAC: tau = {tau_ekfac:.2f}")
+print(f"trace: GGN {ggn.trace():.1f}, EKFAC {lam_ekfac.sum():.1f}")
+print(f"       KFAC {lam_kron.sum():.1f}")
+
+for name, lam, t in [
+    ("KFAC", lam_kron, tau_kron),
+    ("EKFAC", lam_ekfac, tau_ekfac),
+]:
+    print(f"{name}: log marginal likelihood {log_marglik(t.log(), lam):.1f}")
+
+report("EKFAC probit", probit(x_test, tau_ekfac, eig_ekfac), y_test)
+report("EKFAC far", probit(x_far, tau_ekfac, eig_ekfac))
+
+# %% [markdown]
+# EKFAC's trace is the GGN's, while KFAC's is about twice as large here.
+# The marginal likelihood prefers EKFAC, -46.0 against -57.1, and its probit is less confident than KFAC's: 0.872 against 0.924 on the test points, and 0.810 against 0.867 on the far ones.
 #
 # ## Sampling the weights
 #
