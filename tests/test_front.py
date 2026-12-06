@@ -548,6 +548,33 @@ def test_segformer_head_takes_expand_on_every_layer():
     assert max(k.coherence for k in auto.kron.values()) > 2
 
 
+@pytest.mark.parametrize(
+    ("name", "given"), [("pooled_cnn", {"2": "expand"}), ("segmentation", {"2": "reduce"})]
+)
+def test_form_mapping_overrides_only_its_layers(name, given):
+    # A form by layer path: the listed layers take it, the others what "auto" picks. With
+    # several output positions "auto" is expand, and a listed reduce still gets reduce.
+    case = use_cases.ALL[name]()
+    kw = case.kwargs()
+    auto = hk.kfac(case.model, case.batches, case.likelihood, **kw)
+    got = hk.kfac(case.model, case.batches, case.likelihood, form=given, **kw)
+    ((layer, form),) = given.items()
+    whole = hk.kfac(case.model, case.batches, case.likelihood, form=form, **kw)
+
+    assert forms_of(got) == {**forms_of(auto), **given}
+    assert forms_of(auto)[layer] != form
+
+    torch.testing.assert_close(got.kron[layer].a, whole.kron[layer].a)
+    torch.testing.assert_close(got.kron[layer].g, whole.kron[layer].g)
+
+    for n in auto.kron:
+        if n == layer:
+            continue
+
+        torch.testing.assert_close(got.kron[n].a, auto.kron[n].a)
+        torch.testing.assert_close(got.kron[n].g, auto.kron[n].g)
+
+
 def test_last_token_head_takes_expand_with_the_last_tokens_a():
     # A head that runs on every token of which only the last is kept (Hugging Face's
     # LlamaForSequenceClassification): its output gradient lives at one position, so A

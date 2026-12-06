@@ -41,8 +41,10 @@ from hessiankit._form import (
     CLOSE_CALL,
     SEVERAL_REASON,
     Coherence,
+    Form,
     close_call,
     form_for,
+    given_forms,
     ratio,
 )
 from hessiankit._layers import Call, check_names, choose, probe
@@ -50,7 +52,7 @@ from hessiankit.compute import Masks, _run, check_reductions
 from hessiankit.errors import CaptureError, ConfigurationError, FactorError
 from hessiankit.factors import Fisher, Grouping, OutputFactors
 from hessiankit.likelihoods import Likelihood
-from hessiankit.reductions import Layer, Reduction
+from hessiankit.reductions import KFACType, Layer, Reduction
 from hessiankit.rules import LayerRule
 
 Method = Literal["kfac", "diagonal", "estimate"]
@@ -81,18 +83,24 @@ FormOption = Literal["auto", "expand", "reduce"]
 
 
 def _close_call_line(close: Mapping[str, "LayerInfo"]) -> str:
-    """The plan's line under the table for the layers marked as close calls."""
+    """The plan's note on the layers marked as close calls.
+
+    It gives the `form` mapping that flips each of them to the other form, one entry per
+    line when one line would be long.
+    """
 
     low, high = (f"{v:g}" for v in CLOSE_CALL)
-    layers = ", ".join(f"{n} (r = {i.coherence:.2f})" for n, i in close.items())
-    other = sorted({"reduce" if i.form == "expand" else "expand" for i in close.values()})
-    override = " or ".join(f'form="{f}"' for f in other)
-    there = "there" if len(close) > 1 else "here"
+    flip = {n: "reduce" if i.form == "expand" else "expand" for n, i in close.items()}
+    entries = [f'"{n}": "{f}"' for n, f in flip.items()]
+    head = f"* the better form is unclear where {low} <= r <= {high} (marked *); to flip them:"
+    line = f"{head} form={{{', '.join(entries)}}}"
 
-    return (
-        f"* {layers}: expand and reduce are close {there} ({low} <= r <= {high}); "
-        f"{override} picks the other, for every layer"
-    )
+    if len(line) <= 100:
+        return line
+
+    body = "".join(f"\n      {e}," for e in entries)
+
+    return f"{head}\n  form={{{body}\n  }}"
 
 
 def _one_of(name: str, value: object, options: Any) -> None:
@@ -132,9 +140,9 @@ class LayerInfo:
             the diagonal. `kfac` decides on the first batch's exact `r`, which can differ
             from this estimate near `REDUCE_COHERENCE`.
         groups: `G`, KFAC's pairs of factors: a grouped convolution's `groups`, else 1.
-        close_call: Whether `form="auto"` picked this layer's form with one output position
-            and `r` in `[2, 8]`, where expand and reduce are close. `str(plan)` marks the
-            layer and names the `form` that picks the other.
+        close_call: Whether `"auto"` picked this layer's form with one output position and
+            `r` in `[2, 8]`, where the better form is unclear. `str(plan)` marks the layer
+            with `*` and prints the `form` mapping that gives each marked layer the other.
     """
 
     type: str
@@ -167,9 +175,11 @@ class Plan:
         fisher: `"exact"`, `"mc"` or `"empirical"`.
         fisher_reason: Why: `"given"`, or the count against `EXACT_MAX_PASSES`.
         mc_samples: The samples per example for `"mc"`, else `None`.
-        form: KFAC's `"auto"` (per layer, see `LayerInfo.form`), `"expand"` or `"reduce"`;
+        form: KFAC's `"auto"` (per layer, see `LayerInfo.form`; also with a form by layer
+            path, which the other layers take by the rule), `"expand"` or `"reduce"`;
             `None` for the diagonal.
-        form_reason: The rule, or `"given"`; `None` for the diagonal.
+        form_reason: The rule, or `"given"`, with the count of layers given by path; `None`
+            for the diagonal.
         backward_passes: Backward passes of the batch, one per output factor.
         memory: Bytes of the result in `dtype`. For `"estimate"`, the bytes of the tensors
             in the states `init` returns (on the meta device, so nothing is allocated);
@@ -405,7 +415,7 @@ def make_plan(
     layers: Sequence[str] | None,
     fisher: FisherOption,
     mc_samples: int | None,
-    form: FormOption,
+    form: Form,
     position_mask: Callable[[Any], Tensor] | None,
     dtype: torch.dtype,
     rules: Mapping[type[nn.Module], LayerRule],
@@ -421,9 +431,13 @@ def make_plan(
 
     _one_of("method", method, Method)
     _one_of("fisher", fisher, FisherOption)
-    _one_of("form", form, FormOption)
+    if isinstance(form, Mapping):
+        for name, value in form.items():
+            _one_of(f"form[{name!r}]", value, KFACType)
+    else:
+        _one_of("form", form, FormOption)
 
-    if method != "kfac" and form != "auto":
+    if method != "kfac" and (isinstance(form, Mapping) or form != "auto"):
         raise ConfigurationError(f'form applies to method="kfac" only; got form={form!r}')
 
     if (method == "estimate") != (reductions is not None):
@@ -537,11 +551,24 @@ def make_plan(
     form_reason = None
 
     if method == "kfac":
-        chosen_form, form_reason = form, "given"
+        given = given_forms(form, infos)
+        unknown = [n for n in given if n not in infos]
+
+        if unknown:
+            raise ConfigurationError(
+                f"form names {', '.join(map(repr, unknown))}, which "
+                f"{'is not a layer' if len(unknown) == 1 else 'are not layers'} computed "
+                f"for; the layers are {list(infos)}"
+            )
+
+        chosen_form, form_reason = ("auto", None) if isinstance(form, Mapping) else (form, "given")
         r: dict[str, float] = {}
 
-        if form == "auto":
+        if chosen_form == "auto":
             form_reason = AUTO_REASON if p == 1 else SEVERAL_REASON.format(p=p)
+
+        if isinstance(form, Mapping) and form:
+            form_reason = f"{form_reason}; given for {len(form)} by layer"
 
         if p == 1 and coherence:
             r = _coherence(
@@ -558,8 +585,8 @@ def make_plan(
             )
 
         for name, info in infos.items():
-            implied = form if form != "auto" else form_for(r.get(name), p)
-            close = form == "auto" and close_call(r.get(name), p)
+            implied = given.get(name) or form_for(r.get(name), p)
+            close = name not in given and close_call(r.get(name), p)
             infos[name] = replace(info, coherence=r.get(name), form=implied, close_call=close)
 
     memory: int | None = None

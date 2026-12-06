@@ -15,9 +15,9 @@ import torch
 from torch import Tensor, nn
 from torch.func import functional_call
 
-from hessiankit._form import Coherence, pick, ratio
+from hessiankit._form import Coherence, Form, pick, ratio
 from hessiankit.compute import Masks, _run, check_reductions, warn_if_training
-from hessiankit.defaults import FisherOption, FormOption, Method, Plan, build_masks, make_plan
+from hessiankit.defaults import FisherOption, Method, Plan, build_masks, make_plan
 from hessiankit.errors import ArgumentTypeError, ConfigurationError, FactorError
 from hessiankit.factors import OutputFactors
 from hessiankit.likelihoods import Likelihood
@@ -133,7 +133,7 @@ def _front(
     layers: Sequence[str] | None,
     fisher: FisherOption,
     mc_samples: int | None,
-    form: FormOption,
+    form: Form,
     forward: Forward | None,
     position_mask: Callable[[Any], Tensor] | None,
     dtype: torch.dtype,
@@ -190,7 +190,7 @@ def _front(
 
     gens: list[torch.Generator] = [] if generator is None else [generator]
     total = Result()
-    todo = _first_reductions(method, plan, reductions)
+    todo = _first_reductions(method, plan, reductions, form)
     r: dict[str, float] = {}
 
     for i, batch in enumerate(chain([first], it)):
@@ -268,13 +268,13 @@ def _front(
 
 
 def _first_reductions(
-    method: Method, plan: Plan, reductions: Mapping[str, Reduction] | None
+    method: Method, plan: Plan, reductions: Mapping[str, Reduction] | None, form: Form
 ) -> dict[str, Reduction]:
     """The reductions of the first batch.
 
-    For KFAC the first batch also gives each layer's coherence `r`, and with one output
-    position under `form="auto"` both forms, so `_choose_forms` keeps either without
-    another backward pass.
+    For KFAC the first batch also gives each layer's coherence `r`, and both forms where
+    one may be picked (one output position under `"auto"`, or a reduce given by layer), so
+    `_choose_forms` keeps either without another backward pass.
     """
 
     if method == "diagonal":
@@ -289,14 +289,16 @@ def _first_reductions(
         "coherence": Coherence(),
     }
 
-    if plan.form == "auto" and plan.output_positions == 1:
+    by_layer = isinstance(form, Mapping) and "reduce" in form.values()
+
+    if by_layer or (plan.form == "auto" and plan.output_positions == 1):
         todo["reduce"] = KFAC("reduce", a_positions="support")
 
     return todo
 
 
 def _choose_forms(
-    plan: Plan, form: FormOption, part: Result
+    plan: Plan, form: Form, part: Result
 ) -> tuple[Result, dict[str, float], dict[str, Reduction]]:
     """Each layer's form, from the first batch.
 
@@ -326,7 +328,7 @@ def kfac(
     layers: Sequence[str] | None = None,
     fisher: FisherOption = "auto",
     mc_samples: int | None = None,
-    form: FormOption = "auto",
+    form: Form = "auto",
     forward: Forward | None = None,
     position_mask: Callable[[Any], Tensor] | None = None,
     dtype: torch.dtype = torch.float64,
@@ -387,11 +389,13 @@ def kfac(
         fisher: `"auto"`, or `"exact"`, `"mc"` or `"empirical"`.
         mc_samples: Samples per example for `"mc"`; `None` takes `MC_SAMPLES["kfac"]`.
             With `fisher="exact"` or `"empirical"` it raises `ConfigurationError`.
-        form: `"auto"`, as above, or `"expand"` or `"reduce"` for every layer.
-            Reduce sums a layer's output gradients over its positions before the outer
-            product, which cancels to zero when positions enter the output with opposite
-            signs; a given `"reduce"` warns (`HessiankitWarning`) for a layer whose `r` is
-            below `REDUCE_CANCEL_RATIO` on the first batch.
+        form: `"auto"`, as above, `"expand"` or `"reduce"` for every layer, or a form by
+            layer path, `{"features.3": "reduce"}`, where the layers not listed take
+            `"auto"`'s choice (`str(hk.plan(...))` prints this mapping for the layers whose
+            `r` makes the choice unclear). Reduce sums a layer's output gradients over its
+            positions before the outer product, which cancels to zero when positions enter
+            the output with opposite signs; a given `"reduce"` warns (`HessiankitWarning`)
+            for a layer whose `r` is below `REDUCE_CANCEL_RATIO` on the first batch.
         forward: `forward(model, inputs)` returns the output tensor, the batch first. The
             default is `model(inputs)`; for a Hugging Face model,
             `lambda m, x: m(**x).logits`.
@@ -420,7 +424,8 @@ def kfac(
             targets; a target out of range for the likelihood (a void label without
             `ignore_index`, say); no layer to compute for; or a mask doesn't fit.
         ConfigurationError: `batches` is empty, a batch is not a tuple of 2 or 3, or
-            `fisher` or `form` is not one of its values.
+            `fisher` or `form` is not one of its values, or `form` names a layer that isn't
+            computed for.
         ArgumentTypeError: `likelihood` is a class or not a `Likelihood`.
         HessiankitError: Whatever `compute` raises, such as for an explicit layer it
             refuses.
@@ -627,7 +632,7 @@ def plan(
     layers: Sequence[str] | None = None,
     fisher: FisherOption = "auto",
     mc_samples: int | None = None,
-    form: FormOption = "auto",
+    form: Form = "auto",
     forward: Forward | None = None,
     position_mask: Callable[[Any], Tensor] | None = None,
     dtype: torch.dtype = torch.float64,
@@ -656,7 +661,9 @@ def plan(
         FactorError: As for `kfac`.
         UnsupportedLayerError: `layers` names a module the model doesn't have, or one
             `compute` would refuse.
-        ConfigurationError: `reductions` with a `method` other than `"estimate"`.
+        ConfigurationError: `reductions` with a `method` other than `"estimate"`; `form`
+            not `"auto"` with a `method` other than `"kfac"`; `form` naming a layer that
+            isn't computed for.
 
     Examples:
         >>> import torch, hessiankit as hk

@@ -1,3 +1,4 @@
+import ast
 import doctest
 
 import pytest
@@ -195,7 +196,7 @@ def test_constants():
 def test_reduce_threshold():
     # Measured on conv layers before a global pool: at r = 2.1 expand keeps 0.79 of the exact
     # GGN block's trace and reduce 0.18; at r = 6.4 they tie; from r = 7.4 reduce wins.
-    from hessiankit._form import CLOSE_CALL, form_for
+    from hessiankit._form import CLOSE_CALL, close_call, form_for
 
     assert hk.REDUCE_COHERENCE == 4.0
     assert CLOSE_CALL == (2.0, 8.0)
@@ -203,21 +204,38 @@ def test_reduce_threshold():
     assert form_for(4.5, 1) == "reduce"
     assert form_for(4.5, 3) == "expand"
 
+    # Both ends count; several output positions never flag.
+    assert close_call(2.0, 1) is True
+    assert close_call(8.0, 1) is True
+    assert close_call(1.99, 1) is False
+    assert close_call(8.01, 1) is False
+    assert close_call(5.0, 3) is False
+    assert close_call(None, 1) is False
 
-def pooled_conv(hw: int):
-    # A convolution before a global average pool on hw x hw inputs: its estimated r grows
-    # with the pixels pooled, 2.44 at hw = 2 and 5.59 at hw = 3 (seed 0).
-    torch.manual_seed(0)
-    model = nn.Sequential(
-        nn.Conv2d(3, 8, 3, padding=1),
-        nn.ReLU(),
-        nn.AdaptiveAvgPool2d(1),
-        nn.Flatten(),
-        nn.Linear(8, 10),
-    ).to(torch.float64)
+
+def pooled_conv(hw: int, convs: int = 1, seed: int = 0):
+    # Convolutions before a global average pool on hw x hw inputs: the estimated r grows
+    # with the pixels pooled. One conv, seed 0: 2.44 at hw = 2, 5.59 at hw = 3. Two convs:
+    # 2.50 and 6.70 at hw = 3, 6.35 and 16.8 at hw = 5.
+    torch.manual_seed(seed)
+    body = [nn.Conv2d(3, 8, 3, padding=1), nn.ReLU()]
+
+    if convs == 2:
+        body += [nn.Conv2d(8, 8, 3, padding=1), nn.ReLU()]
+
+    model = nn.Sequential(*body, nn.AdaptiveAvgPool2d(1), nn.Flatten(), nn.Linear(8, 10))
     batch = (torch.randn(4, 3, hw, hw, dtype=torch.float64), torch.randint(0, 10, (4,)))
 
-    return model.eval(), batch
+    return model.to(torch.float64).eval(), batch
+
+
+def printed_override(text: str) -> dict:
+    """The `form={...}` mapping the plan's close-call note prints."""
+
+    start = text.index("form={") + len("form=")
+    end = text.index("}", start) + 1
+
+    return ast.literal_eval(text[start:end])
 
 
 @pytest.mark.parametrize(
@@ -232,38 +250,126 @@ def test_plan_flags_a_close_call(hw, form, other):
     assert (conv.form, conv.close_call) == (form, True)
     assert (head.coherence, head.close_call) == (1.0, False)
 
-    lines = str(p).splitlines()
+    text = str(p)
+    lines = text.splitlines()
     row = next(line for line in lines if line.split()[:2] == ["0", "Conv2d"])
 
     assert f"{form}*" in row.split()
 
-    close = [line for line in lines if "close" in line]
+    note = [line for line in lines if "unclear" in line]
 
-    assert len(close) == 1
-    assert f"0 (r = {conv.coherence:.2f}" in close[0]
-    assert "expand and reduce" in close[0]
-    assert f'form="{other}"' in close[0]
+    assert len(note) == 1
+    assert f"{conv.coherence:.2f}" in row.split()
+    assert "2 <= r <= 8" in note[0]
+    assert printed_override(text) == {"0": other}
     assert not any("*" in line for line in lines if line.split()[:1] == ["4"])
 
 
+def test_plan_prints_one_entry_per_line_for_several_close_calls():
+    # Two flagged layers with different forms: each flips to its other form.
+    model, batch = pooled_conv(3, convs=2)
+    p = hk.plan(model, batch, hk.Categorical())
+    text = str(p)
+
+    assert {n: (i.form, i.close_call) for n, i in p.layers.items()} == {
+        "0": ("expand", True),
+        "2": ("reduce", True),
+        "6": ("expand", False),
+    }
+    assert printed_override(text) == {"0": "reduce", "2": "expand"}
+    assert '\n      "0": "reduce",\n      "2": "expand",\n' in text
+
+
 @pytest.mark.parametrize("name", ["pooled_cnn", "mlp", "segmentation", "lm"])
-def test_plan_flags_no_clear_call(name):
+def test_plan_flags_no_close_call(name):
     # pooled_cnn: r 16 and 42 on its convolutions, 1 on its head; mlp: r 1; segmentation
     # and lm: several output positions, so expand whatever r.
     p = plan_of(name)
 
     assert not any(i.close_call for i in p.layers.values())
-    assert "close" not in str(p)
+    assert "unclear" not in str(p)
     assert "*" not in str(p)
 
 
-@pytest.mark.parametrize("form", ["expand", "reduce"])
+@pytest.mark.parametrize("form", ["expand", "reduce", {"0": "expand"}])
 def test_plan_flags_no_given_form(form):
     model, batch = pooled_conv(3)
     p = hk.plan(model, batch, hk.Categorical(), form=form)
 
     assert not any(i.close_call for i in p.layers.values())
-    assert "close" not in str(p)
+    assert "unclear" not in str(p)
+
+
+def test_printed_override_flips_the_flagged_layer_only():
+    # Layer 0 is flagged (r 6.35, reduce), layer 2 clearly reduce (r 16.8). The printed
+    # override takes expand for 0 and leaves 2 to "auto".
+    model, batch = pooled_conv(5, convs=2)
+    p = hk.plan(model, batch, hk.Categorical())
+
+    assert {n: i.close_call for n, i in p.layers.items()} == {"0": True, "2": False, "6": False}
+
+    override = printed_override(str(p))
+
+    assert override == {"0": "expand"}
+
+    auto = hk.kfac(model, [batch], hk.Categorical())
+    flipped = hk.kfac(model, [batch], hk.Categorical(), form=override)
+    expand = hk.kfac(model, [batch], hk.Categorical(), form="expand")
+
+    assert {n: k.form for n, k in auto.kron.items()} == {
+        "0": "reduce",
+        "2": "reduce",
+        "6": "expand",
+    }
+    assert {n: k.form for n, k in flipped.kron.items()} == {
+        "0": "expand",
+        "2": "reduce",
+        "6": "expand",
+    }
+    assert flipped.form == "per layer"
+
+    for n in ("0", "6"):
+        torch.testing.assert_close(flipped.kron[n].g, expand.kron[n].g)
+        torch.testing.assert_close(flipped.kron[n].a, expand.kron[n].a)
+
+    torch.testing.assert_close(flipped.kron["2"].g, auto.kron["2"].g)
+    torch.testing.assert_close(flipped.kron["2"].a, auto.kron["2"].a)
+
+    replanned = hk.plan(model, batch, hk.Categorical(), form=override)
+
+    assert {n: i.form for n, i in replanned.layers.items()} == {
+        "0": "expand",
+        "2": "reduce",
+        "6": "expand",
+    }
+    assert replanned.form == "auto"
+
+
+@pytest.mark.parametrize("call", ["kfac", "plan"])
+def test_form_mapping_refuses_an_unknown_layer_or_form(call):
+    model, batch = pooled_conv(3)
+
+    def run(form):
+        if call == "kfac":
+            return hk.kfac(model, [batch], hk.Categorical(), form=form)
+
+        return hk.plan(model, batch, hk.Categorical(), form=form)
+
+    with pytest.raises(hk.ConfigurationError, match=r"'conv'.*\['0', '4'\]"):
+        run({"conv": "expand"})
+
+    with pytest.raises(hk.ConfigurationError, match="form"):
+        run({"0": "auto"})
+
+    with pytest.raises(hk.ConfigurationError, match="form"):
+        run({"0": "reduced"})
+
+
+def test_form_mapping_is_kfac_only():
+    model, batch = pooled_conv(3)
+
+    with pytest.raises(hk.ConfigurationError, match="kfac"):
+        hk.plan(model, batch, hk.Categorical(), method="diagonal", form={"0": "expand"})
 
 
 def test_layer_info_and_memory():

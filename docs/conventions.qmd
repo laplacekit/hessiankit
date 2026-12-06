@@ -90,9 +90,10 @@ the trace of reduce's $G$ over expand's.
 It is $T$ when all $T$ positions push the output the same way, 1 when one position reaches it, and 0 when they cancel.
 The layer takes reduce when $r >$ `hk.REDUCE_COHERENCE` $= 4$, else expand, and `result.kron[name]` records `form` and `coherence`.
 On conv layers before a pool, expand keeps 0.79 of the exact GGN block's trace at $r = 2.1$ and reduce 0.18; they about tie at $r = 6.4$, and from $r = 7.4$ reduce wins.
-The crossover lies somewhere in between, so for $2 \le r \le 8$ `hk.plan` marks the layer with `*` and names the `form=` that picks the other.
+The crossover lies somewhere in between, so for $2 \le r \le 8$ `hk.plan` marks the layer with `*` and prints a `form` mapping, such as `form={"features.3": "reduce"}`, that gives each marked layer the other form.
 Both forms are computed on the first batch, so the choice costs no extra backward pass; later batches compute the chosen one.
-`form="expand"` or `form="reduce"` applies one form to every layer, and a given reduce warns for a layer with $r <$ `hk.REDUCE_CANCEL_RATIO` $= 0.1$.
+`form="expand"` or `form="reduce"` applies one form to every layer, and a mapping by layer path applies to the layers it lists; the others keep the rule's choice.
+A given reduce warns for a layer with $r <$ `hk.REDUCE_CANCEL_RATIO` $= 0.1$.
 
 The front door's $A$ and $T_n$ also leave out the positions where $d_{n,t,e} = 0$ for every $e$: a head that runs on every token, of which only the last is kept, gets the last token's $A$.
 An example with $d_{n,t,e} = 0$ at every position, such as one routed to another head or one whose ReLU units are all off, keeps all its positions in $A$, since it still counts in $W$.
@@ -114,9 +115,9 @@ KFAC's trace $\operatorname{tr} G \operatorname{tr} A / W$ over the trace of the
 Attention keys cancel because a softmax doesn't change when every key moves by the same vector, so their gradients sum to zero over the positions.
 On the last-token head, counting every token in $A$ instead of the support raises KFAC's relative error against the exact block from 0.07 to 0.30.
 
-The rule needs one output position, since $r$ alone can't tell pooling from upsampling.
+With several output positions the form is expand whatever $r$ is, since reduce sums positions that each have an output of their own.
 In the [segmentation](use_cases/segmentation.py) SegFormer, the decode head's logits are upsampled to the labels, so neighbouring positions push the same output pixels and `linear_projections.1` has $r = 2.4$.
-Each pixel still has its own output, though, and reduce, which sums all of an image's positions, gives that layer 0.20 of the exact trace against expand's 0.93.
+Reduce, which sums all of an image's positions, gives that layer 0.20 of the exact trace against expand's 0.93.
 
 ### Grouped convolutions
 

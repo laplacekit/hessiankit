@@ -68,8 +68,9 @@ GOTCHAS = [
     "- KFAC's form: with one output position, a layer takes reduce when its"
     " gradients add up over its positions (coherence `r > 4`, a pooled CNN),"
     " else expand; with several output positions (tokens, pixels), expand."
-    " `hk.plan` marks layers with `2 <= r <= 8` with `*`: there the two forms"
-    " are close, and `form=` can pick the other."
+    " `hk.plan` marks layers with `2 <= r <= 8` with `*`, where the better"
+    " form is unclear, and prints `form={layer: form}` to flip only those;"
+    " layers a `form` mapping leaves out keep the default's choice."
     ' A forced `form="reduce"` warns where the gradients cancel (reward'
     " pairs, attention keys). `result.kron[name].form` records it.",
     "- Hugging Face causal-LM labels are unshifted: shift them (label `t` is"

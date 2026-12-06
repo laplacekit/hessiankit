@@ -6,7 +6,7 @@ computes its two sums as a reduction, alongside KFAC's own on the first batch.
 """
 
 import warnings
-from collections.abc import Collection, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 from typing import ClassVar, Literal
 
@@ -30,13 +30,14 @@ to 0.93, reduce 0 (their gradients sum to zero over the positions). Between thes
 layers before pooling: at r = 2.1 expand keeps 0.79 and reduce 0.18; at r = 6.4 the two
 about tie; from r = 7.4 reduce wins (0.95 against expand's 0.23 at r = 7.4). The crossover
 lies somewhere in between, so `hk.plan` flags the layers whose `r` falls in `CLOSE_CALL`.
-With several output positions the form is expand regardless: a SegFormer head's projection
-upsampled to the labels has `r` 2.4, and reduce 0.20 against expand's 0.93.
+With several output positions the form is expand whatever `r` is: each position has its own
+output, and reduce, which sums over them, keeps 0.20 of the trace of a SegFormer head's
+projection upsampled to the labels, against expand's 0.93.
 """
 
 CLOSE_CALL = (2.0, 8.0)
-"""The range of `r`, ends included, where expand and reduce are close and `hk.plan` flags
-a layer whose form `form="auto"` picked."""
+"""The range of `r`, ends included, where the better form is unclear: `hk.plan` flags a
+layer whose form `"auto"` picked there."""
 
 REDUCE_CANCEL_RATIO = 0.1
 """With `form="reduce"` given, `kfac` warns for a layer whose coherence `r` is below this on
@@ -48,14 +49,18 @@ AUTO_REASON = (
 )
 SEVERAL_REASON = "expand: several output positions per example ({p})"
 
+Form = Literal["auto", "expand", "reduce"] | Mapping[str, KFACType]
+"""The front door's `form`: `"auto"`, one form for every layer, or a form by layer path
+(the layers not listed take `"auto"`)."""
+
 
 def form_for(r: float | None, p: int) -> Literal["expand", "reduce"] | None:
     """The form `form="auto"` takes for coherence `r` with `p` output positions per example.
 
     Reduce only for an output with one position and `r > REDUCE_COHERENCE`. With several
-    output positions, upsampling makes neighbouring positions coherent (`r` 2 to 3 in a
-    SegFormer head) while each still has its own output, and reduce, which sums over all of
-    an example's positions, can make `G` 5 times too small.
+    output positions each position has its own output, and reduce, which sums over all of
+    an example's positions, can make `G` 5 times too small (a SegFormer head upsampled to
+    the labels), whatever `r` is.
     """
 
     if p != 1:
@@ -99,17 +104,29 @@ class Coherence:
         return a[0] + b[0], a[1] + b[1]
 
 
+def given_forms(form: Form, layers: Iterable[str]) -> dict[str, KFACType]:
+    """The layers whose form is given, with it: none under `"auto"`, all for one form."""
+
+    if isinstance(form, Mapping):
+        return dict(form)
+
+    if form == "auto":
+        return {}
+
+    return dict.fromkeys(layers, form)
+
+
 def pick(
-    form: Literal["auto", "expand", "reduce"],
+    form: Form,
     p: int,
     r: Mapping[str, float],
     positions: Mapping[str, int],
     silent: Collection[str] = (),
 ) -> dict[str, KFACType]:
-    """The form of each layer: by `form_for` under `"auto"`, else the given one.
+    """The form of each layer: the given one, else by `form_for`.
 
-    A given `"reduce"` warns for each layer whose output gradients cancel. Under `"auto"`
-    with one output position, a layer in `silent` (no output gradient counted on the first
+    A given `"reduce"` warns for each layer whose output gradients cancel. With one output
+    position, a layer left to `"auto"` in `silent` (no output gradient counted on the first
     batch, so `r` is undefined) warns that it takes expand without a measured `r`.
 
     Args:
@@ -120,34 +137,31 @@ def pick(
         silent: The layers whose output gradients were all zero on the first batch.
     """
 
-    if form == "auto":
-        if p == 1:
-            for name in r:
-                if name not in silent:
-                    continue
+    given = given_forms(form, r)
 
-                warnings.warn(
-                    f"{name}: its output gradients are all zero on the first batch (or "
-                    f"the batch's weights are), so its form was decided without signal and "
-                    f'is expand. Pass form="expand" or form="reduce" to choose',
-                    HessiankitWarning,
-                    stacklevel=5,
-                )
+    for name in r:
+        if p != 1 or name in given or name not in silent:
+            continue
 
-        return {name: form_for(v, p) or "expand" for name, v in r.items()}
+        warnings.warn(
+            f"{name}: its output gradients are all zero on the first batch (or "
+            f"the batch's weights are), so its form was decided without signal and "
+            f'is expand. Pass form="expand" or form="reduce" to choose',
+            HessiankitWarning,
+            stacklevel=5,
+        )
 
-    if form == "reduce":
-        for name, v in r.items():
-            if v >= REDUCE_CANCEL_RATIO:
-                continue
+    for name, f in given.items():
+        if f != "reduce" or r[name] >= REDUCE_CANCEL_RATIO:
+            continue
 
-            warnings.warn(
-                f"{name}: its output gradients cancel over its {positions[name]} "
-                f"positions on the first batch, so the reduce form's G is close to zero "
-                f"(coherence r = {v:.3f}, below REDUCE_CANCEL_RATIO = {REDUCE_CANCEL_RATIO}). "
-                f'Pass form="auto", which takes expand for such a layer, or form="expand"',
-                HessiankitWarning,
-                stacklevel=5,
-            )
+        warnings.warn(
+            f"{name}: its output gradients cancel over its {positions[name]} "
+            f"positions on the first batch, so the reduce form's G is close to zero "
+            f"(coherence r = {r[name]:.3f}, below REDUCE_CANCEL_RATIO = {REDUCE_CANCEL_RATIO}). "
+            f'Pass form="auto", which takes expand for such a layer, or form="expand"',
+            HessiankitWarning,
+            stacklevel=5,
+        )
 
-    return dict.fromkeys(r, form)
+    return {name: given.get(name) or form_for(v, p) or "expand" for name, v in r.items()}
