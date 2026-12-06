@@ -56,6 +56,7 @@ from hessiankit.likelihoods import (
     Gaussian,
     Likelihood,
 )
+from hessiankit.lowrank import low_rank
 from hessiankit.reductions import (
     EKFAC,
     KFAC,
@@ -69,7 +70,14 @@ from hessiankit.reductions import (
     Reduction,
     Requirements,
 )
-from hessiankit.results import LayerDense, LayerDiagonal, LayerEKFAC, LayerKron, Result
+from hessiankit.results import (
+    LayerDense,
+    LayerDiagonal,
+    LayerEKFAC,
+    LayerKron,
+    LayerLowRank,
+    Result,
+)
 from hessiankit.rules import (
     DEFAULT_RULES,
     BatchNormRule,
@@ -123,6 +131,7 @@ __all__ = [
     "LayerEKFAC",
     "LayerInfo",
     "LayerKron",
+    "LayerLowRank",
     "LayerNormRule",
     "LayerRule",
     "Likelihood",
@@ -147,5 +156,6 @@ __all__ = [
     "from_dense",
     "gaussian",
     "kfac",
+    "low_rank",
     "plan",
 ]

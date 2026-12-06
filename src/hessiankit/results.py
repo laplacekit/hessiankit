@@ -196,6 +196,29 @@ class LayerDense:
 
 
 @dataclass(frozen=True)
+class LayerLowRank:
+    """The top eigenpairs of one layer's summed block, from `hk.low_rank`.
+
+    The block `B` (EKFAC's `Q diag(scale) Q^T`, or `LayerDense.matrix`) is approximated by
+    `vectors @ diag(values) @ vectors.T`, and the per-example average by that over `W`, the
+    `total_weight`. The vectors are in the order of the gradient matrices
+    `[D_out, D_in (+1)]`, as `LayerDense.matrix`. A low-rank block has no `+`: the sum of
+    two is not the top eigenpairs of the summed blocks.
+
+    Attributes:
+        vectors: `[P, k_l]`, orthonormal columns, `P` the layer's parameter count and `k_l`
+            the number of pairs this layer got, possibly 0.
+        values: `[k_l]`, the eigenvalues of `B`, a sum never divided, in descending
+            `|value|`. Negative ones keep their sign.
+        total_weight: `W`, the summed weight of the examples that counted.
+    """
+
+    vectors: Tensor
+    values: Tensor
+    total_weight: Tensor
+
+
+@dataclass(frozen=True)
 class Result:
     """What `compute` and the front door return: per layer, the states of the reductions.
 

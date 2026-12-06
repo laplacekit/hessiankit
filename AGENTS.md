@@ -183,7 +183,8 @@ There is no registry and no entry point.
   `Diagonal`, `KFAC`, `EKFAC` and `Dense`), `compute.py` (`compute`, one batch by hand,
   and the engine that feeds the reductions), `defaults.py` (the default rule
   and `Plan`), `front.py` (`kfac`, `ekfac`, `diagonal`, `dense`, `estimate`, `plan`,
-  the front door), `testing.py` (`check_reduction`, `dense_ggn`,
+  the front door), `lowrank.py` (`low_rank`, the top eigenpairs of EKFAC or dense
+  blocks across layers), `testing.py` (`check_reduction`, `dense_ggn`,
   `matrix_order`). Modules with a leading `_` hold internals: `_capture.py`
   (forward with hooks, backward per factor), `_reduce.py` (the diagonal's,
   KFAC's, EKFAC's and the dense blocks' math, masks and weights), `_layers.py` (the front door's
