@@ -107,3 +107,47 @@ def dense_ggn(module, params, x: Tensor, hessian, keep_graph: bool = False) -> d
             diag[k] = diag[k] + d.reshape(diag[k].shape)
 
     return diag
+
+
+class _Run(torch.nn.Module):
+    """Runs `run(model, x)`, so `functional_call` can swap the model's parameters."""
+
+    def __init__(self, model, run) -> None:
+        super().__init__()
+        self.m = model
+        self.run = run
+
+    def forward(self, x):
+        return self.run(self.m, x)
+
+
+def ggn_block(model, run, x, hessian: Tensor, names: list[str]) -> Tensor:
+    """`sum_n J_n^T H_n J_n` for the parameters `names`, their dense GGN block.
+
+    `J_n` is `torch.func.jacrev` of example `n`'s output (`run(model, x_n)`, flattened) in
+    those parameters, flattened and concatenated in the order of `names`, with example `n`
+    alone; `x` is a tensor or a dict of tensors with the batch first. `hessian` holds the
+    output Hessians `[N, K, K]`.
+    """
+
+    wrap = _Run(model, run)
+    theta = {f"m.{k}": v.detach() for k, v in model.named_parameters()}
+    total = 0
+
+    for i in range(hessian.shape[0]):
+        xi = {k: v[i : i + 1] for k, v in x.items()} if isinstance(x, dict) else x[i : i + 1]
+
+        def output(sub: dict, xi=xi) -> Tensor:
+            return torch.func.functional_call(wrap, {**theta, **sub}, (xi,))[0].reshape(-1)
+
+        jac = torch.func.jacrev(output)({f"m.{k}": theta[f"m.{k}"] for k in names})
+        j = torch.cat([v.reshape(v.shape[0], -1) for v in jac.values()], 1)
+        total = total + j.T @ hessian[i].to(j.dtype) @ j
+
+    return total
+
+
+def ggn_block_trace(model, run, x, hessian: Tensor, names: list[str]) -> float:
+    """The trace of `ggn_block`."""
+
+    return ggn_block(model, run, x, hessian, names).trace().item()

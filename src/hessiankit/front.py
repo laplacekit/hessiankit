@@ -6,27 +6,32 @@ Fisher and the KFAC form by the rule in `hessiankit.defaults` on the first batch
 choices without computing.
 """
 
+import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import replace
 from itertools import chain
-from typing import Any
+from typing import Any, Literal
 
 import torch
 from torch import Tensor, nn
 from torch.func import functional_call
 
-from hessiankit.compute import Masks, _run
+from hessiankit.compute import KFACType, Masks, _run
 from hessiankit.defaults import (
+    REDUCE_CANCEL_RATIO,
     FisherOption,
     FormOption,
     Method,
     Plan,
     build_masks,
+    form_for,
     make_plan,
+    ratio,
 )
-from hessiankit.errors import FactorError
+from hessiankit.errors import FactorError, HessiankitWarning
 from hessiankit.factors import OutputFactors
 from hessiankit.likelihoods import Likelihood
-from hessiankit.results import Result
+from hessiankit.results import LayerKron, Result
 from hessiankit.rules import DEFAULT_RULES, LayerRule
 
 Batch = tuple[Any, Tensor | None] | tuple[Any, Tensor | None, Tensor]
@@ -185,6 +190,8 @@ def _front(
 
     gens: list[torch.Generator] = [] if generator is None else [generator]
     total = Result()
+    forms: dict[str, KFACType] = {}
+    r: dict[str, float] = {}
 
     for i, batch in enumerate(chain([first], it)):
         x, y, w = _unpack(batch, i)
@@ -215,7 +222,21 @@ def _front(
         ) -> Masks:
             return build_masks(f, positions, likelihood, y, pm)
 
-        total = total + _run(
+        kfac: KFACType | Mapping[str, KFACType] | Literal["both"] | None = None
+        stats: dict[str, tuple[Tensor, Tensor]] | None = None
+        both: dict[str, dict[KFACType, LayerKron]] = {}
+
+        if method == "kfac" and i == 0:
+            stats = {}
+
+            if plan.form == "auto":
+                kfac = "both" if plan.output_positions == 1 else "expand"
+            else:
+                kfac = plan.form
+        elif method == "kfac":
+            kfac = forms
+
+        part = _run(
             model,
             None,
             x,
@@ -223,7 +244,7 @@ def _front(
             layers=list(plan.layers),
             call=call,
             diagonal=method == "diagonal",
-            kfac=plan.form,
+            kfac=kfac,
             weights=w,
             masks_for=masks_for,
             dtype=dtype,
@@ -231,9 +252,53 @@ def _front(
             check_reuse=True,
             create_graph=create_graph,
             chunk_bytes=2**28,
+            a_positions="support",
+            coherence=stats,
+            both=both,
         )
 
-    return Result(total.diagonal, total.kron, dict(plan.uncovered))
+        if stats is not None:
+            r = {name: ratio(*stats[name]) for name in plan.layers}
+            forms = _pick(plan, r)
+
+            if both:
+                part = Result(part.diagonal, {n: both[n][f] for n, f in forms.items()})
+
+        total = total + part
+
+    krons = {name: replace(k, coherence=r[name]) for name, k in total.kron.items()}
+
+    return Result(total.diagonal, krons, dict(plan.uncovered))
+
+
+def _pick(plan: Plan, r: Mapping[str, float]) -> dict[str, KFACType]:
+    """The form of each layer: by `form_for` under `"auto"`, else the given one.
+
+    A given `"reduce"` warns for each layer whose output gradients cancel.
+    """
+
+    if plan.form == "auto":
+        p = plan.output_positions
+
+        return {name: form_for(v, p) or "expand" for name, v in r.items()}
+
+    if plan.form == "reduce":
+        for name, v in r.items():
+            if v >= REDUCE_CANCEL_RATIO:
+                continue
+
+            warnings.warn(
+                f"{name}: its output gradients cancel over its {plan.layers[name].positions} "
+                f"positions on the first batch, so the reduce form's G is close to zero "
+                f"(coherence r = {v:.3f}, below REDUCE_CANCEL_RATIO = {REDUCE_CANCEL_RATIO}). "
+                f'Pass form="auto", which takes expand for such a layer, or form="expand"',
+                HessiankitWarning,
+                stacklevel=4,
+            )
+
+    form: KFACType = "reduce" if plan.form == "reduce" else "expand"
+
+    return dict.fromkeys(r, form)
 
 
 def kfac(
@@ -257,12 +322,25 @@ def kfac(
     The choices come from the first batch (see `plan`, which prints them): the layers,
     exact factors when they take at most `EXACT_MAX_PASSES` backward passes per batch (one
     per output position and entry of an event, factors grouped `"full"`) else Monte Carlo
-    with `MC_SAMPLES["kfac"]` samples, and the form `"expand"`. Exact and Monte Carlo
+    with `MC_SAMPLES["kfac"]` samples, and each layer's form. Exact and Monte Carlo
     target the same matrix: MC draws each position's label independently, and `"full"`
     is its expectation. Every batch then goes through `compute` with them, and the results
     are added: a later batch with more positions keeps the first batch's exact or MC. The
     model is never changed, and it runs in the mode it is in: call `model.eval()` first, or
     batch statistics couple the examples and dropout makes the result random.
+
+    The form is expand on every layer when the output has several positions per example
+    (tokens, pixels). With one, it is picked per layer on the first batch, from the
+    coherence `r` of the layer's output gradients `d_nte`:
+    `sum_n w_n sum_e ||sum_t d_nte||^2` over `sum_n w_n sum_e sum_t ||d_nte||^2`, the trace
+    of reduce's `G` over expand's. Reduce when `r > REDUCE_COHERENCE` (positions pooled into
+    the output, where expand's `G` is up to `T` times too small), else expand (one position
+    reaching the output, or gradients that cancel, as for a pair `r(a) - r(b)` or attention
+    keys). Both forms are computed on the first batch, so picking costs no extra backward
+    pass. Each
+    `LayerKron` records its `form` and `coherence`. `A` and `T_n` count only the positions
+    where the layer's output gradient is nonzero (`compute`'s `a_positions="support"`): a
+    head that runs on every token of which the last is kept gets the last token's `A`.
 
     Void labels (the likelihood's `ignore_index`) zero the output factors at their
     positions, which then add nothing to `G` or the diagonal; they are also left out of a
@@ -287,9 +365,11 @@ def kfac(
             to `compute` as it is.
         fisher: `"auto"`, or `"exact"`, `"mc"` or `"empirical"`.
         mc_samples: Samples per example for `"mc"`; `None` takes `MC_SAMPLES["kfac"]`.
-        form: `"auto"` (`"expand"`), or `"expand"` or `"reduce"`. Reduce sums a layer's
-            output gradients over its positions before the outer product: cheaper, but it
-            cancels to zero when positions enter the output with opposite signs.
+        form: `"auto"`, as above, or `"expand"` or `"reduce"` for every layer.
+            Reduce sums a layer's output gradients over its positions before the outer
+            product, which cancels to zero when positions enter the output with opposite
+            signs; a given `"reduce"` warns (`HessiankitWarning`) for a layer whose `r` is
+            below `REDUCE_CANCEL_RATIO` on the first batch.
         forward: `forward(model, inputs)` returns the output tensor, the batch first. The
             default is `model(inputs)`; for a Hugging Face model,
             `lambda m, x: m(**x).logits`.
@@ -309,8 +389,8 @@ def kfac(
         rules: Layer rules by module type.
 
     Returns:
-        A `Result` with a `LayerKron` per layer and `uncovered`, the trainable parameters
-        no layer covers with the reason.
+        A `Result` with a `LayerKron` per layer, with its `form` and `coherence`, and
+        `uncovered`, the trainable parameters no layer covers with the reason.
 
     Raises:
         FactorError: The likelihood can't give the chosen Fisher; `"empirical"` without
@@ -328,8 +408,8 @@ def kfac(
         >>> batches = [(torch.randn(16, 4), torch.randint(0, 3, (16,))) for _ in range(2)]
         >>> result = hk.kfac(model, batches, hk.Categorical())
         >>> kron = result.kron["2"]
-        >>> kron.a.shape, kron.g.shape, kron.total_weight.item()
-        (torch.Size([9, 9]), torch.Size([3, 3]), 32.0)
+        >>> kron.a.shape, kron.g.shape, kron.total_weight.item(), kron.form
+        (torch.Size([9, 9]), torch.Size([3, 3]), 32.0, 'expand')
     """
 
     return _front(
@@ -446,7 +526,9 @@ def plan(
 
     The model runs forward once, with its buffers cloned, to find the layers and the
     output's shape, and one backward pass of the output's sum finds the layers it depends
-    on; no Hessian or output factor is computed. The options are those
+    on. For KFAC with one output position per example, one more forward and backward pass,
+    of a random combination of the output factors, estimates each layer's coherence `r`
+    and the form it implies; no Hessian of the model is computed. The options are those
     of `kfac` (`form` only with `method="kfac"`); `generator` and `create_graph` don't
     change the plan and are taken so the same keywords work for both.
 
@@ -466,14 +548,15 @@ def plan(
         >>> batch = (torch.randn(16, 4), torch.randint(0, 3, (16,)))
         >>> print(hk.plan(model, batch, hk.Categorical()))
         hk.plan: kfac on output [16, 3], event axes (1,), 1 position per example
-        layer  type    T  params  A  G  mask
-        0      Linear  1  40      5  8  none
-        2      Linear  1  27      9  3  none
+        layer  type    T  params  A  G  r     form    mask
+        0      Linear  1  40      5  8  1.00  expand  none
+        2      Linear  1  27      9  3  1.00  expand  none
         uncovered (trainable, not computed):
           1.weight  no rule for LayerNorm
           1.bias    no rule for LayerNorm
         fisher: exact (3 backward passes per batch, at most EXACT_MAX_PASSES = 64)
-        form: expand (reduce is opt-in: it cancels to zero when positions enter with opposite signs)
+        form: auto (one output position: reduce where r > REDUCE_COHERENCE = 2.0, else expand)
+        r: estimated from one backward pass (T when positions pool, 0 when they cancel)
         backward passes per batch: 3
         memory: 1.4 KiB in float64
     """

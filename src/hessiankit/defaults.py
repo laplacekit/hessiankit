@@ -1,15 +1,25 @@
 """The default rule of the front door, and `Plan`, which states every choice and why.
 
-The rule looks at the likelihood and the output's shape, never at what the model is for:
+The rule looks at the likelihood, the output's shape and, for KFAC's form, the output
+gradients on the first batch, never at what the model is for:
 
 - Fisher: exact factors when they take at most `EXACT_MAX_PASSES` backward passes per
   batch, else Monte Carlo with `MC_SAMPLES[method]` samples. Exact factors are grouped
   `"full"`, one pass per output position and entry of an event, for KFAC and the diagonal
   alike: that is the matrix MC estimates, so the result doesn't change its target at the
   threshold. `"empirical"` only when asked.
-- KFAC form: `"expand"`. `"reduce"` only when asked: it sums a layer's output gradients
-  over its positions, which cancel to zero when positions enter the output with opposite
-  signs (a reward model's `r(a) - r(b)`).
+- KFAC form: `"expand"` on every layer when the output has several positions per example
+  (tokens, pixels). With one, per layer, from the coherence `r` of its output gradients on
+  the first batch, `sum_n w_n sum_e ||sum_t d_nte||^2` over
+  `sum_n w_n sum_e sum_t ||d_nte||^2` (the trace of reduce's `G` over expand's):
+  `"reduce"` when `r > REDUCE_COHERENCE`, as when positions are pooled into the output (a
+  pooled CNN, a head averaged over tokens), where expand would shrink `G` by up to `T`.
+  Else `"expand"`: only one position reaches the output (a last-token head), or the
+  positions cancel (a pair `r(a) - r(b)`, attention keys, whose gradients sum to zero over
+  the positions). `A` counts only the positions where a
+  layer's output gradient is nonzero, so a last-token head gets its last token's `A`.
+  A given form applies to every layer; a given `"reduce"` warns for a layer whose `r` is
+  below `REDUCE_CANCEL_RATIO`.
 - Layers: every module whose type has a rule, whose own parameters all require grad, which
   ran exactly once in a forward on the first batch, which the output depends on, and none
   of whose parameters is shared with another module. Every other trainable parameter is
@@ -18,7 +28,7 @@ The rule looks at the likelihood and the output's shape, never at what the model
 
 import math
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from types import MappingProxyType
 from typing import Any, Literal, get_args
 
@@ -27,8 +37,9 @@ from torch import Tensor, nn
 from torch.utils.hooks import RemovableHandle
 
 from hessiankit._capture import parameters, resolve
+from hessiankit.compute import Masks, _run
 from hessiankit.errors import CaptureError, FactorError, UnsupportedLayerError
-from hessiankit.factors import Fisher
+from hessiankit.factors import Fisher, OutputFactors
 from hessiankit.likelihoods import Likelihood
 from hessiankit.rules import LayerRule
 
@@ -48,11 +59,30 @@ samples on these and a small causal LM (without its output layer), against 0.79 
 at 8.
 """
 
+REDUCE_COHERENCE = 2.0
+"""With one output position per example, `form="auto"` takes reduce for a layer whose
+coherence `r` on the first batch is above this, else expand. `r` is the trace of reduce's
+`G` over expand's: `T` when the output gradients agree at all `T` positions, 1 when one
+position has them, near 0 when they cancel.
+
+Measured against the trace of the exact GGN block (dense `torch.func`), KFAC's trace over
+the exact one: a convolution before a global average pool, expand 0.06, reduce 0.96 to
+1.00; a head averaged over 16 tokens, expand 0.17, reduce 1.00; attention keys, expand 0.54
+to 0.93, reduce 0 (their gradients sum to zero over the positions). With several output
+positions the form is expand regardless: a SegFormer head's projection upsampled to the
+labels has `r` 2.4, and reduce 0.20 against expand's 0.93.
+"""
+
+REDUCE_CANCEL_RATIO = 0.1
+"""With `form="reduce"` given, `kfac` warns for a layer whose coherence `r` is below this on
+the first batch: its output gradients cancel over the positions, and reduce's `G` with them.
+"""
+
 FisherOption = Literal["auto", "exact", "mc", "empirical"]
 """The front door's `fisher`: `"auto"` picks exact or MC by the passes it takes."""
 
 FormOption = Literal["auto", "expand", "reduce"]
-"""The front door's `form`: `"auto"` is `"expand"`."""
+"""The front door's `form`: `"auto"` picks expand or reduce per layer by its coherence."""
 
 Call = Callable[[Mapping[str, Tensor], Any], Any]
 
@@ -82,6 +112,13 @@ class LayerInfo:
             leaves void positions out of `A` and `T_n` but keeps their output gradients),
             `"position_mask and output"` (both), `"examples with a kept output"` (all its
             positions, of the examples with an unmasked output), or `"none"`.
+        coherence: KFAC's `r`, estimated from one backward pass of a random combination of
+            the first batch's output factors; `None` for the diagonal, for an output with
+            several positions per example, or when the factors have negative signs (KFAC
+            refuses those).
+        form: The KFAC form `r` implies under `form="auto"`, or the given form; `None` for
+            the diagonal. `kfac` decides on the first batch's exact `r`, which can differ
+            from this estimate near `REDUCE_COHERENCE`.
     """
 
     type: str
@@ -90,6 +127,8 @@ class LayerInfo:
     a: int
     g: int
     mask: str
+    coherence: float | None = None
+    form: Literal["expand", "reduce"] | None = None
 
 
 @dataclass(frozen=True)
@@ -109,8 +148,9 @@ class Plan:
         fisher: `"exact"`, `"mc"` or `"empirical"`.
         fisher_reason: Why: `"given"`, or the count against `EXACT_MAX_PASSES`.
         mc_samples: The samples per example for `"mc"`, else `None`.
-        form: KFAC's `"expand"` or `"reduce"`; `None` for the diagonal.
-        form_reason: Why, or `None` for the diagonal.
+        form: KFAC's `"auto"` (per layer, see `LayerInfo.form`), `"expand"` or `"reduce"`;
+            `None` for the diagonal.
+        form_reason: The rule, or `"given"`; `None` for the diagonal.
         backward_passes: Backward passes of the batch, one per output factor.
         memory: Bytes of the result in `dtype`.
         dtype: The dtype the sums accumulate in.
@@ -124,7 +164,7 @@ class Plan:
         >>> batch = (torch.randn(16, 4), torch.randint(0, 3, (16,)))
         >>> p = hk.plan(model, batch, hk.Categorical())
         >>> list(p.layers), p.fisher, p.form, p.backward_passes
-        (['0', '2'], 'exact', 'expand', 3)
+        (['0', '2'], 'exact', 'auto', 3)
     """
 
     method: Method
@@ -136,7 +176,7 @@ class Plan:
     fisher: Fisher
     fisher_reason: str
     mc_samples: int | None
-    form: Literal["expand", "reduce"] | None
+    form: Literal["auto", "expand", "reduce"] | None
     form_reason: str | None
     backward_passes: int
     memory: int
@@ -150,13 +190,18 @@ class Plan:
             f"{self.event_axes}, {p} position{'s' if p != 1 else ''} per example"
         ]
 
+        kfac = self.method == "kfac"
         header = ["layer", "type", "T", "params"]
-        header += ["A", "G"] if self.method == "kfac" else []
+        header += ["A", "G", "r", "form"] if kfac else []
         rows = [header + ["mask"]]
 
         for name, info in self.layers.items():
             row = [name, info.type, str(info.positions), str(info.parameters)]
-            row += [str(info.a), str(info.g)] if self.method == "kfac" else []
+
+            if kfac:
+                r = "-" if info.coherence is None else f"{info.coherence:.2f}"
+                row += [str(info.a), str(info.g), r, info.form or "-"]
+
             rows.append(row + [info.mask])
 
         widths = [max(len(r[i]) for r in rows) for i in range(len(header))]
@@ -182,6 +227,11 @@ class Plan:
 
         if self.form is not None:
             lines.append(f"form: {self.form} ({self.form_reason})")
+
+        if self.form == "auto" and self.output_positions == 1:
+            lines.append(
+                "r: estimated from one backward pass (T when positions pool, 0 when they cancel)"
+            )
 
         lines.append(f"backward passes per batch: {self.backward_passes}")
         lines.append(f"memory: {_bytes(self.memory)} in {str(self.dtype).removeprefix('torch.')}")
@@ -455,14 +505,24 @@ def make_plan(
             '(inputs, targets), or fisher="exact" or "mc"'
         )
 
-    chosen_form: Literal["expand", "reduce"] | None = None
+    chosen_form: Literal["auto", "expand", "reduce"] | None = None
     form_reason = None
 
     if method == "kfac":
+        chosen_form, form_reason = form, "given"
+        r: dict[str, float] = {}
+
         if form == "auto":
-            chosen_form, form_reason = "expand", _EXPAND
-        else:
-            chosen_form, form_reason = form, "given"
+            form_reason = _AUTO if p == 1 else _SEVERAL.format(p=p)
+
+        if p == 1:
+            r = _coherence(
+                model, call, inputs, targets, likelihood, list(infos), kind, position_mask, rules
+            )
+
+        for name, info in infos.items():
+            implied = form if form != "auto" else form_for(r.get(name), p)
+            infos[name] = replace(info, coherence=r.get(name), form=implied)
 
     if method == "kfac":
         entries = sum(i.a**2 + i.g**2 for i in infos.values())
@@ -536,7 +596,100 @@ def _fisher(
     return kind, reason, None, 1
 
 
-_EXPAND = "reduce is opt-in: it cancels to zero when positions enter with opposite signs"
+_AUTO = f"one output position: reduce where r > REDUCE_COHERENCE = {REDUCE_COHERENCE}, else expand"
+_SEVERAL = "expand: several output positions per example ({p})"
+
+
+def form_for(r: float | None, p: int) -> Literal["expand", "reduce"] | None:
+    """The form `form="auto"` takes for coherence `r` with `p` output positions per example.
+
+    Reduce only for an output with one position and `r > REDUCE_COHERENCE`. With several
+    output positions, upsampling makes neighbouring positions coherent (`r` 2 to 3 in a
+    SegFormer head) while each still has its own output, and reduce, which sums over all of
+    an example's positions, can make `G` 5 times too small.
+    """
+
+    if p != 1:
+        return "expand"
+
+    if r is None:
+        return None
+
+    return "reduce" if r > REDUCE_COHERENCE else "expand"
+
+
+def _coherence(
+    model: nn.Module,
+    call: Call,
+    inputs: Any,
+    targets: Tensor | None,
+    likelihood: Likelihood,
+    layers: list[str],
+    fisher: Fisher,
+    position_mask: Callable[[Any], Tensor] | None,
+    rules: Mapping[type[nn.Module], LayerRule],
+) -> dict[str, float]:
+    """Each layer's coherence `r`, estimated from one backward pass.
+
+    The pass backpropagates `sum_e xi_ne v_ne` with random signs `xi_ne`: in expectation its
+    `||sum_t d||^2` and `sum_t ||d_t||^2` are those summed over the factors, so the ratio
+    estimates `r`. Empty when there is no layer or the factors have negative signs.
+    """
+
+    if not layers:
+        return {}
+
+    gen = torch.Generator().manual_seed(0)
+    negative = False
+
+    def factors(f: Tensor) -> OutputFactors:
+        nonlocal negative
+        fac = likelihood.factors(f, targets, fisher=fisher, generator=gen, grouping="full")
+        xi = torch.randint(0, 2, fac.vectors.shape[:2], generator=gen).to(f.dtype) * 2 - 1
+
+        if fac.signs is not None:
+            negative = bool((fac.signs < 0).any())
+            xi = xi * fac.signs.clamp_min(0).to(f.dtype).sqrt()
+
+        v = torch.einsum("en,en...->n...", xi, fac.vectors.to(f.dtype))
+
+        return OutputFactors(v.unsqueeze(0))
+
+    pm = None if position_mask is None else position_mask(inputs)
+
+    def masks_for(f: Tensor, positions: Mapping[str, int]) -> Masks:
+        return build_masks(f, positions, likelihood, targets, pm)
+
+    stats: dict[str, tuple[Tensor, Tensor]] = {}
+    _run(
+        model,
+        None,
+        inputs,
+        factors,
+        layers=layers,
+        call=call,
+        diagonal=False,
+        kfac="expand",
+        weights=None,
+        masks_for=masks_for,
+        dtype=torch.float64,
+        rules=rules,
+        check_reuse=False,
+        create_graph=False,
+        chunk_bytes=2**28,
+        coherence=stats,
+    )
+
+    if negative:
+        return {}
+
+    return {name: ratio(summed, squares) for name, (summed, squares) in stats.items()}
+
+
+def ratio(summed: Tensor, squares: Tensor) -> float:
+    """`summed / squares` as a float; 1 when `squares` is 0 (no gradient reached the layer)."""
+
+    return (summed / squares).item() if squares > 0 else 1.0
 
 
 def _kinds(kinds: frozenset[Fisher]) -> str:

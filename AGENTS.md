@@ -33,9 +33,11 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   training mode batch statistics couple the examples and dropout is random.
   `hk.plan` adds a note when some module is in training mode.
 - **Print `hk.plan` first.** It runs one forward pass, and one backward pass
-  of the output's sum to find the layers the output depends on, and lists the
-  layers, every trainable parameter left out (`uncovered`, with the reason),
-  the Fisher, the KFAC form and the mask of each layer. It computes no Hessian.
+  of the output's sum to find the layers the output depends on (for KFAC on a
+  one-position output, one more to estimate each layer's form), and lists
+  the layers, every trainable parameter left out (`uncovered`, with the
+  reason), the Fisher, and each layer's KFAC form and mask. It computes no
+  Hessian.
 - **Pick the likelihood from the loss.** Cross-entropy: `hk.Categorical`, with
   `class_dim=1` for `[N, C, H, W]` logits and `ignore_index` for void labels
   (`-100` tokens, `255` pixels). Binary: `hk.Bernoulli`. Squared error:
@@ -48,12 +50,21 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   labels leave the prompt out of each layer's `A`. Void labels never zero a
   hidden layer's output gradients: a prompt token feeds the answer through
   attention, so `G` and the diagonal keep its terms.
+- **KFAC form.** With several output positions per example (tokens,
+  pixels), `form="auto"` (the default) takes expand on every layer. With
+  one, it computes both forms on the first batch and keeps reduce where the
+  output gradients' coherence `r` (the trace of reduce's `G` over expand's)
+  is above `hk.REDUCE_COHERENCE` (2): positions pooled into the output, where
+  expand's `G` is up to `T` times too small. Elsewhere it keeps expand: a
+  last-token head, a reward pair `r(a) - r(b)`, and attention keys, whose
+  gradients sum to zero over the positions. `result.kron[name]` records
+  `form` and `coherence`. `A` counts only the positions with a nonzero output
+  gradient, so a last-token head gets its last token's `A`.
 - **Overrides:** `layers=`, `fisher=` (`"exact"`, `"mc"`, `"empirical"`),
-  `mc_samples=`, `form=` (`"expand"`, the default, or `"reduce"`). Reduce is
-  cheaper but cancels to zero when positions enter the output with opposite
-  signs: for a reward model that scores both answers of a pair as positions,
-  the head's `G` comes out zero. For a finer mask per layer, call
-  `hk.compute` (one batch, by hand) with `masks=`.
+  `mc_samples=`, `form=` (`"expand"` or `"reduce"` for every layer; a given
+  reduce warns, `hk.HessiankitWarning`, for a layer whose gradients cancel).
+  For a finer mask per layer, call `hk.compute` (one batch, by hand) with
+  `masks=`.
 - **Exact or Monte Carlo:** exact factors take one backward pass per output
   position and class (or entry of an event), and the default switches to
   Monte Carlo above `hk.EXACT_MAX_PASSES` (64), counted on the first batch.

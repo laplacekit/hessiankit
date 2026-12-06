@@ -12,6 +12,7 @@ from hessiankit._capture import check_reuse as reuse_check
 from hessiankit._reduce import (
     check_output_mask,
     check_weights,
+    coherent,
     counted,
     diagonal_sum,
     kfac_a,
@@ -25,6 +26,10 @@ from hessiankit.rules import DEFAULT_RULES, LayerRule
 
 KFACType = Literal["expand", "reduce"]
 """How KFAC treats several positions per example: expand them as examples, or sum them."""
+
+APositions = Literal["all", "support"]
+"""Which positions KFAC's `A` and `T_n` count: all unmasked ones, or only those where the
+layer's output gradient is nonzero for some output factor."""
 
 
 def compute(
@@ -46,6 +51,7 @@ def compute(
     check_reuse: bool = True,
     create_graph: bool = False,
     chunk_bytes: int = 2**28,
+    a_positions: APositions = "all",
 ) -> Result:
     """The exact GGN diagonal and the KFAC factors of the requested layers, summed over a batch.
 
@@ -123,6 +129,11 @@ def compute(
             constants. Without it, the results carry no graph.
         chunk_bytes: Upper bound on the bytes of per-example gradients held at once, for
             the diagonal of layers with several positions per example.
+        a_positions: `"all"` counts every unmasked position in `A` and `T_n`, as Curvlinops
+            does. `"support"` counts, per example, only the unmasked positions where the
+            layer's output gradient is nonzero for at least one output factor: a head that
+            runs on every token of which one is kept gets the kept token's `A`. Neither
+            changes `G`, the diagonal or `total_weight`. The front door passes `"support"`.
 
     Returns:
         A `Result` with a `LayerDiagonal` (if `diagonal`) and a `LayerKron` (if `kfac`) for
@@ -142,9 +153,15 @@ def compute(
             a layer with neither `T = P` nor `T = 1` has no entry in `masks`. All before any
             backward pass.
         ValueError: Nothing is requested, `kfac` is not `None`, `"expand"` or `"reduce"`, a
-            layer is listed twice, `params` has a name the module doesn't have, or
-            `chunk_bytes` is below 1.
+            layer is listed twice, `params` has a name the module doesn't have,
+            `chunk_bytes` is below 1, or `a_positions` is not `"all"` or `"support"`.
     """
+
+    if kfac is not None and (isinstance(kfac, bool) or kfac not in get_args(KFACType)):
+        raise ValueError(f"kfac must be None, 'expand' or 'reduce'; got {kfac!r}")
+
+    if a_positions not in get_args(APositions):
+        raise ValueError(f"a_positions must be 'all' or 'support'; got {a_positions!r}")
 
     def given(f: Tensor, positions: Mapping[str, int]) -> Masks:
         return masks, output_mask, event_axes, None
@@ -165,6 +182,7 @@ def compute(
         check_reuse=check_reuse,
         create_graph=create_graph,
         chunk_bytes=chunk_bytes,
+        a_positions=a_positions,
     )
 
 
@@ -190,7 +208,7 @@ def _run(
     layers: Sequence[str],
     call: Callable[[Mapping[str, Tensor], Any], Tensor] | None,
     diagonal: bool,
-    kfac: KFACType | None,
+    kfac: KFACType | Mapping[str, KFACType] | Literal["both"] | None,
     weights: Tensor | None,
     masks_for: Callable[[Tensor, Mapping[str, int]], Masks],
     dtype: torch.dtype | None,
@@ -198,6 +216,9 @@ def _run(
     check_reuse: bool,
     create_graph: bool,
     chunk_bytes: int,
+    a_positions: APositions = "all",
+    coherence: dict[str, tuple[Tensor, Tensor]] | None = None,
+    both: dict[str, dict[KFACType, LayerKron]] | None = None,
 ) -> Result:
     """`compute`, with the masks built from the output and each layer's positions `T`.
 
@@ -205,10 +226,13 @@ def _run(
     what `compute` takes as `masks`, `output_mask` and `event_axes`, and masks that only
     count (see `Masks`). The front door uses it to build masks that depend on the output's
     shape.
-    """
 
-    if kfac is not None and (isinstance(kfac, bool) or kfac not in get_args(KFACType)):
-        raise ValueError(f"kfac must be None, 'expand' or 'reduce'; got {kfac!r}")
+    `kfac` is one form for every layer, a form by layer path, or `"both"`, which computes
+    both forms of every layer: the result holds expand's, and `both` (a dict) receives
+    each layer's `LayerKron` by form. A dict `coherence` receives, by layer, the traces of
+    reduce's and expand's `G` on this batch (see `_reduce.coherent`), from the output gradients
+    KFAC uses anyway.
+    """
 
     if not diagonal and kfac is None:
         raise ValueError("nothing to compute; pass diagonal=True or kfac=...")
@@ -267,23 +291,29 @@ def _run(
         if om is not None:
             fac = fac.masked(om)
 
+        forms: dict[str, tuple[KFACType, ...]] = {}
+
+        for layer in found:
+            if kfac == "both":
+                forms[layer.name] = ("expand", "reduce")
+            elif isinstance(kfac, Mapping):
+                forms[layer.name] = (kfac[layer.name],)
+            elif kfac is not None:
+                forms[layer.name] = (kfac,)
+
         if kfac is not None and fac.signs is not None and bool((fac.signs < 0).any()):
             raise FactorError(
                 "KFAC takes factors with positive signs only (a GGN or a Fisher); these have "
                 "negative signs, as from an indefinite Hessian"
             )
 
-        a: dict[str, Tensor] = {}
-
-        if kfac is not None:
-            for layer in found:
-                t, wc = counts[layer.name]
-                has_bias = layer.bias is not None
-                a[layer.name] = kfac_a(xs[layer.name], ms[layer.name], wc, t, kfac, has_bias)
-
         weight: dict[str, Tensor] = {}
         bias: dict[str, Tensor] = {}
-        g: dict[str, Tensor] = {}
+        g: dict[tuple[str, KFACType], Tensor] = {}
+        stats: dict[str, tuple[Tensor, Tensor]] = {}
+        support = {
+            name: torch.zeros(m.shape, dtype=torch.bool, device=m.device) for name, m in ms.items()
+        }
         unchecked = {layer.name for layer in found} if check_reuse else set()
         tol = 1e-8 if f.dtype == torch.float64 else 1e-3
 
@@ -316,9 +346,38 @@ def _run(
                     if bd is not None:
                         bias[name] = bias[name] + bd if name in bias else bd
 
-                if kfac is not None:
-                    ge = kfac_g(d, wc, kfac)
-                    g[name] = g[name] + ge if name in g else ge
+                for form in forms.get(name, ()):
+                    ge = kfac_g(d, wc, form)
+                    g[name, form] = g[name, form] + ge if (name, form) in g else ge
+
+                if kfac is not None and a_positions == "support":
+                    support[name] |= (d.detach() != 0).any(-1)
+
+                if kfac is not None and coherence is not None:
+                    summed, squares = coherent(d.detach(), wc)
+                    before = stats.get(name)
+
+                    if before is not None:
+                        summed, squares = before[0] + summed, before[1] + squares
+
+                    stats[name] = (summed, squares)
+
+        # A after the backward passes: with "support", it counts the positions they reached.
+        a: dict[tuple[str, KFACType], Tensor] = {}
+
+        for layer in found:
+            name = layer.name
+            m, (t, wc) = ms[name], counts[name]
+
+            if a_positions == "support" and name in forms:
+                m = m * support[name].to(m.dtype)
+                t = m.sum(1)
+
+            for form in forms.get(name, ()):
+                a[name, form] = kfac_a(xs[name], m, wc, t, form, layer.bias is not None)
+
+    if coherence is not None:
+        coherence.update(stats)
 
     diagonals: dict[str, LayerDiagonal] = {}
     krons: dict[str, LayerKron] = {}
@@ -331,8 +390,14 @@ def _run(
             b = bias.get(layer.name)
             diagonals[layer.name] = LayerDiagonal(weight[layer.name].reshape(shape), b, total)
 
-        if kfac is not None:
-            krons[layer.name] = LayerKron(a[layer.name], g[layer.name], total)
+        name = layer.name
+        made = {f: LayerKron(a[name, f], g[name, f], total, form=f) for f in forms.get(name, ())}
+
+        if made:
+            krons[name] = next(iter(made.values()))
+
+        if both is not None and made:
+            both[name] = made
 
     return Result(diagonal=diagonals, kron=krons)
 

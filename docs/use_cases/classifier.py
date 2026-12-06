@@ -35,7 +35,9 @@ print(hk.plan(model, batches[0], likelihood))
 
 # %% [markdown]
 # The two convolutions and the linear head are in.
-# A convolution has one position per output pixel ($T = 256$ and $64$), and KFAC takes its expand form, which treats each pixel as an example.
+# A convolution has one position per output pixel ($T = 256$ and $64$).
+# The global average pool adds the pixels up into one output, so their gradients point the same way, and `r` (how much they add up, estimated) is far above 2.
+# KFAC takes its reduce form for both convolutions, which sums the pixels' gradients before the outer product. Expand would count each pixel as an example with $1/T$ of the gradient, and its $G$ would come out up to $T$ times too small.
 # Ten classes take ten backward passes per batch, so the Fisher is exact.
 # The `BatchNorm2d` has no rule, so `plan` lists its parameters as uncovered.
 #
@@ -71,4 +73,4 @@ print(torch.allclose(head.weight, weight), torch.allclose(head.bias, bias))
 # - Only the last layer, as in last-layer Laplace: `layers=["8"]`.
 # - More than 64 classes switch the Fisher to Monte Carlo, with four samples per example for KFAC and 32 for the diagonal; pass `mc_samples=` for more, or `fisher="exact"` to pay for every class.
 # - Frozen layers are left out by default. To leave out trainable ones, list the layers you want.
-# - `form="reduce"` averages each convolution's pixels before the outer product, which is cheaper. It is opt-in, since it can cancel to zero when positions enter the output with opposite signs ([Reward models](reward.py)).
+# - `form="expand"` treats each pixel as an example on every layer. It is what the default takes when the classifier has no pool and the pixels feed the head through a `Flatten`, where they don't add up; [Conventions](../conventions.qmd#the-front-doors-form) has the numbers.

@@ -15,13 +15,21 @@ output factors come from `categorical`, `bernoulli`, `gaussian` or `from_dense`.
 without a built-in rule take a `LayerRule`.
 """
 
-from hessiankit.compute import KFACType, compute
-from hessiankit.defaults import EXACT_MAX_PASSES, MC_SAMPLES, LayerInfo, Plan
+from hessiankit.compute import APositions, KFACType, compute
+from hessiankit.defaults import (
+    EXACT_MAX_PASSES,
+    MC_SAMPLES,
+    REDUCE_CANCEL_RATIO,
+    REDUCE_COHERENCE,
+    LayerInfo,
+    Plan,
+)
 from hessiankit.errors import (
     CaptureError,
     FactorError,
     FunctionalReuseError,
     HessiankitError,
+    HessiankitWarning,
     UnsupportedLayerError,
 )
 from hessiankit.factors import (
@@ -40,6 +48,7 @@ from hessiankit.results import LayerDiagonal, LayerKron, Result
 from hessiankit.rules import DEFAULT_RULES, Conv2dRule, LayerRule, LinearRule
 
 __all__ = [
+    "APositions",
     "Batch",
     "Bernoulli",
     "CaptureError",
@@ -54,6 +63,7 @@ __all__ = [
     "Gaussian",
     "Grouping",
     "HessiankitError",
+    "HessiankitWarning",
     "KFACType",
     "Kind",
     "LayerDiagonal",
@@ -65,6 +75,8 @@ __all__ = [
     "MC_SAMPLES",
     "OutputFactors",
     "Plan",
+    "REDUCE_CANCEL_RATIO",
+    "REDUCE_COHERENCE",
     "Result",
     "UnsupportedLayerError",
     "bernoulli",

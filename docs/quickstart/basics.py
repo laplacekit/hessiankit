@@ -37,8 +37,8 @@ print(hk.plan(model, batches[0], likelihood))
 # Both `nn.Linear` layers are in, and each row gives its positions per example `T`, its number of parameters, and the sizes of its two factors.
 # With three classes, the exact Fisher takes three backward passes per batch, which is cheap, so we get it exactly.
 # With a vocabulary of 50,000 tokens it wouldn't be, and the plan would switch to Monte Carlo.
-# KFAC takes its expand form, the default for every model; [Expand or reduce](kfac.py#expand-or-reduce) shows the other one.
-# `plan` runs the model forward once, and backward once to see which layers the output depends on; it computes no Hessian, so we can call it before an expensive run.
+# The `r` and `form` columns are KFAC's form, picked per layer: here each layer sees one position per example, so `r` is 1, and expand and reduce agree. [Expand or reduce](kfac.py#expand-or-reduce) shows where they don't.
+# `plan` runs the model forward once, and backward twice: once to see which layers the output depends on, and once to estimate `r`. It computes no Hessian, so we can call it before an expensive run.
 # It also adds a note when the model is in training mode.
 #
 # Every choice can be overridden:
@@ -78,9 +78,9 @@ print(variance["2.weight"][0])
 #
 # KFAC approximates the block of $G$ of one layer by $G_\ell \otimes A_\ell$, from the layer's inputs and output gradients.
 # When a layer sees several positions per example (tokens, pixels), the expand form treats the positions as examples, and the reduce form sums them first ([Eschenhagen et al., 2023](https://arxiv.org/abs/2311.00636)).
-# The default is expand: reduce cancels to zero when positions enter the output with opposite signs.
+# With one output position per example, the default picks per layer: reduce where the positions add up in the output (a pooled CNN), expand elsewhere, since reduce cancels to zero when positions enter the output with opposite signs. With several output positions (tokens, pixels) it takes expand.
 # With a prior $\mathcal{N}(0, \tau^{-1} I)$, the Laplace posterior is $\mathcal{N}(\theta_\text{MAP}, (G + \tau I)^{-1})$.
 # :::
 #
-# The defaults look only at the likelihood and the shape of the output.
+# The defaults look at the likelihood, the shape of the output and, for KFAC's form, the output gradients on the first batch.
 # Layers with several positions per example (tokens) take `position_mask=`, and models that don't return their output as a tensor take `forward=`; [By hand](by_hand.py) shows the layer underneath, where we make every choice ourselves.

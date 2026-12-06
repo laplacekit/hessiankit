@@ -82,6 +82,28 @@ def cnn() -> UseCase:
     return UseCase(model.eval(), batches, hk.Categorical())
 
 
+def pooled_cnn() -> UseCase:
+    """A CNN classifier on `[N, 3, 8, 8]` whose last convolution feeds a global average pool.
+
+    The pooled convolution has 64 positions and the output one, the setting of KFAC's reduce
+    form: its pixels enter the logits through their mean.
+    """
+
+    torch.manual_seed(0)
+    model = nn.Sequential(
+        nn.Conv2d(3, 8, 3, padding=1),
+        nn.ReLU(),
+        nn.Conv2d(8, 8, 3, padding=1),
+        nn.ReLU(),
+        nn.AdaptiveAvgPool2d(1),
+        nn.Flatten(),
+        nn.Linear(8, 10),
+    ).to(DT)
+    batches = [(torch.randn(4, 3, 8, 8, dtype=DT), torch.randint(0, 10, (4,))) for _ in range(2)]
+
+    return UseCase(model.eval(), batches, hk.Categorical())
+
+
 # LoRA ----------------------------------------------------------------------------------
 
 
@@ -224,6 +246,52 @@ def lm(tied: bool = False) -> UseCase:
     )
 
 
+class PooledHead(nn.Module):
+    """A sequence classifier whose head runs on every token: logits `[N, 3]`.
+
+    The body is `CausalLM` without its output layer. The head `score` sees every token, and
+    the logits are averaged over the kept tokens (`last=False`), or taken at the last kept
+    token (`last=True`, as Hugging Face's `LlamaForSequenceClassification` does). The
+    head's inputs share a common direction (`shift`), as an LLM's hidden states do.
+    """
+
+    def __init__(self, vocab: int = 50, d: int = 8, classes: int = 3, last: bool = False) -> None:
+        super().__init__()
+        self.last = last
+        self.body = CausalLM(vocab, d)
+        self.body.lm_head = nn.Identity()
+        self.score = nn.Linear(d, classes)
+        u = torch.randn(d, generator=torch.Generator().manual_seed(1))
+        self.register_buffer("shift", 4 * u / u.norm())
+
+    def forward(self, ids: Tensor, mask: Tensor) -> Tensor:
+        logits = self.score(self.body(ids, mask) + self.shift)
+
+        if self.last:
+            return logits[torch.arange(ids.shape[0]), mask.long().sum(1) - 1]
+
+        keep = mask.to(logits.dtype)[..., None]
+
+        return (logits * keep).sum(1) / keep.sum(1)
+
+
+def pooled_llm(last: bool = False) -> UseCase:
+    torch.manual_seed(0)
+    model = PooledHead(last=last).to(DT)
+    batches = [
+        (padded(4, 16, [16, 10, 12, 7], 50), torch.randint(0, 3, (4,))),
+        (padded(4, 16, [9, 16, 4, 13], 50), torch.randint(0, 3, (4,))),
+    ]
+
+    return UseCase(
+        model.eval(),
+        batches,
+        hk.Categorical(),
+        forward=lambda m, x: m(x["ids"], x["mask"]),
+        position_mask=lambda x: x["mask"],
+    )
+
+
 # Segmentation --------------------------------------------------------------------------
 
 
@@ -310,10 +378,13 @@ def reward() -> UseCase:
 ALL = {
     "mlp": mlp,
     "cnn": cnn,
+    "pooled_cnn": pooled_cnn,
     "lora": lora,
     "encoder": encoder,
     "lm": lm,
     "lm_tied": lambda: lm(tied=True),
+    "pooled_llm": pooled_llm,
+    "last_token_llm": lambda: pooled_llm(last=True),
     "segmentation": segmentation,
     "diffusion": diffusion,
     "reward": reward,

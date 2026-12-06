@@ -27,3 +27,10 @@ class FunctionalReuseError(CaptureError):
 
 class FactorError(HessiankitError):
     """Factor, mask or weight shapes are inconsistent, or KFAC got negative signs."""
+
+
+class HessiankitWarning(UserWarning):
+    """A result that is computed as asked but is likely not what was meant.
+
+    `kfac` warns when the reduce form's output gradients cancel over a layer's positions.
+    """

@@ -67,6 +67,43 @@ $$
 for the weight and bias as one matrix `[D_out, D_in + 1]`, flattened row by row.
 With one position per example, expand and reduce agree.
 
+### The front door's form
+
+When the output has several positions per example (tokens, pixels), `hk.kfac` takes expand on every layer.
+When it has one, `hk.kfac` picks the form per layer on the first batch, from the coherence of the layer's output gradients,
+
+$$
+r = \frac{\sum_n w_n \sum_e \big\| \sum_t m_{n,t}\, d_{n,t,e} \big\|^2}{\sum_n w_n \sum_e \sum_t m_{n,t}\, \| d_{n,t,e} \|^2} ,
+$$
+
+the trace of reduce's $G$ over expand's.
+It is $T$ when all $T$ positions push the output the same way, 1 when one position reaches it, and 0 when they cancel.
+The layer takes reduce when $r >$ `hk.REDUCE_COHERENCE` $= 2$, else expand, and `result.kron[name]` records `form` and `coherence`.
+Both forms are computed on the first batch, so the choice costs no extra backward pass; later batches compute the chosen one.
+`form="expand"` or `form="reduce"` applies one form to every layer, and a given reduce warns for a layer with $r <$ `hk.REDUCE_CANCEL_RATIO` $= 0.1$.
+
+The front door's $A$ and $T_n$ also leave out the positions where $d_{n,t,e} = 0$ for every $e$: a head that runs on every token, of which only the last is kept, gets the last token's $A$.
+`compute` does the same with `a_positions="support"`; its default, `"all"`, counts every unmasked position, as Curvlinops does.
+$G$, the diagonal and $W$ don't change.
+
+KFAC's trace $\operatorname{tr} G \operatorname{tr} A / W$ over the trace of the exact GGN block (dense `torch.func`), on the test stand-ins and the segmentation page's SegFormer:
+
+| Layer | $r$ | Expand | Reduce | Picked |
+|---|---|---|---|---|
+| Convolution before a global average pool | 42 | 0.06 | 0.98 | reduce |
+| Head averaged over 16 tokens | 10 | 0.17 | 1.00 | reduce |
+| Attention keys (encoder) | 0 | 0.82 | 0 | expand |
+| Reward model's head on a pair $r(a) - r(b)$ | 0 | 1.56 | 0 | expand |
+| Last-token head, $A$ over the support | 1 | 1.01 | 1.01 | expand |
+| SegFormer projection upsampled to the labels (1,024 output positions) | 2.4 | 0.93 | 0.20 | expand |
+
+Attention keys cancel because a softmax doesn't change when every key moves by the same vector, so their gradients sum to zero over the positions.
+On the last-token head, counting every token in $A$ instead of the support raises KFAC's relative error against the exact block from 0.07 to 0.30.
+
+The rule needs one output position, since $r$ alone can't tell pooling from upsampling.
+In the [segmentation](use_cases/segmentation.py) SegFormer, the decode head's logits are upsampled to the labels, so neighbouring positions push the same output pixels and `linear_projections.1` has $r = 2.4$.
+Each pixel still has its own output, though, and reduce, which sums all of an image's positions, gives that layer 0.20 of the exact trace against expand's 0.93.
+
 For a grouped convolution, $x_{n,t}$ is the patch averaged over the groups, so $A$ has `C_in / groups * kh * kw` rows and columns (plus one for the bias), as in Curvlinops 3.0.1.
 
 ## Masks and weights

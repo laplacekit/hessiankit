@@ -324,3 +324,21 @@ def kfac_g(d: Tensor, w: Tensor, kfac: Literal["expand", "reduce"]) -> Tensor:
     total = d.sum(1)
 
     return torch.einsum("n,no,np->op", w, total, total)
+
+
+def coherent(d: Tensor, w: Tensor) -> tuple[Tensor, Tensor]:
+    """`sum_n w_n ||sum_t d_nt||^2` and `sum_n w_n sum_t ||d_nt||^2` of one output factor.
+
+    The traces of reduce's and expand's `G`. Their ratio is `T` when the output gradients
+    agree at all `T` positions (a mean pool), 1 when one position has them all (a pooled
+    token), and near 0 when they cancel (a pair `r(a) - r(b)`).
+
+    Args:
+        d: Output gradients `[N, T, D_out]`, zero at masked positions.
+        w: Weights `[N]`, 0 for the examples that don't count.
+    """
+
+    summed = torch.einsum("n,no->", w, d.sum(1) ** 2)
+    squares = torch.einsum("n,nto->", w, d**2)
+
+    return summed, squares

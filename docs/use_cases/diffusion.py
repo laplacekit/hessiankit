@@ -54,7 +54,7 @@ forward = lambda m, x: m(x["x"], x["t"])  # noqa: E731
 print(hk.plan(model, batches[0], likelihood, forward=forward))
 
 # %% [markdown]
-# `event_dim=1` says the channels of a pixel form one event, so the output has 256 positions per image, and KFAC takes expand, the default.
+# `event_dim=1` says the channels of a pixel form one event, so the output has 256 positions per image, and KFAC takes expand on every layer.
 # Exact factors would take one backward pass per pixel and channel, 256 per batch, so the Fisher is Monte Carlo: four sampled noises per pixel, four backward passes per batch.
 # The time embedding sees one position per image while the convolutions see 256; each layer gets the positions it has.
 

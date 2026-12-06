@@ -67,7 +67,7 @@ print(hk.plan(model, batches[0], likelihood, **options))
 # `plan` says `position_mask and output`: the padding is deleted from every adapter, and the `-100` labels leave the prompt tokens out of each $A$.
 # The prompt tokens keep their output gradients, since they feed the answer through attention, so $G$ is that of the loss over the answer tokens.
 #
-# The output now has 16 positions per sequence, and KFAC takes expand, the default.
+# The output now has 16 positions per sequence, so KFAC takes expand on every layer: each token has its own loss.
 # The exact Fisher would take one backward pass per token and word of the vocabulary: $16 \times 256 = 4096$ per batch here, and a real vocabulary has tens of thousands of words.
 # So the default is Monte Carlo, with four sampled labels per token and four backward passes per batch.
 

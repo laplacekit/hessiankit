@@ -7,7 +7,7 @@ library never divides. Results of several batches add with `+`.
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import TypeVar
+from typing import Literal, TypeVar
 
 import torch
 from torch import Tensor
@@ -77,17 +77,33 @@ class LayerKron:
             bias, else `[D_in, D_in]`. For a grouped Conv2d, `D_in` is per group.
         g: Output-gradient factor `[D_out, D_out]`.
         total_weight: `W`, the summed weight of the examples that counted.
+        form: The KFAC form, `"expand"` or `"reduce"`, or `None` when not recorded.
+        coherence: `r`, which the front door's `form="auto"` picks the form by: on the
+            first batch, `sum_n w_n sum_e ||sum_t d_nte||^2` over
+            `sum_n w_n sum_e sum_t ||d_nte||^2`, the trace of reduce's `G` over expand's.
+            `None` unless the front door computed it.
     """
 
     a: Tensor
     g: Tensor
     total_weight: Tensor
+    form: Literal["expand", "reduce"] | None = None
+    coherence: float | None = None
 
     def __add__(self, other: "LayerKron") -> "LayerKron":
         _same("a", self.a, other.a)
         _same("g", self.g, other.g)
 
-        return LayerKron(self.a + other.a, self.g + other.g, self.total_weight + other.total_weight)
+        if self.form is not None and other.form is not None and self.form != other.form:
+            raise FactorError(f"KFAC form {self.form!r} can't be added to {other.form!r}")
+
+        return LayerKron(
+            self.a + other.a,
+            self.g + other.g,
+            self.total_weight + other.total_weight,
+            self.form or other.form,
+            self.coherence if self.coherence is not None else other.coherence,
+        )
 
 
 @dataclass(frozen=True)

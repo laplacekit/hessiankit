@@ -53,14 +53,17 @@ print(hk.plan(model, batches[0], likelihood))  # what was chosen, and why
 `DataLoader` works) and a likelihood: `hk.Categorical`, `hk.Bernoulli`, `hk.Gaussian`, or
 `hk.FromHessian` for any other output Hessian. They return the sum over the batches.
 `hk.plan` runs one forward pass on a batch, and one backward pass of the output's sum to find
-the layers the output depends on. It prints the layers, the parameters left out, and every
-default with its reason. It computes no Hessian.
+the layers the output depends on. For KFAC on an output with one position per example it
+runs one more, of a random combination of the output factors, to estimate each layer's
+form. It prints the layers, the parameters left out, and every default with its reason. It
+computes no Hessian.
 
 Call `model.eval()` first. The model runs in the mode it is in, and in training mode batch
 statistics couple the examples and dropout makes the result random; `hk.plan` adds a note
 when some module is in training mode.
 
-The defaults depend only on the likelihood and the shape of the output:
+The defaults depend on the likelihood, the shape of the output and, for KFAC's form, the
+output gradients on the first batch:
 
 - Layers: every module with a rule (`nn.Linear`, `nn.Conv2d`) whose own parameters all
   require grad, that runs once, that the output depends on, and that shares no parameter.
@@ -70,9 +73,20 @@ The defaults depend only on the likelihood and the shape of the output:
   first batch, one per output position and class, else Monte Carlo with `hk.MC_SAMPLES`
   samples (4 for KFAC, 32 for the diagonal). Exact and Monte Carlo target the same matrix,
   so the result doesn't change meaning at the threshold.
-- KFAC form: expand. Reduce, which sums each layer's output gradients over its positions,
-  is cheaper but opt-in (`form="reduce"`): it cancels to zero when positions enter the
-  output with opposite signs, as the two answers of a reward model's pair do.
+- KFAC form: expand on every layer when the output has several positions per example
+  (tokens, pixels). With one position, the form is picked per layer by the coherence `r` of
+  the layer's output gradients on the first batch, the trace of reduce's `G` over expand's.
+  `r` is `T` when all `T` positions push the output the same way, 1 when one position reaches
+  it, and 0 when they cancel. Reduce when `r > hk.REDUCE_COHERENCE` (2), as for a convolution
+  before a global average pool or a head averaged over tokens, where expand would make `G`
+  up to `T` times too small. Expand otherwise: a last-token head, a reward model's pair
+  `r(a) - r(b)`, and attention keys, whose gradients sum to zero over the positions. Each
+  `LayerKron` records its `form` and `coherence`. `form="expand"` or `form="reduce"`
+  applies one form to every layer, and a given reduce warns for a layer whose gradients
+  cancel.
+- KFAC's `A` counts, per example, only the positions where the layer's output gradient is
+  nonzero. A head that runs on every token of which only the last is kept gets the last
+  token's `A`.
 - Masks: `position_mask=` (an attention mask, say) deletes the padded positions of every
   layer with that many positions. Void labels (`ignore_index`) zero the output factors at
   their positions and leave those positions out of KFAC's `A` of every layer with as many
@@ -143,6 +157,17 @@ KFAC, reduce, with `x̄_n` the mean of `x_nt` over the unmasked positions:
 A = Σ_n w_n x̄_n x̄_nᵀ
 G = Σ_n w_n Σ_e (Σ_t m_nt d_nte) (Σ_t m_nt d_nte)ᵀ
 ```
+
+With one output position per example, the front door picks the form per layer by the
+coherence on the first batch,
+
+```text
+r = Σ_n w_n Σ_e ‖Σ_t m_nt d_nte‖² / Σ_n w_n Σ_e Σ_t m_nt ‖d_nte‖²
+```
+
+reduce when `r > 2`, else expand. With several output positions it takes expand. In its
+`A` and `T_n`, `m_nt` is also 0 where `d_nte = 0` for every `e`
+(`compute(a_positions="support")`; `compute`'s default counts every unmasked position).
 
 The per-example average GGN block of a layer is approximated by `(G / W) ⊗ (A / W)`.
 

@@ -60,7 +60,10 @@ print(hk.plan(model, batches[0], likelihood, **options))
 # `position_mask` returns the attention mask, so padded tokens add nothing to any factor.
 #
 # The layers are the `nn.Linear` inside each adapter and the head that peft trains; the frozen BERT weights aren't trainable, so they aren't listed at all.
-# The adapters see 12 tokens per sequence while the output has one position. KFAC takes its expand form, which treats the tokens as examples, and three classes keep the Fisher exact.
+# The adapters see 12 tokens per sequence while the output has one position, so KFAC picks its form per adapter by `r`.
+# The value adapters get reduce: attention averages the values, so their tokens add up in the output.
+# The query adapters get expand, since their tokens' gradients don't add up ($r \approx 1$). In the last layer only the `[CLS]` token's query reaches the head, so its $A$ counts that token alone.
+# Three classes keep the Fisher exact.
 #
 # The call itself:
 
@@ -94,5 +97,5 @@ print(all(same))
 # ## When to override
 #
 # - Without `position_mask`, the padded tokens count in every adapter's $A$ and in its number of positions. Always pass the attention mask when there is padding.
-# - `form="reduce"` sums each sequence's tokens before the outer product, which is cheaper and is the form [Eschenhagen et al. (2023)](https://arxiv.org/abs/2311.00636) derive for one loss per sequence. It is opt-in, since it cancels to zero when positions enter the output with opposite signs ([Reward models](reward.py)).
+# - `form="reduce"` sums each sequence's tokens on every layer, the form [Eschenhagen et al. (2023)](https://arxiv.org/abs/2311.00636) derive for one loss per sequence. It warns on a layer whose tokens cancel: adapters on the keys would get a zero $G$, since a softmax doesn't change when every key moves by the same vector.
 # - `nn.MultiheadAttention`, `nn.Embedding`, norms and GPT-2's `Conv1D` have no rule; trainable parameters in them are listed under `uncovered`. Pass `rules=` with a [rule of your own](../quickstart/layers.py) to cover them.

@@ -11,16 +11,17 @@ import hessiankit.defaults
 # What the default rule picks for each stand-in: layers, uncovered parameters with their
 # reasons, the Fisher, the KFAC form, the backward passes per batch, the output positions.
 # KFAC's exact factors take positions x event size passes, as the diagonal's do, so the
-# segmentation (64 x 5) and diffusion (36 x 3) stand-ins go MC; the form is always expand.
+# segmentation (64 x 5) and diffusion (36 x 3) stand-ins go MC. The form is "auto", picked
+# per layer (see test_front for which).
 NORM = {"norm.weight": "no rule for LayerNorm", "norm.bias": "no rule for LayerNorm"}
 ATTENTION = ["q", "k", "v", "o"]
 EXPECTED = {
-    "mlp": (["0", "2"], {}, "exact", "expand", 10, 1),
+    "mlp": (["0", "2"], {}, "exact", "auto", 10, 1),
     "cnn": (
         ["0", "3", "6"],
         {"1.weight": "no rule for BatchNorm2d", "1.bias": "no rule for BatchNorm2d"},
         "exact",
-        "expand",
+        "auto",
         10,
         1,
     ),
@@ -28,7 +29,7 @@ EXPECTED = {
         ["lora.a", "lora.b", "head"],
         {"lora.base.bias": "frozen layer, trainable bias"},
         "exact",
-        "expand",
+        "auto",
         4,
         1,
     ),
@@ -36,7 +37,7 @@ EXPECTED = {
         [*ATTENTION, "head"],
         {"embed.weight": "no rule for Embedding", **NORM},
         "exact",
-        "expand",
+        "auto",
         3,
         1,
     ),
@@ -44,7 +45,7 @@ EXPECTED = {
         [*ATTENTION, "up", "down", "lm_head"],
         {"embed.weight": "no rule for Embedding", **NORM},
         "mc",
-        "expand",
+        "auto",
         4,
         4,
     ),
@@ -52,13 +53,22 @@ EXPECTED = {
         [*ATTENTION, "up", "down"],
         {"embed.weight": "no rule for Embedding", **NORM, "lm_head.weight": "tied to embed.weight"},
         "mc",
-        "expand",
+        "auto",
         4,
         4,
     ),
-    "segmentation": (["0", "2", "5"], {}, "mc", "expand", 4, 64),
-    "diffusion": (["inp", "time", "out"], {}, "mc", "expand", 4, 36),
-    "reward": (["0", "2"], {}, "exact", "expand", 1, 1),
+    "segmentation": (["0", "2", "5"], {}, "mc", "auto", 4, 64),
+    "diffusion": (["inp", "time", "out"], {}, "mc", "auto", 4, 36),
+    "reward": (["0", "2"], {}, "exact", "auto", 1, 1),
+    "pooled_cnn": (["0", "2", "6"], {}, "exact", "auto", 10, 1),
+    "pooled_llm": (
+        ["body.q", "body.k", "body.v", "body.o", "body.up", "body.down", "score"],
+        {"body.embed.weight": "no rule for Embedding"} | {f"body.{k}": v for k, v in NORM.items()},
+        "exact",
+        "auto",
+        3,
+        1,
+    ),
 }
 
 
@@ -114,18 +124,48 @@ def test_diagonal_plan(name, fisher, passes):
 
 
 @pytest.mark.parametrize("name", list(EXPECTED))
-def test_form_is_expand_unless_reduce_is_given(name):
-    # Reduce can cancel to zero (a pair r(a) - r(b)); expand never does, so it is the default
-    # for every model, also with one output position.
+def test_plan_shows_the_form_per_layer_by_estimated_coherence(name):
+    # "auto": with one output position per example, reduce for a layer whose estimated
+    # coherence r is above REDUCE_COHERENCE, else expand. With several, expand on every
+    # layer, and no r. A given form applies to every layer.
     p = plan_of(name)
+    table = str(p)
 
-    assert p.form == "expand"
-    assert "reduce" in p.form_reason and "opt-in" in p.form_reason
-    assert "opposite signs" in p.form_reason
+    assert p.form == "auto"
 
-    r = plan_of(name, form="reduce")
+    if p.output_positions == 1:
+        assert f"REDUCE_COHERENCE = {hk.REDUCE_COHERENCE}" in p.form_reason
+        assert "estimated" in table
 
-    assert (r.form, r.form_reason) == ("reduce", "given")
+        for layer, info in p.layers.items():
+            assert info.coherence is not None and info.coherence >= 0, layer
+            assert info.form == ("reduce" if info.coherence > hk.REDUCE_COHERENCE else "expand")
+    else:
+        assert (
+            p.form_reason == f"expand: several output positions per example ({p.output_positions})"
+        )
+        assert "estimated" not in table
+        assert {(i.coherence, i.form) for i in p.layers.values()} == {(None, "expand")}
+
+    assert "  r  " in table.splitlines()[1]
+
+    for form in ("expand", "reduce"):
+        r = plan_of(name, form=form)
+
+        assert (r.form, r.form_reason) == (form, "given")
+        assert {i.form for i in r.layers.values()} == {form}
+
+
+def test_plan_estimate_is_exact_with_one_factor():
+    # One output factor per example (Bernoulli on one output): the random signs drop out, so
+    # the estimate equals the first batch's r that kfac decides on.
+    case = use_cases.reward()
+    p = hk.plan(case.model, case.batches[0], case.likelihood, **case.kwargs())
+    got = hk.kfac(case.model, case.batches[:1], case.likelihood, **case.kwargs())
+
+    for name, info in p.layers.items():
+        assert info.coherence == pytest.approx(got.kron[name].coherence, rel=1e-9, abs=1e-12)
+        assert info.form == got.kron[name].form
 
 
 @pytest.mark.parametrize(
@@ -155,8 +195,9 @@ def test_constants():
 def test_layer_info_and_memory():
     p = plan_of("mlp")
 
-    assert p.layers["0"] == hk.LayerInfo("Linear", 1, 6 * 16 + 16, 7, 16, "none")
-    assert p.layers["2"] == hk.LayerInfo("Linear", 1, 16 * 10 + 10, 17, 10, "none")
+    one = {"coherence": 1.0, "form": "expand"}
+    assert p.layers["0"] == hk.LayerInfo("Linear", 1, 6 * 16 + 16, 7, 16, "none", **one)
+    assert p.layers["2"] == hk.LayerInfo("Linear", 1, 16 * 10 + 10, 17, 10, "none", **one)
     assert p.memory == (7**2 + 16**2 + 17**2 + 10**2) * 8
     assert p.event_axes == (1,)
 
@@ -229,6 +270,8 @@ def test_str_reads_as_a_table():
 
 
 def test_plan_computes_no_hessian():
+    # The diagonal's plan builds no output factor; KFAC's builds them once, for one backward
+    # pass that estimates each layer's coherence.
     case = use_cases.mlp()
     calls = []
 
@@ -237,9 +280,13 @@ def test_plan_computes_no_hessian():
             calls.append(1)
             return super().factors(*args, **kw)
 
-    hk.plan(case.model, case.batches[0], Counting())
+    hk.plan(case.model, case.batches[0], Counting(), method="diagonal")
 
     assert calls == []
+
+    hk.plan(case.model, case.batches[0], Counting())
+
+    assert calls == [1]
 
 
 def test_probe_leaves_the_model_alone():

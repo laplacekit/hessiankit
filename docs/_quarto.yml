@@ -163,11 +163,14 @@ quartodoc:
         - Batch
         - EXACT_MAX_PASSES
         - MC_SAMPLES
+        - REDUCE_COHERENCE
+        - REDUCE_CANCEL_RATIO
     - title: Compute
       desc: One forward, one backward pass per output factor, and the reductions.
       contents:
         - compute
         - KFACType
+        - APositions
     - title: Results
       desc: Per-batch sums that add, with the total weight of the examples that counted.
       contents:
@@ -208,11 +211,12 @@ quartodoc:
         - LinearRule
         - Conv2dRule
         - DEFAULT_RULES
-    - title: Errors
-      desc: What **hessiankit** raises. Every error is a `HessiankitError`.
+    - title: Errors and warnings
+      desc: What **hessiankit** raises or warns. Every error is a `HessiankitError`.
       contents:
         - HessiankitError
         - UnsupportedLayerError
         - CaptureError
         - FunctionalReuseError
         - FactorError
+        - HessiankitWarning
