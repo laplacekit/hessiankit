@@ -82,6 +82,8 @@ website:
               href: quickstart/masks.py
         - section: Going further
           contents:
+            - text: From factors to predictions
+              href: quickstart/predictions.py
             - text: By hand
               href: quickstart/by_hand.py
             - text: Differentiating
@@ -93,7 +95,7 @@ website:
         # The formulas of every page, the diagonal's and KFAC's alike.
         - text: Conventions
           href: conventions.qmd
-    # One page per use case of laplacekit, on tiny random models.
+    # One page per use case, on tiny random models.
     - id: use-cases
       title: Use cases
       style: floating

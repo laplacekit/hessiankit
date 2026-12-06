@@ -12,7 +12,7 @@ For a requested layer and example $n$ of a batch of $N$:
 | Symbol | Meaning |
 |---|---|
 | $t$ | A position of the layer: a token, or an output pixel of a convolution. $T$ positions per example. |
-| $x_{n,t}$ | The layer's input at $t$: the input vector, or the unfolded patch for a convolution, with a 1 appended when the layer has a bias. |
+| $x_{n,t}$ | The layer's input at $t$: the input vector, or the unfolded patch for a convolution (ordered `C_in, kh, kw`, as `weight.flatten(1)`), with a 1 appended when the layer has a bias. |
 | $d_{n,t,e}$ | The gradient at the layer's output at $t$, after backpropagating output factor $e$. |
 | $v_{n,e}$, $s_{n,e}$ | Output factors and their signs: $\sum_e s_{n,e} v_{n,e} v_{n,e}^\top = H_n$, the output Hessian of the loss. |
 | $m_{n,t}$ | The layer's position mask, 1 to keep and 0 to drop. All ones without masks. In $G$ and the diagonal, a mask derived from `output_mask` is all ones (see [Masks and weights](#masks-and-weights)). |
@@ -27,6 +27,10 @@ W = \sum_n w_n ,
 $$
 
 so it is $N$ without masks and weights.
+
+The output Hessian $H_n$ is that of the negative log-likelihood, per example and unscaled: $\operatorname{diag}(p) - p p^\top$ for `hk.Categorical`, $p (1 - p)$ for `hk.Bernoulli`, and $I / \sigma^2$ for `hk.Gaussian(sigma)`.
+So the Gaussian's $1 / \sigma^2$ is in every result already.
+A library that applies $1 / \sigma^2$ itself, as laplace-torch does, takes `sigma=1`.
 
 A reduction sees these for one layer and one output factor $e$ at a time, as a `hk.Capture`: $x_{n,t}$ is `x`, $d_{n,t,e}$ is `d`, $s_{n,e}$ is `sign`, $w_n$ is `weight` (already 0 when $T_n = 0$), $m_{n,t}$ is `count_mask` and $T_n$ is `positions`.
 The diagonal and KFAC below are the built-in reductions, `hk.Diagonal` and `hk.KFAC`; [Your own approximation](quickstart/extending.py) writes another.
@@ -69,6 +73,9 @@ $$
 
 for the weight and bias as one matrix `[D_out, D_in + 1]`, flattened row by row.
 With one position per example, expand and reduce agree.
+
+The bias is the input that is always 1, so the last row and column of $A$ belong to it, and `a[-1, -1]` is $\sum_n w_n$ over the examples that have a position in $A$: $W$, unless the front door's support rule (below) leaves all positions of an example out.
+For the weight and the bias as separate blocks, as laplace-torch's `Kron` keeps them, take the weight's block as $(G / W) \otimes (A_{:-1,:-1} / W)$ and the bias's as $(G / W) \cdot A_{-1,-1} / W$, and drop the cross terms $A_{:-1,-1}$.
 
 ### The front door's form
 
@@ -117,7 +124,9 @@ $$
 \operatorname{blockdiag}_i \Big( \frac{G_i}{W} \otimes \frac{A_i}{W} \Big) ,
 $$
 
-zero between groups, and it is exact wherever KFAC is.
+with the blocks between groups set to zero.
+The GGN's blocks between groups aren't zero in general, since the groups' outputs meet again in later layers and in the loss, so this drops them on top of KFAC's own approximation.
+Within a group, the block is what KFAC gives an ungrouped layer.
 `a` is `[G, C_in / G * kh * kw + 1, C_in / G * kh * kw + 1]` and `g` is `[G, C_out / G, C_out / G]`, the bias of each group's channels in its own `a[i]`.
 This is `hk.KFAC(conv_groups="separate")`, which the front door and `compute` use.
 
@@ -175,26 +184,56 @@ On a model whose positions interact (attention, a convolution before an upsampli
 Monte Carlo KFAC takes `hk.MC_SAMPLES["kfac"]` = 4 samples per example by default: on a small conv denoiser and a segmentation net, its diagonal then correlates 0.99 with the exact `"full"` KFAC's (5 seeds), against 0.93 to 0.95 with one sample, and 0.85 on a bad seed.
 The Monte Carlo diagonal takes `hk.MC_SAMPLES["diagonal"]` = 32: on the same models and a small causal LM (without its output layer), it correlates at least 0.95 with the exact diagonal, against 0.79 to 0.95 with 8.
 
-The grouping changes how well KFAC fits.
-On the small conv denoiser of the [Diffusion models](use_cases/diffusion.py) page, the diagonal of the exact `"full"` KFAC correlates 0.73 with the exact GGN diagonal, and that of the exact `"columns"` KFAC 0.98.
+The grouping changes how well KFAC fits, and by how much depends on the model.
+In one measurement, on the small conv denoiser of the [Diffusion models](use_cases/diffusion.py) page, the diagonal of the exact `"full"` KFAC correlates 0.73 with the exact GGN diagonal, and that of the exact `"columns"` KFAC 0.98.
+On a denoiser with strides, a depthwise convolution and upsampling, neither grouping did well (see below), so this isn't a reason to switch.
 The front door keeps `"full"`: it doesn't depend on which square root of each position's output Hessian is taken, and it is what Monte Carlo estimates.
 For the Curvlinops convention, call `compute` with factors grouped `"columns"`.
 
-## Curvlinops 3.0.1
+## KFAC on convolutional nets
 
-`KFACLinearOperator` with `reduction="sum"`, `num_data=N` and `separate_weight_and_bias=False`, on one batch of $N$ examples, without masks or weights.
+KFAC is an approximation of each layer's GGN block, and on conv nets its diagonal can be far from the exact one.
+On a small segmentation net (strided convolution, bilinear upsampling, 1x1 head), a UNet-like denoiser (time embedding, depthwise convolution, upsampling, skip connections) and a SAM-like mask decoder, the diagonal of $(G / W) \otimes (A / W)$ correlated with the exact GGN diagonal at -0.09 to 0.9 per layer, most layers below 0.7.
+Changing the grouping or the form didn't fix it.
+The Monte Carlo diagonal with the default 32 samples correlated at 0.97 or more with the exact one on all of them.
+
+So for a diagonal Laplace posterior of a conv net, use `hk.diagonal`, not KFAC's diagonal.
+KFAC is a different approximation, with the correlations between the parameters of a layer, and whether it fits a given conv net is worth checking on a small batch against `hk.diagonal`.
+
+## Curvlinops and BackPACK
+
+Curvlinops: `KFACLinearOperator` with `reduction="sum"`, `num_data=N` and `separate_weight_and_bias=False`, without masks or weights.
+On one batch of $N$ examples, `a` is $N$ times Curvlinops' input covariance.
+Over a data loader of several batches, with $N$ the size of the whole dataset, the sum of `a` over the batches is $N$ times Curvlinops' input covariance, and the sum of `g` is its gradient covariance.
 `_input_covariances` and `_gradient_covariances` are private attributes of Curvlinops 3.0.1, so the correspondence holds for that version only.
 
-| **hessiankit** | Curvlinops 3.0.1 |
-|---|---|
-| `a` | $N \times$ `_input_covariances[name]` |
-| `g` | `_gradient_covariances[name]` |
-| `categorical`, `bernoulli` | `CrossEntropyLoss`, `BCEWithLogitsLoss` |
-| `gaussian(sigma=1)`, exact | `MSELoss`, with `g` half of Curvlinops' |
-| `gaussian(sigma=1)`, empirical | `MSELoss`, with `g` a quarter of Curvlinops' |
-| `kind="exact"`, `grouping="columns"` | `fisher_type="type-2"` |
-| `kind="empirical"` | `fisher_type="empirical"` |
-| `conv_groups="average"` | grouped convolutions |
+BackPACK 1.7, as laplace-torch 0.5 uses it: `DiagGGNExact` and **hessiankit**'s diagonal are the same numbers.
+For linear layers, laplace-torch's Kronecker posterior is the same from BackPACK's factors and from **hessiankit**'s, to machine precision.
+For convolutions it isn't: BackPACK's KFAC/KFLR factors of a `Conv2d` follow another convention for the positions, and on a small conv net their traces differed from **hessiankit**'s by factors of 115 and 6 for the two weights and about 1.1 for the biases, while the linear head agreed to $10^{-6}$.
+**hessiankit**'s convolution factors are Curvlinops' (with `conv_groups="average"` for grouped ones).
+Switching a laplace-torch conv model from BackPACK's KFAC to **hessiankit**'s changes its posterior.
+
+| **hessiankit** | Curvlinops 3.0.1 | BackPACK 1.7 |
+|---|---|---|
+| `a` | $N \times$ `_input_covariances[name]` | linear: the same posterior; conv: differs |
+| `g` | `_gradient_covariances[name]` | linear: the same posterior; conv: differs |
+| `diagonal` | | `DiagGGNExact` |
+| `categorical`, `bernoulli` | `CrossEntropyLoss`, `BCEWithLogitsLoss` | the same |
+| `gaussian(sigma=1)`, exact | `MSELoss`, with `g` half of Curvlinops' | `MSELoss`, the same factor 2 |
+| `gaussian(sigma=1)`, empirical | `MSELoss`, with `g` a quarter of Curvlinops' | |
+| `kind="exact"`, `grouping="columns"` | `fisher_type="type-2"` | `KFLR` |
+| `kind="mc"` | `fisher_type="mc"` | `KFAC` |
+| `kind="empirical"` | `fisher_type="empirical"` | |
+| `conv_groups="average"` | grouped convolutions | |
 
 `MSELoss` with `reduction="sum"` is $\sum (f - y)^2$, whose Hessian is $2I$, while a Gaussian with $\sigma = 1$ has $I$.
 Curvlinops unfolds convolution inputs with zero padding whatever the padding mode; **hessiankit** pads as the layer does.
+
+## Per-step use
+
+**hessiankit** is built for one approximation at the MAP estimate, but `hk.compute` works inside a training loop too, say for a KFAC optimizer.
+Three things help there:
+
+- Pass one `torch.Generator` to every call. Without one, the front door seeds a new generator with 0 on each call, so every step draws the same Monte Carlo labels.
+- Call `hk.compute` with `check_reuse=False` after the first step on a fixed architecture. The check makes each call about 20% slower, and its answer doesn't change between steps.
+- Pass `dtype=torch.float32`. The float64 default makes the exact diagonal about 1.8 times slower on a float32 model.

@@ -4,7 +4,8 @@
 # jupyter: python3
 # ---
 #
-# **laplacekit** puts a Laplace approximation on a diffusion model's denoiser and carries a variance for every pixel through the sampling loop.
+# A Laplace approximation on a diffusion model's denoiser gives a variance for every pixel of its prediction, which can be carried through the sampling loop.
+# **hessiankit** gives it the Hessian approximation; [From factors to predictions](../quickstart/predictions.py#a-per-pixel-variance-map) builds the per-pixel variance.
 # The denoiser predicts the noise in a noisy image, with a squared-error loss, so its likelihood is a Gaussian over the channels of every pixel.
 
 # %%
@@ -93,8 +94,9 @@ print(f"exact KFAC vs exact diagonal: {corr(exact, ggn):.3f}")
 
 # %% [markdown]
 # With four samples per pixel, the default matches the exact KFAC on this layer (a correlation of 1.000 to three digits).
-# The exact KFAC and the exact diagonal correlate at 0.73, and that gap is KFAC's own approximation: when only the diagonal is needed, `hk.diagonal` gives it exactly.
-# How much of a gap depends on how the exact factors are grouped; the [conventions](../conventions.qmd#grouping-of-exact-factors) compare the two groupings on this model.
+# The exact KFAC and the exact diagonal correlate at 0.73 on this layer, and that gap is KFAC's own approximation.
+# It is one measurement on one small model: on denoisers with strides, depthwise convolutions and upsampling, correlations from -0.09 to 0.9 per layer have been seen ([Conventions](../conventions.qmd#kfac-on-convolutional-nets)).
+# So for a diagonal posterior, take `hk.diagonal`; with 32 Monte Carlo samples per pixel, it is cheap.
 #
 # ::: {.callout-note collapse="true" title="The math"}
 # With the loss $\frac{1}{2 \sigma^2} \lVert \epsilon - \hat\epsilon_\theta(x_t, t) \rVert^2$ per image, the Hessian in the output is $I / \sigma^2$, so the GGN is $\sigma^{-2} \sum_n J_n^\top J_n$.
@@ -105,4 +107,4 @@ print(f"exact KFAC vs exact diagonal: {corr(exact, ggn):.3f}")
 #
 # - A different $\sigma$ or a loss weight per time step: `sigma=` takes a tensor that broadcasts against the output, and a batch can carry per-example weights as its third entry.
 # - A Hugging Face `diffusers` UNet returns an object: `forward=lambda m, x: m(x["x"], x["t"]).sample`. Its convolutions and `nn.Linear` layers have rules; its norms don't, and `plan` lists them under `uncovered`.
-# - Last-layer Laplace, as in **laplacekit**'s diffusion page: `layers=["out"]`.
+# - Last-layer Laplace: `layers=["out"]`.

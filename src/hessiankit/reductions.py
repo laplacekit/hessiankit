@@ -293,11 +293,12 @@ class KFAC:
             `G` or `total_weight`. The front door uses `"support"`.
         conv_groups: For a grouped convolution, `"separate"` gives each group its own
             factors, `A` `[G, D_in (+1), D_in (+1)]` and `G` `[G, D_out / G, D_out / G]`:
-            the GGN approximated block-diagonally over the groups, exact where KFAC is
-            exact. `"average"` averages the inputs over the groups and keeps one full `G`
-            `[D_out, D_out]`, as Curvlinops 3.0.1 does; it is a cruder approximation (see
-            Conventions). Layers with one group get the same 2-D factors either way. The
-            front door uses `"separate"`.
+            the GGN approximated block-diagonally over the groups. The blocks between groups
+            are dropped, though the GGN's aren't zero in general; each group's block is
+            KFAC's, as for an ungrouped layer. `"average"` averages the inputs over the
+            groups and keeps one full `G` `[D_out, D_out]`, as Curvlinops 3.0.1 does; it is
+            a cruder approximation (see Conventions). Layers with one group get the same
+            2-D factors either way. The front door uses `"separate"`.
 
     Examples:
         >>> import torch, hessiankit as hk

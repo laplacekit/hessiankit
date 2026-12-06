@@ -5,7 +5,7 @@
 # ---
 #
 # A reward model gives one number per answer and learns from pairs: two answers and which one a person preferred.
-# **laplacekit** gives each reward an error bar with a Laplace approximation.
+# A Laplace approximation gives each reward an error bar, and **hessiankit** gives it the Hessian approximation.
 # Pairs are also a case where KFAC's reduce form fails, and the default notices.
 
 # %%

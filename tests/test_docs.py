@@ -151,3 +151,84 @@ def test_llms_txt_starts_an_agent_at_the_front_door():
 
     for name in ("hk.plan", "hk.kfac", "hk.diagonal", "Use cases"):
         assert name in start
+
+
+def llms_txt():
+    spec = importlib.util.spec_from_file_location("llms_txt", DOCS / "llms_txt.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    return module
+
+
+def test_predictions_page_in_going_further():
+    sidebars = {s["id"]: s for s in config()["website"]["sidebar"]}
+    sections = {
+        item["section"]: hrefs(item["contents"])
+        for item in sidebars["quickstart"]["contents"]
+        if "section" in item
+    }
+
+    assert "quickstart/predictions.py" in sections["Going further"]
+    assert (DOCS / "quickstart" / "predictions.py").is_file()
+
+
+@pytest.mark.parametrize("name", ["classifier", "llm", "segmentation", "diffusion"])
+def test_use_cases_link_to_predictions(name):
+    assert "](../quickstart/predictions.py" in (DOCS / "use_cases" / f"{name}.py").read_text()
+
+
+# Mentions of laplacekit on hessiankit's own pages: each must link to laplacekit's site,
+# so a reader never takes it for this library. Count per page.
+LAPLACEKIT_LINK = re.compile(r"\[\*\*laplacekit\*\*\]\(https://laplacekit\.org[^)]*\)")
+ALLOWED_LAPLACEKIT = {"quickstart/predictions.py": 2}
+
+
+@pytest.mark.parametrize("page", PAGES, ids=lambda p: f"{p.parent.name}/{p.name}")
+def test_laplacekit_only_where_meant(page):
+    name = page.relative_to(DOCS).as_posix()
+    text = page.read_text().replace("hessiankit.laplacekit.org", "")
+    linked = len(LAPLACEKIT_LINK.findall(text))
+
+    assert "laplacekit" not in LAPLACEKIT_LINK.sub("", text).lower()
+    assert linked == ALLOWED_LAPLACEKIT.get(name, 0)
+
+
+@pytest.mark.parametrize("name", USE_CASES)
+def test_use_case_opening_names_hessiankit(name):
+    lines = (DOCS / "use_cases" / f"{name}.py").read_text().splitlines()
+    end = lines.index("# ---", 2)
+    opening = " ".join(lines[end + 1 : end + 4])
+
+    assert "**hessiankit**" in opening
+
+
+def test_llms_txt_describes_every_page():
+    module = llms_txt()
+    navbar = config()["website"]["navbar"]["left"]
+    pages = {href for href in sidebar_pages() + hrefs(navbar) if local(href)}
+
+    assert set(module.DESCRIPTIONS) == pages
+    assert all(text and "\n" not in text for text in module.DESCRIPTIONS.values())
+
+
+def test_llms_txt_common_tasks_and_gotchas():
+    module = llms_txt()
+    tasks = " ".join(module.COMMON_TASKS)
+    gotchas = " ".join(module.GOTCHAS)
+
+    for needle in ("Gaussian(sigma=", "llm", '(b["x"], b["y"])', "predictions", "Categorical"):
+        assert needle in tasks
+
+    for needle in ("eval()", "(inputs, targets)", "uncovered", "EXACT_MAX_PASSES", "reduce"):
+        assert needle in gotchas
+
+
+def test_llms_txt_reference_descriptions():
+    pytest.importorskip("griffe")
+    module = llms_txt()
+    reference = yaml.safe_load((DOCS / "reference" / "_sidebar.yml").read_text())
+    pages = hrefs(reference["website"]["sidebar"][0]["contents"])
+
+    missing = [p for p in pages if not module.reference_description(p)]
+    assert missing == []

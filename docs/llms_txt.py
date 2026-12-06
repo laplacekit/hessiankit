@@ -22,10 +22,129 @@ ROOT = DOCS.parent
 START = [
     "Start with Basics: `print(hk.plan(model, batch, likelihood))` shows what",
     "`hk.kfac(model, batches, likelihood)` or `hk.diagonal(...)` will compute,",
-    "and why. Use cases has one page per kind of model (classifier, encoder",
-    "with LoRA, LLM, segmentation, diffusion, reward model). A new",
-    "approximation is a `Reduction`: see Your own approximation.",
+    "and why. **hessiankit** returns Hessian approximations (sums over the",
+    "data, with their total weight), not posteriors or predictions: From",
+    "factors to predictions builds both in plain torch. Use cases has one page",
+    "per kind of model. A new approximation is a `Reduction`: see Your own",
+    "approximation.",
 ]
+
+# One line per task: what to pass, and the page that shows it.
+COMMON_TASKS = [
+    "- Classification (cross-entropy): `hk.Categorical()`; logits"
+    " `[N, C, H, W]` take `class_dim=1`. See Classifiers.",
+    "- Regression (squared error): `hk.Gaussian(sigma=...)`, with `event_dim=`"
+    " for the channels of a pixel. See Diffusion models.",
+    "- Binary labels or preference pairs: `hk.Bernoulli()`. See Reward models.",
+    '- Padded sequences: `position_mask=lambda x: x["attention_mask"]`;'
+    " void labels: `ignore_index=-100`. See LLMs (causal LM) and Encoders"
+    " with LoRA (use_cases/llm.py, use_cases/encoder.py).",
+    "- A model that returns a dict or an object:"
+    " `forward=lambda m, x: m(**x).logits`.",
+    "- A loader that yields dicts: wrap it, e.g."
+    ' `batches = ((b["x"], b["y"]) for b in loader)`; batches are'
+    " `(inputs, targets)` or `(inputs, targets, weights)`.",
+    '- Last-layer Laplace: `layers=["<name of the last layer>"]`.',
+    "- A posterior, the prior precision, and predictions (linearized, probit,"
+    " Monte Carlo, per-pixel variance): see From factors to predictions"
+    " (quickstart/predictions.py).",
+    "- A layer type without a rule: a `LayerRule` in"
+    " `rules={**hk.DEFAULT_RULES, MyLayer: MyRule()}`. See Your own layers.",
+]
+
+# What goes wrong silently, or nearly so.
+GOTCHAS = [
+    "- Call `model.eval()` first. In training mode, batch norm couples the"
+    " examples and dropout is random; the calls warn (`hk.HessiankitWarning`).",
+    "- Batches are `(inputs, targets)` tuples (a third entry is per-example"
+    " weights), not dicts.",
+    "- Layers without a rule (norms, `nn.Embedding`,"
+    " `nn.MultiheadAttention`), frozen, tied or reused layers are left out and"
+    " listed in `result.uncovered`; check it.",
+    "- Exact factors take one backward pass per output position and class."
+    " Above `hk.EXACT_MAX_PASSES` (64) on the first batch, the default"
+    " switches to Monte Carlo; `result.fisher` and `result.mc_samples` say"
+    " which.",
+    "- KFAC's form: with one output position, a layer takes reduce when its"
+    " gradients add up over its positions (coherence `r > 2`, a pooled CNN),"
+    " else expand; with several output positions (tokens, pixels), expand."
+    ' A forced `form="reduce"` warns where the gradients cancel (reward'
+    " pairs, attention keys). `result.kron[name].form` records it.",
+    "- Hugging Face causal-LM labels are unshifted: shift them (label `t` is"
+    " token `t + 1`) before passing them, or every mask is one token off.",
+    "- Results are sums: divide by `total_weight` for the per-example average."
+    " For a posterior, the precision is `n_data * sum / total_weight + tau`.",
+    "- For a diagonal posterior of a conv net, use `hk.diagonal`: KFAC's"
+    " diagonal can be far from the exact one there.",
+]
+
+# One line per hand-written page, after its link.
+DESCRIPTIONS = {
+    "index.qmd": "What **hessiankit** computes, and a first example.",
+    "why.qmd": "Why another library: what the Laplace approximation needs,"
+    " and how other libraries compare.",
+    "quickstart/basics.py": "The front door: `hk.kfac`, `hk.diagonal`,"
+    " `hk.plan`, the defaults and their overrides.",
+    "quickstart/factors.py": "Output factors: the loss Hessian in the outputs"
+    " as a sum of outer products; exact, Monte Carlo, empirical.",
+    "quickstart/diagonal.py": "The exact GGN diagonal by hand: several"
+    " positions, signed factors, models that return more than a tensor.",
+    "quickstart/kfac.py": "KFAC's factors, expand and reduce, a Kronecker"
+    " Laplace posterior, grouped convolutions.",
+    "quickstart/masks.py": "Masks and per-example weights: padding, void"
+    " labels, weighted examples.",
+    "quickstart/predictions.py": "From the diagonal or KFAC to a posterior,"
+    " the prior precision by marginal likelihood, and linearized predictions"
+    " (probit, Monte Carlo, per-pixel variance), in plain torch.",
+    "quickstart/by_hand.py": "`hk.compute`: one batch, every choice by hand.",
+    "quickstart/differentiating.py": "Gradients through the result, for"
+    " marginal-likelihood training (`create_graph=True`).",
+    "quickstart/layers.py": "A `LayerRule` for a layer type without one, and"
+    " how to test it.",
+    "quickstart/extending.py": "A `Reduction` of one's own: the protocol,"
+    " `hk.estimate`, and `hessiankit.testing.check_reduction`.",
+    "conventions.qmd": "Every formula, the masks' rules, KFAC's form, and the"
+    " correspondence with Curvlinops and BackPACK.",
+    "use_cases/classifier.py": "A CNN classifier: pooled convolutions take"
+    " KFAC's reduce form; a closed-form check of the head's diagonal.",
+    "use_cases/encoder.py": "A BERT classifier with LoRA: dict inputs,"
+    " `forward=`, `position_mask=` for padding.",
+    "use_cases/llm.py": "A causal LM with LoRA: shifted labels, `-100` on the"
+    " prompt, Monte Carlo over a vocabulary.",
+    "use_cases/segmentation.py": "A SegFormer: logits `[N, C, H, W]`, void"
+    " pixels, upsampled outputs, a finer mask by hand.",
+    "use_cases/diffusion.py": "A denoiser with a Gaussian likelihood over"
+    " pixels, and how far KFAC is from the exact diagonal.",
+    "use_cases/reward.py": "A reward model on preference pairs: why KFAC's"
+    " reduce form fails there, and the exact diagonal.",
+}
+
+# The reference's pages that hold several names.
+REFERENCE_PAGES = {
+    "index": "Every public name, by section.",
+    "front_door": "`kfac`, `diagonal`, `estimate` and `plan`: one call over"
+    " the batches, with defaults.",
+    "likelihoods": "The built-in likelihoods: `Categorical`, `Bernoulli`,"
+    " `Gaussian`, `FromHessian`.",
+}
+
+
+def reference_description(href: str) -> str:
+    """The first paragraph of the docstring a reference page shows."""
+
+    import griffe
+
+    stem = Path(href).stem
+
+    if stem in REFERENCE_PAGES:
+        return REFERENCE_PAGES[stem]
+
+    docstring = griffe.load("hessiankit")[stem].docstring
+
+    if docstring is None:
+        return ""
+
+    return " ".join(docstring.value.split("\n\n", 1)[0].split())
 
 
 def quarto_titles(site: Path) -> dict[str, str]:
@@ -44,6 +163,8 @@ def build(config: dict, reference: dict, site: Path, description: str) -> str:
     base = config["website"]["site-url"].rstrip("/")
     titles = quarto_titles(site)
     lines = ["# hessiankit", "", f"> {description}", "", *START, ""]
+    lines += ["## Common tasks", "", *COMMON_TASKS, ""]
+    lines += ["## Gotchas", "", *GOTCHAS, ""]
 
     def link(href: str, text: str | None, sidebar_title: str) -> str:
         page = Path(href).with_suffix(".llms.md").as_posix()
@@ -57,7 +178,14 @@ def build(config: dict, reference: dict, site: Path, description: str) -> str:
         if text is None and Path(href).stem == "index":
             text = sidebar_title
 
-        return f"- [{text or titles.get(url) or Path(href).stem}]({url})"
+        title = text or titles.get(url) or Path(href).stem
+
+        if href.startswith("reference/"):
+            about = reference_description(href)
+        else:
+            about = DESCRIPTIONS[href]
+
+        return f"- [{title}]({url}): {about}"
 
     def walk(contents: list, sidebar_title: str) -> None:
         for item in contents:

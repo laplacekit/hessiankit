@@ -2,7 +2,7 @@
 title: Why hessiankit
 ---
 
-There are already good libraries for Hessian approximations in PyTorch.
+There are already good libraries for Hessian approximations in PyTorch, and one in JAX that we learned from.
 We wrote another one because the Laplace approximation asks for things they weren't built for, and **laplacekit** kept working around them.
 
 ## Laplace first
@@ -15,10 +15,10 @@ Here is what that means, next to what optimization and geometry libraries do.
 |---|---|---|
 | The Hessian once, at a fixed point (the MAP), over the whole dataset | Every step, on one batch | Spectra, traces |
 | Exact sums over the data, deterministic, in float64 when asked | Running averages, damping, float32 | Matrix-free products |
-| Positive semidefinite approximations (GGN, Fisher) by default | Whatever preconditions well | The Hessian |
+| Positive semidefinite approximations (GGN, Fisher) by default | The Fisher or the GGN too, damped | The Hessian |
 | The raw statistic, which the posterior inverts and scales | Inverse updates inside the library | Eigenvalues only |
-| Masks, per-example weights, sequence outputs, many outputs (vocabularies, pixels) | The mean loss over a batch | Small models |
-| Differentiable when asked (marginal-likelihood training) | Everything detached | |
+| Masks, per-example weights, sequence outputs, many outputs (vocabularies, pixels) | The mean loss over a batch | The mean loss over a batch |
+| Differentiable when asked (marginal-likelihood training) | No gradients through the statistics | |
 
 So `compute` returns sums with the total weight of the examples that counted, never averages, and never inverts or damps anything.
 It never runs a data loop either: we give it one batch at a time and add the results.
@@ -27,12 +27,12 @@ It never runs a data loop either: we give it one batch at a time and add the res
 
 | Library | Kept | Avoided |
 |---|---|---|
-| [BackPACK](https://backpack.pt) | Layer structure makes exact diagonals cheap: for a linear layer, the weight diagonal is $\sum_n \sum_c (g_{nc} \odot g_{nc})(a_n \odot a_n)^\top$, never a per-example gradient. | Pushing the square root of the output Hessian through every module, so every module type needs hand-written Jacobian code. `extend(model)` changes the model. Autograd internals. |
-| [ASDL](https://github.com/kazukiosawa/asdl) | Capture once: hooks save the inputs and output gradients of the layers with parameters, and the diagonal and the Kronecker factors both come from those. Exact, MC and empirical Fisher differ only in what is backpropagated. | Built around an optimizer: global state, context managers, running statistics. |
+| [BackPACK](https://backpack.pt) | Layer structure makes exact diagonals cheap: for a linear layer, the weight diagonal is $\sum_n \sum_c (g_{nc} \odot g_{nc})(a_n \odot a_n)^\top$, never a per-example gradient. | Pushing the square root of the output Hessian through every module, so every module type needs hand-written Jacobian code. `extend(model)` changes the model, and the results are stored on the parameters. |
+| [ASDL](https://github.com/kazukiosawa/asdl) | Capture once: hooks save the inputs and output gradients of the layers with parameters, and the diagonal and the Kronecker factors both come from those. Exact, MC and empirical Fisher differ only in what is backpropagated. | Its optimizer side: global state, context managers, running statistics. (It also computes a Fisher in one call.) |
 | [Curvlinops](https://github.com/f-dangel/curvlinops) | Careful, tested numerics; KFAC expand and reduce; conventions written down. | The operator owns the data loop, and the loss is an `nn.Module`. No masks, no weights, and the class axis has to be dim 1. |
-| [nngeometry](https://github.com/tfjgeorge/nngeometry) | The representation (diagonal, KFAC, low rank) is apart from the code that computes it. | Per-example Jacobians: memory grows with examples times parameters times outputs. |
+| [nngeometry](https://github.com/tfjgeorge/nngeometry) | The representation (diagonal, KFAC, low rank) is apart from the code that computes it. | Its dense and low-rank representations go through per-example Jacobians, whose memory grows with examples times parameters times outputs. |
 | [laplace-torch](https://github.com/aleximmer/Laplace) | A front door with presets. | Several backends with different normalizations (a factor 2, sums against means). |
-| [PyHessian](https://github.com/amirgholami/PyHessian) | Matrix-free tools work on any architecture. | Hessian summaries only (spectra, traces), no structured blocks. |
+| [PyHessian](https://github.com/amirgholami/PyHessian) | Matrix-free tools work on any architecture. | Summaries of the Hessian, not the GGN (spectra, traces), and no structured blocks. |
 | [KFAC-JAX](https://github.com/google-deepmind/kfac-jax) | Finds the layers by tracing the graph, so functional layers are reached too. | Tracing, in the first release: hooks on modules work on any eager PyTorch model, so we use hooks. A functional layer, such as `F.linear` inside attention, has no module to hook and isn't reached. |
 
 That gives **hessiankit**'s design:
@@ -43,8 +43,24 @@ That gives **hessiankit**'s design:
 4. Per-batch sums, and no data loop.
 5. Public torch API only, a short list of supported layers, and an error for everything else.
 
+## What the others have
+
+**hessiankit** returns raw sums and stops there.
+Curvlinops has matrix-free GGN, Hessian and Fisher operators, EKFAC, inverses of KFAC with damping, and trace and diagonal estimators.
+ASDL and BackPACK have per-example gradients and other quantities that come out of the same backward pass.
+If we need those, they are the better tools; [Your own approximation](quickstart/extending.py) shows how EKFAC would sit on top of **hessiankit**.
+
 ## How fast
 
-On a 784-256-128-10 MLP with 5,000 MNIST images, in batches of 500 on a CPU with 4 threads, the exact GGN diagonal takes about 0.09 s and KFAC about 0.07 s.
-BackPACK's `DiagGGNExact` takes about 0.03 s for the same diagonal.
+On the setup of laplacekit's issue #17, a 784-256-128-10 MLP with 5,000 MNIST images in batches of 500, on the CPU of a Mac mini with 4 threads and a float32 model:
+
+| Method | Time |
+|---|---|
+| `hk.compute`, exact GGN diagonal, float32 | 0.09 s |
+| `hk.compute`, KFAC, float32 | 0.07 s |
+| `hk.diagonal`, float64 sums (the front door's default) | 0.15 s |
+| BackPACK's `DiagGGNExact` | 0.03 s |
+
+The exact diagonal takes one backward pass per class, 10 here, while BackPACK pushes the 10 columns of the output Hessian's square root through the network once.
+`dtype=torch.float32` in the front door gives the float32 time.
 The benchmark is `bench/diag_mnist.py` in the repository.

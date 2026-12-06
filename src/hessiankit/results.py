@@ -81,9 +81,9 @@ class LayerKron:
     `[G, D_in (+1), D_in (+1)]` and `g` `[G, D_out / G, D_out / G]`, with `D_in` the inputs
     of one group. Group `i` holds output channels `i * D_out / G` to
     `(i + 1) * D_out / G - 1` and their biases, and its block is `(g[i] / W) ⊗ (a[i] / W)`;
-    the blocks between groups are zero. `torch.linalg.eigh` and the other batched linear
-    algebra take the stacked factors as they are. With `conv_groups="average"`, or one
-    group, the factors are 2-D as below.
+    the approximation sets the blocks between groups to zero. `torch.linalg.eigh` and the
+    other batched linear algebra take the stacked factors as they are. With
+    `conv_groups="average"`, or one group, the factors are 2-D as below.
 
     Attributes:
         a: Input factor `[D_in + 1, D_in + 1]`, the bias column last, when the layer has a

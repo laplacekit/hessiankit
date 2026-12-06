@@ -4,7 +4,8 @@
 # jupyter: python3
 # ---
 #
-# **laplacekit** puts a Laplace approximation on the decode head of a segmentation model and reads off an uncertainty for every pixel.
+# A Laplace approximation on the decode head of a segmentation model gives an uncertainty for every pixel.
+# **hessiankit** gives it the Hessian approximation; [From factors to predictions](../quickstart/predictions.py#a-per-pixel-variance-map) turns that into a per-pixel variance map.
 # We take a tiny random SegFormer, built from a config, with the encoder frozen and label 255 for void pixels.
 
 # %%
@@ -87,6 +88,7 @@ print(result.kron["decode_head.classifier"].total_weight)
 #
 # - To keep the positions that feed only void pixels out of $A$ too, give each layer its own mask; see the next section.
 # - Labels at the logits' resolution ($8 \times 8$, nearest) instead: drop the upsampling from `forward`, and the layers at $8 \times 8$ get the void mask exactly (`output` in the plan). The likelihood is then over the coarse labels.
+# - For a diagonal posterior, take `hk.diagonal`: KFAC's diagonal can be far from the exact one on conv nets with upsampling ([Conventions](../conventions.qmd#kfac-on-convolutional-nets)).
 # - `hk.kfac` and `hk.diagonal` take one backward pass per pixel and class when exact, 4096 per batch here, so both pick Monte Carlo, with 4 and 32 samples per pixel. Pass `fisher="exact"` if you can afford it.
 #
 # ### A finer mask

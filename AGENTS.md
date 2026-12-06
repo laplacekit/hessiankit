@@ -31,7 +31,9 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
 
 - **Call `model.eval()` first.** The model runs in the mode it is in; in
   training mode batch statistics couple the examples and dropout is random.
-  `hk.plan` adds a note when some module is in training mode.
+  `hk.kfac`, `hk.diagonal`, `hk.estimate` and `hk.compute` warn
+  (`hk.HessiankitWarning`) when some module is in training mode, and `hk.plan`
+  adds a note.
 - **Print `hk.plan` first.** It runs one forward pass, and one backward pass
   of the output's sum to find the layers the output depends on (for KFAC on a
   one-position output, one more to estimate each layer's form), and lists
@@ -45,8 +47,8 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
 - **Hugging Face models** take `forward=lambda m, x: m(**x).logits` (the
   call must return one tensor, batch first), and padded batches take
   `position_mask=lambda x: x["attention_mask"]`, which deletes the padded
-  positions. For a causal LM, shift the labels (label `t` is token `t + 1`),
-  not the logits, so the output keeps one position per token and the `-100`
+  positions. For a causal LM, shift the labels (label `t` is token `t + 1`;
+  Hugging Face collators give them unshifted), not the logits, so the output keeps one position per token and the `-100`
   labels leave the prompt out of each layer's `A`. Void labels never zero a
   hidden layer's output gradients: a prompt token feeds the answer through
   attention, so `G` and the diagonal keep its terms.
@@ -76,6 +78,12 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   layers that run more than once and layers the output doesn't depend on (an
   auxiliary head). Trainable ones are reported, never dropped
   silently. A `LayerRule` passed through `rules=` covers a new layer type.
+- **Results are sums, not posteriors.** Divide by `total_weight` for the
+  per-example average; a Laplace posterior's precision is
+  `n_data * sum / total_weight + tau`. The docs page "From factors to
+  predictions" builds the posterior, the prior precision by marginal
+  likelihood and the linearized predictive in plain torch. For a diagonal
+  posterior of a conv net, use `hk.diagonal`, not KFAC's diagonal.
 - The docs' "Use cases" pages (classifier, encoder with LoRA, LLM,
   segmentation, diffusion, reward model) show each case end to end.
 

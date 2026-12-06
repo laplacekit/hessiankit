@@ -4,7 +4,8 @@
 # jupyter: python3
 # ---
 #
-# **laplacekit** puts a Laplace approximation on the LoRA adapters of a fine-tuned encoder, a BERT sequence classifier say, and leaves the frozen weights alone.
+# A Laplace approximation on the LoRA adapters of a fine-tuned encoder, a BERT sequence classifier say, leaves the frozen weights alone.
+# **hessiankit** gives it KFAC on the adapters and the head.
 # Here we build a tiny random BERT from a config, so nothing downloads, and ask for KFAC on its adapters and head.
 
 # %%
