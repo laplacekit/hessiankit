@@ -88,7 +88,9 @@ $$
 
 the trace of reduce's $G$ over expand's.
 It is $T$ when all $T$ positions push the output the same way, 1 when one position reaches it, and 0 when they cancel.
-The layer takes reduce when $r >$ `hk.REDUCE_COHERENCE` $= 2$, else expand, and `result.kron[name]` records `form` and `coherence`.
+The layer takes reduce when $r >$ `hk.REDUCE_COHERENCE` $= 4$, else expand, and `result.kron[name]` records `form` and `coherence`.
+On conv layers before a pool, expand keeps 0.79 of the exact GGN block's trace at $r = 2.1$ and reduce 0.18; they about tie at $r = 6.4$, and from $r = 7.4$ reduce wins.
+The crossover lies somewhere in between, so for $2 \le r \le 8$ `hk.plan` marks the layer with `*` and names the `form=` that picks the other.
 Both forms are computed on the first batch, so the choice costs no extra backward pass; later batches compute the chosen one.
 `form="expand"` or `form="reduce"` applies one form to every layer, and a given reduce warns for a layer with $r <$ `hk.REDUCE_CANCEL_RATIO` $= 0.1$.
 

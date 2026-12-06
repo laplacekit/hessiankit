@@ -66,8 +66,10 @@ GOTCHAS = [
     " switches to Monte Carlo; `result.fisher` and `result.mc_samples` say"
     " which.",
     "- KFAC's form: with one output position, a layer takes reduce when its"
-    " gradients add up over its positions (coherence `r > 2`, a pooled CNN),"
+    " gradients add up over its positions (coherence `r > 4`, a pooled CNN),"
     " else expand; with several output positions (tokens, pixels), expand."
+    " `hk.plan` marks layers with `2 <= r <= 8` with `*`: there the two forms"
+    " are close, and `form=` can pick the other."
     ' A forced `form="reduce"` warns where the gradients cancel (reward'
     " pairs, attention keys). `result.kron[name].form` records it.",
     "- Hugging Face causal-LM labels are unshifted: shift them (label `t` is"

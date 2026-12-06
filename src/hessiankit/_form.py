@@ -17,7 +17,7 @@ from hessiankit._reduce import coherent
 from hessiankit.errors import HessiankitWarning
 from hessiankit.reductions import Capture, KFACType, Layer, Requirements
 
-REDUCE_COHERENCE = 2.0
+REDUCE_COHERENCE = 4.0
 """With one output position per example, `form="auto"` takes reduce for a layer whose
 coherence `r` on the first batch is above this, else expand. `r` is the trace of reduce's
 `G` over expand's: `T` when the output gradients agree at all `T` positions, 1 when one
@@ -26,10 +26,17 @@ position has them, near 0 when they cancel.
 Measured against the trace of the exact GGN block (dense `torch.func`), KFAC's trace over
 the exact one: a convolution before a global average pool, expand 0.06, reduce 0.96 to
 1.00; a head averaged over 16 tokens, expand 0.17, reduce 1.00; attention keys, expand 0.54
-to 0.93, reduce 0 (their gradients sum to zero over the positions). With several output
-positions the form is expand regardless: a SegFormer head's projection upsampled to the
-labels has `r` 2.4, and reduce 0.20 against expand's 0.93.
+to 0.93, reduce 0 (their gradients sum to zero over the positions). Between these, on conv
+layers before pooling: at r = 2.1 expand keeps 0.79 and reduce 0.18; at r = 6.4 the two
+about tie; from r = 7.4 reduce wins (0.95 against expand's 0.23 at r = 7.4). The crossover
+lies somewhere in between, so `hk.plan` flags the layers whose `r` falls in `CLOSE_CALL`.
+With several output positions the form is expand regardless: a SegFormer head's projection
+upsampled to the labels has `r` 2.4, and reduce 0.20 against expand's 0.93.
 """
+
+CLOSE_CALL = (2.0, 8.0)
+"""The range of `r`, ends included, where expand and reduce are close and `hk.plan` flags
+a layer whose form `form="auto"` picked."""
 
 REDUCE_CANCEL_RATIO = 0.1
 """With `form="reduce"` given, `kfac` warns for a layer whose coherence `r` is below this on
@@ -58,6 +65,12 @@ def form_for(r: float | None, p: int) -> Literal["expand", "reduce"] | None:
         return None
 
     return "reduce" if r > REDUCE_COHERENCE else "expand"
+
+
+def close_call(r: float | None, p: int) -> bool:
+    """Whether `form="auto"` picks between close forms: one output position, `r` in range."""
+
+    return p == 1 and r is not None and CLOSE_CALL[0] <= r <= CLOSE_CALL[1]
 
 
 def ratio(summed: Tensor, squares: Tensor) -> float:

@@ -192,6 +192,80 @@ def test_constants():
     assert dict(hk.MC_SAMPLES) == {"kfac": 4, "diagonal": 32, "estimate": 32}
 
 
+def test_reduce_threshold():
+    # Measured on conv layers before a global pool: at r = 2.1 expand keeps 0.79 of the exact
+    # GGN block's trace and reduce 0.18; at r = 6.4 they tie; from r = 7.4 reduce wins.
+    from hessiankit._form import CLOSE_CALL, form_for
+
+    assert hk.REDUCE_COHERENCE == 4.0
+    assert CLOSE_CALL == (2.0, 8.0)
+    assert form_for(3.0, 1) == "expand"
+    assert form_for(4.5, 1) == "reduce"
+    assert form_for(4.5, 3) == "expand"
+
+
+def pooled_conv(hw: int):
+    # A convolution before a global average pool on hw x hw inputs: its estimated r grows
+    # with the pixels pooled, 2.44 at hw = 2 and 5.59 at hw = 3 (seed 0).
+    torch.manual_seed(0)
+    model = nn.Sequential(
+        nn.Conv2d(3, 8, 3, padding=1),
+        nn.ReLU(),
+        nn.AdaptiveAvgPool2d(1),
+        nn.Flatten(),
+        nn.Linear(8, 10),
+    ).to(torch.float64)
+    batch = (torch.randn(4, 3, hw, hw, dtype=torch.float64), torch.randint(0, 10, (4,)))
+
+    return model.eval(), batch
+
+
+@pytest.mark.parametrize(
+    ("hw", "form", "other"), [(2, "expand", "reduce"), (3, "reduce", "expand")]
+)
+def test_plan_flags_a_close_call(hw, form, other):
+    model, batch = pooled_conv(hw)
+    p = hk.plan(model, batch, hk.Categorical())
+    conv, head = p.layers["0"], p.layers["4"]
+
+    assert 2 <= conv.coherence <= 8
+    assert (conv.form, conv.close_call) == (form, True)
+    assert (head.coherence, head.close_call) == (1.0, False)
+
+    lines = str(p).splitlines()
+    row = next(line for line in lines if line.split()[:2] == ["0", "Conv2d"])
+
+    assert f"{form}*" in row.split()
+
+    close = [line for line in lines if "close" in line]
+
+    assert len(close) == 1
+    assert f"0 (r = {conv.coherence:.2f}" in close[0]
+    assert "expand and reduce" in close[0]
+    assert f'form="{other}"' in close[0]
+    assert not any("*" in line for line in lines if line.split()[:1] == ["4"])
+
+
+@pytest.mark.parametrize("name", ["pooled_cnn", "mlp", "segmentation", "lm"])
+def test_plan_flags_no_clear_call(name):
+    # pooled_cnn: r 16 and 42 on its convolutions, 1 on its head; mlp: r 1; segmentation
+    # and lm: several output positions, so expand whatever r.
+    p = plan_of(name)
+
+    assert not any(i.close_call for i in p.layers.values())
+    assert "close" not in str(p)
+    assert "*" not in str(p)
+
+
+@pytest.mark.parametrize("form", ["expand", "reduce"])
+def test_plan_flags_no_given_form(form):
+    model, batch = pooled_conv(3)
+    p = hk.plan(model, batch, hk.Categorical(), form=form)
+
+    assert not any(i.close_call for i in p.layers.values())
+    assert "close" not in str(p)
+
+
 def test_layer_info_and_memory():
     p = plan_of("mlp")
 

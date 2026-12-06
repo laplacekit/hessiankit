@@ -56,11 +56,13 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   pixels), `form="auto"` (the default) takes expand on every layer. With
   one, it computes both forms on the first batch and keeps reduce where the
   output gradients' coherence `r` (the trace of reduce's `G` over expand's)
-  is above `hk.REDUCE_COHERENCE` (2): positions pooled into the output, where
+  is above `hk.REDUCE_COHERENCE` (4): positions pooled into the output, where
   expand's `G` is up to `T` times too small. Elsewhere it keeps expand: a
   last-token head, a reward pair `r(a) - r(b)`, and attention keys, whose
   gradients sum to zero over the positions. `result.kron[name]` records
-  `form` and `coherence`. `A` counts only the positions with a nonzero output
+  `form` and `coherence`. Between `r` = 2 and 8 the two forms are close;
+  `hk.plan` marks those layers with `*` and names the `form=` that picks the
+  other. `A` counts only the positions with a nonzero output
   gradient, so a last-token head gets its last token's `A`.
 - **Overrides:** `layers=`, `fisher=` (`"exact"`, `"mc"`, `"empirical"`),
   `mc_samples=`, `form=` (`"expand"` or `"reduce"` for every layer; a given

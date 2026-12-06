@@ -63,6 +63,7 @@ print(hk.plan(model, batches[0], likelihood, **options))
 # The layers are the `nn.Linear` inside each adapter and the head that peft trains; the frozen BERT weights aren't trainable, so they aren't listed at all.
 # The adapters see 12 tokens per sequence while the output has one position, so KFAC picks its form per adapter by `r`.
 # The value adapters get reduce: attention averages the values, so their tokens add up in the output.
+# Their `r` of about 7 is close to where the two forms cross over, so `plan` marks them with `*` and says which `form=` would pick the other.
 # The query adapters get expand, since their tokens' gradients don't add up ($r \approx 1$). In the last layer only the `[CLS]` token's query reaches the head, so its $A$ counts that token alone.
 # Three classes keep the Fisher exact.
 #

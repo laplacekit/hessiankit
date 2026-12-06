@@ -544,7 +544,8 @@ def test_segformer_head_takes_expand_on_every_layer():
     assert len(auto.kron) == 4
     assert set(forms_of(auto).values()) == {"expand"}
     assert {i.form for i in plan.layers.values()} == {"expand"}
-    assert max(k.coherence for k in auto.kron.values()) > hk.REDUCE_COHERENCE
+    # r above 2, the lower end of the plan's close calls.
+    assert max(k.coherence for k in auto.kron.values()) > 2
 
 
 def test_last_token_head_takes_expand_with_the_last_tokens_a():

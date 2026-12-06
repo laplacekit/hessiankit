@@ -672,7 +672,7 @@ def plan(
           1.weight  no rule for LayerNorm
           1.bias    no rule for LayerNorm
         fisher: exact (3 backward passes per batch, at most EXACT_MAX_PASSES = 64)
-        form: auto (one output position: reduce where r > REDUCE_COHERENCE = 2.0, else expand)
+        form: auto (one output position: reduce where r > REDUCE_COHERENCE = 4.0, else expand)
         r: estimated from one backward pass (T when positions pool, 0 when they cancel)
         backward passes per batch: 3
         memory: 1.4 KiB in float64

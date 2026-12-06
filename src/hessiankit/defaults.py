@@ -36,7 +36,15 @@ import torch
 from torch import Tensor, nn
 
 from hessiankit._capture import resolve
-from hessiankit._form import AUTO_REASON, SEVERAL_REASON, Coherence, form_for, ratio
+from hessiankit._form import (
+    AUTO_REASON,
+    CLOSE_CALL,
+    SEVERAL_REASON,
+    Coherence,
+    close_call,
+    form_for,
+    ratio,
+)
 from hessiankit._layers import Call, check_names, choose, probe
 from hessiankit.compute import Masks, _run, check_reductions
 from hessiankit.errors import CaptureError, ConfigurationError, FactorError
@@ -70,6 +78,21 @@ FisherOption = Literal["auto", "exact", "mc", "empirical"]
 
 FormOption = Literal["auto", "expand", "reduce"]
 """The front door's `form`: `"auto"` picks expand or reduce per layer by its coherence."""
+
+
+def _close_call_line(close: Mapping[str, "LayerInfo"]) -> str:
+    """The plan's line under the table for the layers marked as close calls."""
+
+    low, high = (f"{v:g}" for v in CLOSE_CALL)
+    layers = ", ".join(f"{n} (r = {i.coherence:.2f})" for n, i in close.items())
+    other = sorted({"reduce" if i.form == "expand" else "expand" for i in close.values()})
+    override = " or ".join(f'form="{f}"' for f in other)
+    there = "there" if len(close) > 1 else "here"
+
+    return (
+        f"* {layers}: expand and reduce are close {there} ({low} <= r <= {high}); "
+        f"{override} picks the other, for every layer"
+    )
 
 
 def _one_of(name: str, value: object, options: Any) -> None:
@@ -109,6 +132,9 @@ class LayerInfo:
             the diagonal. `kfac` decides on the first batch's exact `r`, which can differ
             from this estimate near `REDUCE_COHERENCE`.
         groups: `G`, KFAC's pairs of factors: a grouped convolution's `groups`, else 1.
+        close_call: Whether `form="auto"` picked this layer's form with one output position
+            and `r` in `[2, 8]`, where expand and reduce are close. `str(plan)` marks the
+            layer and names the `form` that picks the other.
     """
 
     type: str
@@ -120,6 +146,7 @@ class LayerInfo:
     coherence: float | None = None
     form: Literal["expand", "reduce"] | None = None
     groups: int = 1
+    close_call: bool = False
 
 
 @dataclass(frozen=True)
@@ -209,7 +236,8 @@ class Plan:
             if kfac:
                 r = "-" if info.coherence is None else f"{info.coherence:.2f}"
                 times = f" x{info.groups}" if info.groups > 1 else ""
-                row += [f"{info.a}{times}", f"{info.g}{times}", r, info.form or "-"]
+                mark = "*" if info.close_call else ""
+                row += [f"{info.a}{times}", f"{info.g}{times}", r, f"{info.form or '-'}{mark}"]
 
             rows.append(row + [info.mask])
 
@@ -221,6 +249,11 @@ class Plan:
 
         if not self.layers:
             lines.append("(no layer)")
+
+        close = {n: i for n, i in self.layers.items() if i.close_call}
+
+        if close:
+            lines.append(_close_call_line(close))
 
         if self.uncovered:
             lines.append("uncovered (trainable, not computed):")
@@ -526,7 +559,8 @@ def make_plan(
 
         for name, info in infos.items():
             implied = form if form != "auto" else form_for(r.get(name), p)
-            infos[name] = replace(info, coherence=r.get(name), form=implied)
+            close = form == "auto" and close_call(r.get(name), p)
+            infos[name] = replace(info, coherence=r.get(name), form=implied, close_call=close)
 
     memory: int | None = None
     memory_note: str | None = None
