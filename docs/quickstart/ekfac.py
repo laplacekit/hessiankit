@@ -5,8 +5,15 @@
 # ---
 #
 # KFAC's eigenvalues are products $\lambda^G_i \lambda^A_j$, which is all a Kronecker product can give.
-# EKFAC ([George et al., 2018](https://arxiv.org/abs/1806.03884)) keeps KFAC's eigenbases and replaces those products by the diagonal of the GGN in that basis.
-# That takes a second pass over the data, and `hk.ekfac` runs both, here on the token model of the [KFAC](kfac.py) page:
+# EKFAC ([George et al., 2018](https://arxiv.org/abs/1806.03884)) keeps KFAC's eigenbases, $Q = Q_G \otimes Q_A$, and replaces those products by the diagonal of the GGN block $B$ in that basis:
+#
+# $$
+# \frac{B}{W} \approx Q \operatorname{diag}\Big(\frac{\lambda^*}{W}\Big) Q^\top , \qquad
+# \lambda^* = \operatorname{diag}(Q^\top B Q) ,
+# $$
+#
+# with $B$ summed over the data and $W$ the number of examples.
+# That takes a second pass over the data, and `hk.ekfac` runs both, here on the small classifier the factorization pages share (4 inputs, 8 hidden units, 3 classes, trained on 64 points):
 
 # %%
 import torch
@@ -15,15 +22,20 @@ from torch import nn
 import hessiankit as hk
 
 torch.manual_seed(0)
-model = (
-    nn.Sequential(nn.Linear(8, 16), nn.Tanh(), nn.Linear(16, 5)).double().eval()
-)
-batches = [
-    (torch.randn(32, 12, 8, dtype=torch.float64), torch.randint(0, 5, (32, 12)))
-    for _ in range(4)
-]
+inputs = torch.randn(64, 4, dtype=torch.float64)
+labels = inputs[:, :3].argmax(1)  # the largest of the first three inputs
+mlp = nn.Sequential(nn.Linear(4, 8), nn.Tanh(), nn.Linear(8, 3)).double()
 
-both = hk.ekfac(model, batches, hk.Categorical())
+opt = torch.optim.Adam(mlp.parameters(), lr=0.05)
+for _ in range(100):
+    opt.zero_grad()
+    nn.functional.cross_entropy(mlp(inputs), labels).backward()
+    opt.step()
+
+mlp.eval()
+data = [(inputs, labels)]
+
+both = hk.ekfac(mlp, data, hk.Categorical())
 
 e, k = both.ekfac["2"], both.kron["2"]
 print(e.qa.shape, e.qg.shape, e.scale.shape)
@@ -36,9 +48,72 @@ print(e.qa.shape, e.qg.shape, e.scale.shape)
 # The sum of KFAC's eigenvalues doesn't:
 
 # %%
-exact = hk.diagonal(model, batches, hk.Categorical()).diagonal["2"].flat().sum()
-print(f"exact {exact:.2f}, EKFAC {e.scale.sum():.2f}")
+trace = hk.diagonal(mlp, data, hk.Categorical()).diagonal["2"].flat().sum()
+print(f"exact {trace:.2f}, EKFAC {e.scale.sum():.2f}")
 print(f"KFAC {k.g.trace() * k.a.trace() / k.total_weight:.2f}")
+
+# %% [markdown]
+# Against the exact block of the layer, from `hk.dense` ([Dense blocks](dense.py)), EKFAC's error is smaller than KFAC's:
+
+# %%
+exact = hk.dense(mlp, data, hk.Categorical(), layers=["2"]).dense["2"].matrix
+kfac = torch.kron(k.g, k.a) / k.total_weight
+q = torch.kron(e.qg, e.qa)
+ekfac = q @ torch.diag(e.scale.flatten()) @ q.T
+
+
+def error(approx):
+    return torch.linalg.norm(approx - exact) / torch.linalg.norm(exact)
+
+
+print(f"KFAC {error(kfac):.2f}, EKFAC {error(ekfac):.2f}")
+
+# %%
+#| code-fold: true
+#| code-summary: "The plotting code"
+#| fig-cap: "EKFAC keeps KFAC's basis and so its pattern, but its trace is the exact 6.05 instead of KFAC's 8.00, and its entries are closer to the exact ones."
+import matplotlib.pyplot as plt
+from matplotlib.colors import LinearSegmentedColormap
+
+grey = "#888888"  # reads on the light and on the dark theme
+plt.rcParams.update({
+    "figure.facecolor": "none",
+    "text.color": grey,
+    "axes.edgecolor": grey,
+    "axes.labelcolor": grey,
+    "xtick.color": grey,
+    "ytick.color": grey,
+})  # fmt: skip
+signed = LinearSegmentedColormap.from_list(
+    "signed", ["#C2410C", "#F3F4F6", "#0F766E"]
+)
+
+
+def heatmaps(panels):
+    """Matrices side by side, on one colour scale centred at 0."""
+
+    vmax = max(m.abs().max().item() for m in panels.values())
+    widths = [1] * len(panels) + [0.05]
+    fig, axes = plt.subplots(
+        1, len(panels) + 1, figsize=(7, 2.5), width_ratios=widths
+    )
+
+    for ax, (title, m) in zip(axes, panels.items(), strict=False):
+        image = ax.imshow(m, cmap=signed, vmin=-vmax, vmax=vmax)
+        ax.set_title(title, fontsize=10)
+        ax.set_xticks([])
+        ax.set_yticks([])
+
+    fig.colorbar(image, cax=axes[-1])
+    fig.tight_layout()
+    plt.show()
+
+
+heatmaps({
+    "exact GGN block": exact,
+    f"KFAC (error {error(kfac):.2f})": kfac,
+    f"EKFAC (error {error(ekfac):.2f})": ekfac,
+})  # fmt: skip
 
 # %% [markdown]
 # The second pass needs the same output Hessian as the first: the same Fisher and, with Monte Carlo, the same number of samples and the same sampled labels.
@@ -56,7 +131,6 @@ n_data = e.total_weight
 precision = n_data * e.scale / e.total_weight + tau  # [D_out, D_in + 1]
 variance = (e.qg**2) @ precision.reciprocal() @ (e.qa**2).T
 
-q = torch.kron(e.qg, e.qa)
 dense = q @ torch.diag(precision.flatten()) @ q.T
 print(torch.allclose(variance.flatten(), torch.linalg.inv(dense).diagonal()))
 

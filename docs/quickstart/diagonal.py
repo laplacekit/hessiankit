@@ -4,8 +4,20 @@
 # jupyter: python3
 # ---
 #
-# The diagonal of the GGN keeps one entry per parameter, shaped like the weight and the bias.
-# `hk.diagonal` gives it, here for a token model that maps `[N, T, D]` to logits `[N, T, C]`:
+# For the parameters of a layer, the GGN of the loss summed over the data is
+#
+# $$
+# B = \sum_n J_n^\top H_n J_n ,
+# $$
+#
+# with $J_n$ the Jacobian of example $n$'s output in the parameters and $H_n$ the Hessian of the loss in that output.
+# The diagonal approximation keeps one entry per parameter and sets the rest to zero:
+#
+# $$
+# B \approx \operatorname{diag}(B_{11}, \ldots, B_{PP}) .
+# $$
+#
+# `hk.diagonal` gives these entries, shaped like the weight and the bias, here for a token model that maps `[N, T, D]` to logits `[N, T, C]`:
 
 # %%
 import torch
@@ -24,6 +36,85 @@ diag = hk.diagonal(model, [(x, y)], hk.Categorical())
 print(diag.diagonal["2"].weight.shape, diag.diagonal["2"].total_weight)
 
 # %% [markdown]
+# ## How close it is
+#
+# Every factorization page compares its approximation with the exact GGN block on the same small classifier: 4 inputs, 8 hidden units and 3 classes, trained on 64 points.
+# Its last layer has $3 \times (8 + 1) = 27$ parameters, and `hk.dense` gives its whole $27 \times 27$ block ([Dense blocks](dense.py)).
+
+# %%
+torch.manual_seed(0)
+inputs = torch.randn(64, 4, dtype=torch.float64)
+labels = inputs[:, :3].argmax(1)  # the largest of the first three inputs
+mlp = nn.Sequential(nn.Linear(4, 8), nn.Tanh(), nn.Linear(8, 3)).double()
+
+opt = torch.optim.Adam(mlp.parameters(), lr=0.05)
+for _ in range(100):
+    opt.zero_grad()
+    nn.functional.cross_entropy(mlp(inputs), labels).backward()
+    opt.step()
+
+mlp.eval()
+data = [(inputs, labels)]
+
+exact = hk.dense(mlp, data, hk.Categorical(), layers=["2"]).dense["2"].matrix
+layer = hk.diagonal(mlp, data, hk.Categorical(), layers=["2"]).diagonal["2"]
+approx = torch.diag(torch.cat([layer.weight, layer.bias[:, None]], 1).flatten())
+
+error = torch.linalg.norm(approx - exact) / torch.linalg.norm(exact)
+print(f"relative error {error:.2f}")
+
+# %%
+#| code-fold: true
+#| code-summary: "The plotting code"
+#| fig-cap: "The diagonal is exact on the diagonal, but the entries off it are nearly as large, so it misses most of the block."
+import matplotlib.pyplot as plt
+from matplotlib.colors import LinearSegmentedColormap
+
+grey = "#888888"  # reads on the light and on the dark theme
+plt.rcParams.update({
+    "figure.facecolor": "none",
+    "text.color": grey,
+    "axes.edgecolor": grey,
+    "axes.labelcolor": grey,
+    "xtick.color": grey,
+    "ytick.color": grey,
+})  # fmt: skip
+signed = LinearSegmentedColormap.from_list(
+    "signed", ["#C2410C", "#F3F4F6", "#0F766E"]
+)
+
+
+def heatmaps(panels):
+    """Matrices side by side, on one colour scale centred at 0."""
+
+    vmax = max(m.abs().max().item() for m in panels.values())
+    widths = [1] * len(panels) + [0.05]
+    fig, axes = plt.subplots(
+        1, len(panels) + 1, figsize=(7, 2.5), width_ratios=widths
+    )
+
+    for ax, (title, m) in zip(axes, panels.items(), strict=False):
+        image = ax.imshow(m, cmap=signed, vmin=-vmax, vmax=vmax)
+        ax.set_title(title, fontsize=10)
+        ax.set_xticks([])
+        ax.set_yticks([])
+
+    fig.colorbar(image, cax=axes[-1])
+    fig.tight_layout()
+    plt.show()
+
+
+heatmaps({
+    "exact GGN block": exact,
+    f"diagonal (error {error:.2f})": approx,
+    "diagonal − exact": approx - exact,
+})  # fmt: skip
+
+# %% [markdown]
+# The parameters are in the order of the gradient matrix `[D_out, D_in + 1]`, row by row: the 8 weights and the bias of the first output unit, then of the second and the third.
+#
+# ## Calling `compute`
+#
 # Underneath, `hk.diagonal` runs `hk.compute` with `diagonal=True` on each batch ([Calling `hk.compute`](by_hand.py) starts there).
 # Here we call `compute` ourselves, on a model with several positions per example, a likelihood with an indefinite Hessian, and a model that doesn't return a plain tensor.
 #

@@ -4,8 +4,17 @@
 # jupyter: python3
 # ---
 #
-# KFAC approximates the GGN block of each layer by a Kronecker product $G \otimes A$: $A$ from the layer's inputs and $G$ from the gradients at its output.
-# `hk.kfac` gives it, here for a token model that maps `[N, T, D]` to logits `[N, T, C]`:
+# KFAC approximates the GGN block $B$ of each layer, summed over the data, by a Kronecker product of two small matrices: $A$ from the layer's inputs and $G$ from the gradients at its output.
+# With one position per example, input $x_n$ (a 1 appended for the bias) and output gradient $d_{n,e}$ along output factor $e$ ([GGN](factors.py)),
+#
+# $$
+# \frac{B}{W} \approx \frac{G}{W} \otimes \frac{A}{W} , \qquad
+# A = \sum_n x_n x_n^\top , \qquad
+# G = \sum_n \sum_e d_{n,e}\, d_{n,e}^\top ,
+# $$
+#
+# with $W$ the number of examples.
+# `hk.kfac` gives them, here for a token model that maps `[N, T, D]` to logits `[N, T, C]`:
 
 # %%
 import torch
@@ -24,6 +33,85 @@ kron = hk.kfac(model, [(x, y)], hk.Categorical()).kron["2"]
 print(kron.a.shape, kron.g.shape, kron.total_weight)
 
 # %% [markdown]
+# ## How close it is
+#
+# We compare KFAC with the exact GGN block of the last layer of the small classifier the factorization pages share, 4 inputs, 8 hidden units and 3 classes, trained on 64 points.
+# The layer has $3 \times (8 + 1) = 27$ parameters, and `hk.dense` gives its whole block ([Dense blocks](dense.py)).
+
+# %%
+torch.manual_seed(0)
+inputs = torch.randn(64, 4, dtype=torch.float64)
+labels = inputs[:, :3].argmax(1)  # the largest of the first three inputs
+mlp = nn.Sequential(nn.Linear(4, 8), nn.Tanh(), nn.Linear(8, 3)).double()
+
+opt = torch.optim.Adam(mlp.parameters(), lr=0.05)
+for _ in range(100):
+    opt.zero_grad()
+    nn.functional.cross_entropy(mlp(inputs), labels).backward()
+    opt.step()
+
+mlp.eval()
+data = [(inputs, labels)]
+
+exact = hk.dense(mlp, data, hk.Categorical(), layers=["2"]).dense["2"].matrix
+k = hk.kfac(mlp, data, hk.Categorical(), layers=["2"]).kron["2"]
+approx = torch.kron(k.g, k.a) / k.total_weight  # [27, 27]
+
+error = torch.linalg.norm(approx - exact) / torch.linalg.norm(exact)
+print(f"relative error {error:.2f}")
+
+# %%
+#| code-fold: true
+#| code-summary: "The plotting code"
+#| fig-cap: "KFAC repeats the layer's $A$ in every tile, positive on the diagonal tiles and negative off them, as in the exact block; within the tiles, the patterns differ."
+import matplotlib.pyplot as plt
+from matplotlib.colors import LinearSegmentedColormap
+
+grey = "#888888"  # reads on the light and on the dark theme
+plt.rcParams.update({
+    "figure.facecolor": "none",
+    "text.color": grey,
+    "axes.edgecolor": grey,
+    "axes.labelcolor": grey,
+    "xtick.color": grey,
+    "ytick.color": grey,
+})  # fmt: skip
+signed = LinearSegmentedColormap.from_list(
+    "signed", ["#C2410C", "#F3F4F6", "#0F766E"]
+)
+
+
+def heatmaps(panels):
+    """Matrices side by side, on one colour scale centred at 0."""
+
+    vmax = max(m.abs().max().item() for m in panels.values())
+    widths = [1] * len(panels) + [0.05]
+    fig, axes = plt.subplots(
+        1, len(panels) + 1, figsize=(7, 2.5), width_ratios=widths
+    )
+
+    for ax, (title, m) in zip(axes, panels.items(), strict=False):
+        image = ax.imshow(m, cmap=signed, vmin=-vmax, vmax=vmax)
+        ax.set_title(title, fontsize=10)
+        ax.set_xticks([])
+        ax.set_yticks([])
+
+    fig.colorbar(image, cax=axes[-1])
+    fig.tight_layout()
+    plt.show()
+
+
+heatmaps({
+    "exact GGN block": exact,
+    f"KFAC (error {error:.2f})": approx,
+    "KFAC − exact": approx - exact,
+})  # fmt: skip
+
+# %% [markdown]
+# The parameters are in the order of the gradient matrix `[D_out, D_in + 1]`, row by row, so KFAC's block is a $3 \times 3$ grid of $9 \times 9$ tiles, each the layer's $A$ times one entry of $G$.
+#
+# ## Calling `compute`
+#
 # Underneath, `hk.kfac` runs `hk.compute` on each batch, after choosing the layers, exact or Monte Carlo factors, and the form (expand or reduce, below) on the first batch ([Calling `hk.compute`](by_hand.py) starts there).
 # Here we call `compute` ourselves and ask for KFAC with `kfac=`:
 
