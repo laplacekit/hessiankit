@@ -4,13 +4,8 @@
 # jupyter: python3
 # ---
 #
-# The [By hand](by_hand.py) page had one output per example.
-# Here we take a model with several positions per example, a likelihood with an indefinite Hessian, and a model that doesn't return a plain tensor.
-#
-# ## Several positions
-#
-# A token model maps `[N, T, D]` to logits `[N, T, C]`.
-# Every token has its own logits, so `categorical` with `grouping="full"` gives $T \times C$ factors per example.
+# The diagonal of the GGN keeps one entry per parameter, shaped like the weight and the bias.
+# `hk.diagonal` gives it, here for a token model that maps `[N, T, D]` to logits `[N, T, C]`:
 
 # %%
 import torch
@@ -23,8 +18,21 @@ model = (
     nn.Sequential(nn.Linear(8, 16), nn.Tanh(), nn.Linear(16, 5)).double().eval()
 )
 x = torch.randn(64, 12, 8, dtype=torch.float64)  # [N, T, D]
+y = torch.randint(0, 5, (64, 12))  # [N, T]
+
+diag = hk.diagonal(model, [(x, y)], hk.Categorical())
+print(diag.diagonal["2"].weight.shape, diag.diagonal["2"].total_weight)
+
+# %% [markdown]
+# Underneath, `hk.diagonal` runs `hk.compute` with `diagonal=True` on each batch ([By hand](by_hand.py) starts there).
+# Here we call `compute` ourselves, on a model with several positions per example, a likelihood with an indefinite Hessian, and a model that doesn't return a plain tensor.
+#
+# ## Several positions
+#
+# Every token has its own logits, so `categorical` with `grouping="full"` gives $T \times C$ factors per example.
 
 
+# %%
 def factors(f):
     return hk.categorical(f, kind="exact")
 
@@ -33,6 +41,7 @@ print(factors(model(x)).num)  # T * C = 12 * 5
 
 result = hk.compute(model, None, x, factors, layers=["0", "2"], diagonal=True)
 print(result.diagonal["0"].weight.shape)
+print(torch.allclose(result.diagonal["0"].weight, diag.diagonal["0"].weight))
 
 # %% [markdown]
 # With several positions, a weight's gradient for one example is a sum over its positions, and that sum has to be squared as a whole.

@@ -261,3 +261,48 @@ def test_llms_txt_reference_descriptions():
 
     missing = [p for p in pages if not module.reference_description(p)]
     assert missing == []
+
+
+def support_table(path: pathlib.Path) -> list[str]:
+    lines = path.read_text().splitlines()
+    start = next(i for i, line in enumerate(lines) if line.startswith("| Hessian type |"))
+    end = next(i for i in range(start, len(lines)) if not lines[i].startswith("|"))
+
+    return lines[start:end]
+
+
+def test_readme_and_home_have_the_same_per_layer_table():
+    table = support_table(ROOT / "README.md")
+
+    assert table == support_table(DOCS / "index.qmd")
+    assert table[0].split("|")[2:-1] == [
+        " Diagonal ",
+        " KFAC ",
+        " EKFAC ",
+        " Dense block ",
+        " Low-rank ",
+    ]
+
+    for path in (ROOT / "README.md", DOCS / "index.qmd"):
+        assert "the blocks between layers are not computed" in path.read_text()
+
+
+@pytest.mark.parametrize(
+    "page,call",
+    [
+        ("diagonal.py", "hk.diagonal("),
+        ("kfac.py", "hk.kfac("),
+        ("ekfac.py", "hk.ekfac("),
+        ("dense.py", "hk.dense("),
+        ("low_rank.py", "hk.low_rank("),
+    ],
+)
+def test_factorization_pages_open_with_the_front_door(page, call):
+    text = (DOCS / "quickstart" / page).read_text()
+    cells = text.split("# %%")
+    first_code = next(c for c in cells[1:] if not c.startswith(" [markdown]"))
+    opener = cells[1]
+
+    assert call in first_code
+    assert "hk.compute(" not in first_code
+    assert "by_hand.py" not in opener

@@ -114,8 +114,9 @@ check_reduction(
 print("passed")
 
 # %% [markdown]
-# The laws alone would have passed both: they check only how states compose, and the order of the parameters doesn't change that.
-# The same goes for a reduction that ignores the signs, one that is off by a constant factor, one that adds a per-batch term on every output factor instead of once per batch, and one that uses the first group of a grouped convolution for all of them.
+# The check compares two sides and can't tell which one is wrong: here it was our reference.
+# The laws passed in both runs, since they check only how states compose, and the order of the parameters doesn't change that.
+# A reduction that ignores the signs also passes them, and so does one that is off by a constant factor, one that adds a per-batch term on every output factor instead of once per batch, or one that uses the first group of a grouped convolution for all of them.
 # Only the reference catches those, so we give `reference` whenever an exact answer exists.
 #
 # Now we run it over the data.

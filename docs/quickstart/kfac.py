@@ -5,7 +5,7 @@
 # ---
 #
 # KFAC approximates the GGN block of each layer by a Kronecker product $G \otimes A$: $A$ from the layer's inputs and $G$ from the gradients at its output.
-# We ask for it with `kfac=`, on a token model that maps `[N, T, D]` to logits `[N, T, C]`.
+# `hk.kfac` gives it, here for a token model that maps `[N, T, D]` to logits `[N, T, C]`:
 
 # %%
 import torch
@@ -18,8 +18,17 @@ model = (
     nn.Sequential(nn.Linear(8, 16), nn.Tanh(), nn.Linear(16, 5)).double().eval()
 )
 x = torch.randn(64, 12, 8, dtype=torch.float64)  # [N, T, D]
+y = torch.randint(0, 5, (64, 12))  # [N, T]
+
+kron = hk.kfac(model, [(x, y)], hk.Categorical()).kron["2"]
+print(kron.a.shape, kron.g.shape, kron.total_weight)
+
+# %% [markdown]
+# Underneath, `hk.kfac` runs `hk.compute` on each batch, after picking the layers, the Fisher and the form ([By hand](by_hand.py) starts there).
+# Here we call `compute` ourselves and ask for KFAC with `kfac=`:
 
 
+# %%
 def factors(f):
     return hk.categorical(f, kind="exact", grouping="columns")
 

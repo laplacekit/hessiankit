@@ -32,7 +32,7 @@ print(diag.weight.shape, diag.bias.shape, diag.total_weight)
 
 # %% [markdown]
 # `compute` runs the model once, with hooks on the layers we name (their paths in `model.named_modules()`).
-# `factors` gets the model's outputs and returns their output factors (see [Output factors](factors.py)).
+# `factors` gets the model's outputs and returns their output factors (see the [GGN](factors.py) page).
 # Passing `None` for the parameters uses the model's own; a dict of tensors overrides them.
 # The model is never changed, and its parameters don't need `requires_grad`.
 #

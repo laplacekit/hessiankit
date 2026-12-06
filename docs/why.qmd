@@ -39,7 +39,7 @@ That gives **hessiankit**'s design:
 
 1. Autograd carries the gradients between layers, and hooks capture them at the layers with parameters. Only those layers need code of their own (a [rule](quickstart/layers.py)).
 2. One capture, many reductions: the diagonal and the KFAC factors come from the same inputs and output gradients.
-3. Output factors go in, not losses (see [Output factors](quickstart/factors.py)). Masks and weights are arguments, not loss reductions.
+3. Output factors go in, not losses (see the [GGN](quickstart/factors.py) page). Masks and weights are arguments, not loss reductions.
 4. Per-batch sums, and no data loop.
 5. Public torch API only, and a short list of supported layers: the parameters of other layers go to `result.uncovered`, and naming such a layer in `layers=` raises an error.
 

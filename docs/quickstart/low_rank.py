@@ -64,7 +64,7 @@ for name, layer in everything.items():
 # ::: {.callout-note collapse="true" title="The math"}
 # Write the block of layer $\ell$, summed over the data, as $B_\ell = \sum_i \lambda_i u_i u_i^\top$.
 # From the dense block, the $\lambda_i$ and $u_i$ come from `torch.linalg.eigh`.
-# From EKFAC, $B_\ell = Q \operatorname{diag}(\lambda^*) Q^\top$ with $Q = Q_G \otimes Q_A$, so the eigenvalues are the entries of `scale` and the eigenvector of entry $(i, j)$ is $q^G_i \otimes q^A_j$.
+# From EKFAC, the block is EKFAC's $Q \operatorname{diag}(\lambda^*) Q^\top$ with $Q = Q_G \otimes Q_A$, so the eigenvalues are the entries of `scale` and the eigenvector of entry $(i, j)$ is $q^G_i \otimes q^A_j$.
 # `hk.low_rank` keeps the $k$ largest $|\lambda_i|$ of all layers together, $B_\ell \approx U_\ell \operatorname{diag}(\lambda_\ell) U_\ell^\top$.
 # With $N$ data points, total weight $W$ and a prior $\mathcal{N}(0, \tau^{-1} I)$, the posterior precision of the layer is $U \operatorname{diag}(N \lambda / W) U^\top + \tau I$.
 # Its inverse needs no $P \times P$ solve:

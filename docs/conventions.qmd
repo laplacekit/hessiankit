@@ -370,6 +370,7 @@ Refused with an error that says what to pass instead:
 - A parameter that is also used outside its layer's call (`FunctionalReuseError`): the layer's formulas would miss that use.
 - Negative signs in KFAC, and so in `hk.ekfac`, whose first pass is KFAC (`FactorError`): KFAC needs a GGN or a Fisher.
 - Dense blocks of more than `hk.DENSE_MAX_ENTRIES` entries in all, in `hk.dense` (`ConfigurationError`), before any data.
+- A block with NaN or inf given to `hk.low_rank` (`FactorError`): it would rank first and take the other layers' pairs.
 - Targets out of range for the likelihood, also with the exact Fisher (`FactorError`): a void label such as 255 or -100 needs `ignore_index=`.
 - A Fisher the likelihood can't give, such as `fisher="mc"` with `hk.FromHessian` or `hk.FromLoss`, or `"empirical"` without targets (`FactorError`).
 - Results computed with different choices, added with `+` (`FactorError`).

@@ -61,19 +61,19 @@ Call `model.eval()` first: in training mode, batch norm couples the examples and
 
 Rows are Hessian types, columns factorizations:
 
-| Hessian type | Diagonal | KFAC | EKFAC | Dense block | Low-rank | Whole network (small models) |
-|---|---|---|---|---|---|---|
-| GGN, `fisher="exact"` | `hk.diagonal` | `hk.kfac` | `hk.ekfac` | `hk.dense` | `hk.low_rank` | `testing.dense_ggn` |
-| Fisher by Monte Carlo, `fisher="mc"` | `hk.diagonal` | `hk.kfac` | `hk.ekfac` | `hk.dense` | `hk.low_rank` | `testing.dense_ggn` |
-| Empirical Fisher, `fisher="empirical"` | `hk.diagonal` | `hk.kfac` | `hk.ekfac` | `hk.dense` | `hk.low_rank` | `testing.dense_ggn` |
-| GGN of any loss, `hk.FromLoss`, `hk.FromHessian` | `hk.diagonal` | `hk.kfac` | `hk.ekfac` | `hk.dense` | `hk.low_rank` | `testing.dense_ggn` |
-| Signed GGN, a loss that isn't convex | `hk.diagonal` | refused | refused | `hk.dense` | `hk.low_rank` of `hk.dense` | `testing.dense_ggn` |
-| Full Hessian, with the network's second derivatives | not supported | not supported | not supported | not supported | not supported | not supported: `torch.func.hessian` |
+| Hessian type | Diagonal | KFAC | EKFAC | Dense block | Low-rank |
+|---|---|---|---|---|---|
+| GGN, `fisher="exact"` | `hk.diagonal` | `hk.kfac` | `hk.ekfac` | `hk.dense` | `hk.low_rank` |
+| Fisher by Monte Carlo, `fisher="mc"` | `hk.diagonal` | `hk.kfac` | `hk.ekfac` | `hk.dense` | `hk.low_rank` |
+| Empirical Fisher, `fisher="empirical"` | `hk.diagonal` | `hk.kfac` | `hk.ekfac` | `hk.dense` | `hk.low_rank` |
+| GGN of any loss, `hk.FromLoss`, `hk.FromHessian` | `hk.diagonal` | `hk.kfac` | `hk.ekfac` | `hk.dense` | `hk.low_rank` |
+| Signed GGN, a loss that isn't convex | `hk.diagonal` | refused | refused | `hk.dense` | `hk.low_rank` of `hk.dense` |
+| Full Hessian, with the network's second derivatives (`torch.func.hessian` on small models) | not supported | not supported | not supported | not supported | not supported |
 
-Each `hk` call takes `model, batches, likelihood` and the row's `fisher=`; `hk.low_rank(result, k)` takes the `ekfac` or `dense` blocks of a result.
+Each `hk` call takes `model, batches, likelihood` and the row's `fisher=` (`"exact"` where the row names none); `hk.low_rank(result, k)` takes the `ekfac` or `dense` blocks of a result.
 `hk.FromHessian` gives only the GGN, and `hk.FromLoss` the GGN and the empirical Fisher.
 KFAC refuses signed factors, and so does `hk.ekfac`, whose first pass is KFAC.
-`testing.dense_ggn` gives each layer's block from `torch.func`, not the blocks between layers.
+Every factorization is per layer: the blocks between layers are not computed, and `hessiankit.testing.dense_ggn` gives each layer's block from `torch.func` as a reference on small models.
 KFAC comes in its expand and reduce forms. See the [Quickstart](https://hessiankit.laplacekit.org/quickstart/basics.html).
 
 - **Likelihoods:** `hk.Categorical`, `hk.Bernoulli` and `hk.Gaussian`. For any other loss, `hk.FromLoss` takes the loss of one example (a torch loss with `reduction="sum"` works), and `hk.FromHessian` takes its Hessian.

@@ -109,10 +109,11 @@ DESCRIPTIONS = {
     " from the GGN.",
     "quickstart/any_loss.py": "Any loss: `hk.from_dense`, `hk.FromLoss`,"
     " `hk.FromHessian`, and the signed GGN of a loss that isn't convex.",
-    "quickstart/diagonal.py": "The exact GGN diagonal by hand: several"
-    " positions, signed factors, models that return more than a tensor.",
-    "quickstart/kfac.py": "KFAC's factors, expand and reduce, a Kronecker"
-    " Laplace posterior, grouped convolutions.",
+    "quickstart/diagonal.py": "The GGN diagonal (`hk.diagonal`), then by"
+    " `hk.compute`: several positions, signed factors, models that return"
+    " more than a tensor.",
+    "quickstart/kfac.py": "KFAC (`hk.kfac`): its factors, expand and"
+    " reduce, a Kronecker Laplace posterior, grouped convolutions.",
     "quickstart/ekfac.py": "EKFAC (`hk.ekfac`): KFAC's eigenbases with the"
     " GGN's diagonal in them, two passes, its posterior.",
     "quickstart/dense.py": "Dense blocks (`hk.dense`): each layer's whole GGN"

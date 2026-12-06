@@ -71,7 +71,7 @@ print(variance.shape)
 # ## Memory
 #
 # A layer with $P$ parameters has a block of $P^2$ entries, which grows fast.
-# `hk.plan` with `method="dense"` prints the size of each block before we compute any:
+# `hk.plan` with `method="dense"` prints each layer's parameter count and the memory of the blocks before we compute any:
 
 # %%
 print(hk.plan(model, batches[0], likelihood, method="dense"))
