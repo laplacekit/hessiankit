@@ -142,7 +142,8 @@ def compute(
         a_positions: `"all"` counts every unmasked position in `A` and `T_n`, as Curvlinops
             does. `"support"` counts, per example, only the unmasked positions where the
             layer's output gradient is nonzero for at least one output factor: a head that
-            runs on every token of which one is kept gets the kept token's `A`. Neither
+            runs on every token of which one is kept gets the kept token's `A`. An example
+            with no such position keeps all its unmasked positions, as with `"all"`. Neither
             changes `G`, the diagonal or `total_weight`. The front door passes `"support"`.
             For `kfac=` only: given without it, it raises `ConfigurationError` (a KFAC in
             `reductions=` takes it as `hk.KFAC(a_positions=...)`). `None` takes `"all"`.

@@ -353,12 +353,13 @@ def kfac(
     the output, where expand's `G` is up to `T` times too small), else expand (one position
     reaching the output, or gradients that cancel, as for a pair `r(a) - r(b)` or attention
     keys). Both forms are computed on the first batch, so picking costs no extra backward
-    pass. Each
-    `LayerKron` records its `form` and `coherence`. `A` and `T_n` count only the positions
-    where the layer's output gradient is nonzero (`compute`'s `a_positions="support"`): a
-    head that runs on every token of which the last is kept gets the last token's `A`.
-    A grouped convolution gets one `A` and one `G` per group, stacked on a leading axis
-    (`LayerKron`).
+    pass. Each `LayerKron` records its `form` and `coherence`. `A` and `T_n` count only
+    the positions where the layer's output gradient is nonzero (`compute`'s
+    `a_positions="support"`): a head that runs on every token of which the last is kept
+    gets the last token's `A`. An example the output gradients don't reach at all (a head
+    it doesn't use) keeps all its positions in `A`, since it still counts in
+    `total_weight`. A grouped convolution gets one `A` and one `G` per group, stacked on a
+    leading axis (`LayerKron`).
 
     Void labels (the likelihood's `ignore_index`) zero the output factors at their
     positions, which then add nothing to `G` or the diagonal; they are also left out of a

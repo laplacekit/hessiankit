@@ -289,8 +289,11 @@ class KFAC:
         a_positions: `"all"` counts every counted position in `A` and `T_n`, as Curvlinops
             does. `"support"` counts only those where the layer's output gradient is nonzero
             for some output factor (`Capture.support` on the last factor): a head that runs
-            on every token of which one is kept gets the kept token's `A`. Neither changes
-            `G` or `total_weight`. The front door uses `"support"`.
+            on every token of which one is kept gets the kept token's `A`. An example with
+            no such position (a head it doesn't use, a ReLU layer with every unit off) keeps
+            all its counted positions, as with `"all"`, since it still counts in
+            `total_weight`. Neither changes `G` or `total_weight`. The front door uses
+            `"support"`.
         conv_groups: For a grouped convolution, `"separate"` gives each group its own
             factors, `A` `[G, D_in (+1), D_in (+1)]` and `G` `[G, D_out / G, D_out / G]`:
             the GGN approximated block-diagonally over the groups. The blocks between groups
@@ -385,7 +388,12 @@ class KFAC:
         m, t = c.count_mask, c.positions
 
         if self.a_positions == "support":
-            m = m * c.support.to(m.dtype)
+            reached = m * c.support.to(m.dtype)
+
+            # An example the output gradients never reach still counts in total_weight,
+            # so it keeps all its counted positions in A, as "all" has them.
+            none = (reached.sum(1) == 0).unsqueeze(1)
+            m = torch.where(none, m, reached)
             t = m.sum(1)
 
         x = c.x[..., :-1] if c.layer.has_bias else c.x

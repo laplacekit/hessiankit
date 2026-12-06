@@ -74,7 +74,7 @@ $$
 for the weight and bias as one matrix `[D_out, D_in + 1]`, flattened row by row.
 With one position per example, expand and reduce agree.
 
-The bias is the input that is always 1, so the last row and column of $A$ belong to it, and `a[-1, -1]` is $\sum_n w_n$ over the examples that have a position in $A$: $W$, unless the front door's support rule (below) leaves all positions of an example out.
+The bias is the input that is always 1, so the last row and column of $A$ belong to it, and `a[-1, -1]` is $\sum_n w_n$ over the examples that have a counted position: $W$.
 For the weight and the bias as separate blocks, as laplace-torch's `Kron` keeps them, take the weight's block as $(G / W) \otimes (A_{:-1,:-1} / W)$ and the bias's as $(G / W) \cdot A_{-1,-1} / W$, and drop the cross terms $A_{:-1,-1}$.
 
 ### The front door's form
@@ -93,6 +93,8 @@ Both forms are computed on the first batch, so the choice costs no extra backwar
 `form="expand"` or `form="reduce"` applies one form to every layer, and a given reduce warns for a layer with $r <$ `hk.REDUCE_CANCEL_RATIO` $= 0.1$.
 
 The front door's $A$ and $T_n$ also leave out the positions where $d_{n,t,e} = 0$ for every $e$: a head that runs on every token, of which only the last is kept, gets the last token's $A$.
+An example with $d_{n,t,e} = 0$ at every position, such as one routed to another head or one whose ReLU units are all off, keeps all its positions in $A$, since it still counts in $W$.
+Leaving it out would shrink $A / W$ by the fraction of examples the gradients reach.
 `compute` does the same with `a_positions="support"`; its default, `"all"`, counts every unmasked position, as Curvlinops does.
 $G$, the diagonal and $W$ don't change.
 
