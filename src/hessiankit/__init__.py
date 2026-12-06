@@ -1,13 +1,14 @@
 """Hessian approximations for PyTorch models.
 
-hessiankit computes the exact diagonal of the generalized Gauss-Newton (GGN) matrix and
-the Kronecker factors of KFAC, in its expand and reduce forms, for the layers of a model.
+hessiankit computes the exact diagonal of the generalized Gauss-Newton (GGN) matrix, the
+Kronecker factors of KFAC, in its expand and reduce forms, and EKFAC, for the layers of a
+model.
 It takes the model, a batch, and output factors of the loss Hessian, and returns per-batch
 sums together with the total weight of the examples that counted. Masks and per-example
 weights are supported. The model runs once through forward hooks; the gradients come from
 plain autograd.
 
-The front door is `kfac` and `diagonal`: the model, an iterable of batches and a likelihood
+The front door is `kfac`, `ekfac` and `diagonal`: the model, an iterable of batches and a likelihood
 (`Categorical`, `Bernoulli`, `Gaussian`, `FromHessian`), with the layers, the Fisher and the
 KFAC form picked from the likelihood and the output's shape. `plan` states those choices
 without computing. Underneath is `compute`, one batch with every choice made by hand; its
@@ -16,7 +17,7 @@ output factors come from `categorical`, `bernoulli`, `gaussian` or `from_dense`.
 Three seams take new code, each a protocol passed as an argument: a `LayerRule` for a layer
 type without a built-in rule, a `Likelihood` for another loss, and a `Reduction` for
 another approximation, which `compute(reductions=...)` and `estimate` run like the built-in
-`Diagonal` and `KFAC`. `hessiankit.testing` checks a reduction against the dense GGN.
+`Diagonal`, `KFAC` and `EKFAC`. `hessiankit.testing` checks a reduction against the dense GGN.
 """
 
 from importlib.metadata import version
@@ -44,9 +45,10 @@ from hessiankit.factors import (
     from_dense,
     gaussian,
 )
-from hessiankit.front import Batch, diagonal, estimate, kfac, plan
+from hessiankit.front import Batch, diagonal, ekfac, estimate, kfac, plan
 from hessiankit.likelihoods import Bernoulli, Categorical, FromHessian, Gaussian, Likelihood
 from hessiankit.reductions import (
+    EKFAC,
     KFAC,
     APositions,
     Capture,
@@ -57,7 +59,7 @@ from hessiankit.reductions import (
     Reduction,
     Requirements,
 )
-from hessiankit.results import LayerDiagonal, LayerKron, Result
+from hessiankit.results import LayerDiagonal, LayerEKFAC, LayerKron, Result
 from hessiankit.rules import DEFAULT_RULES, Conv2dRule, LayerRule, LinearRule
 
 __version__ = version("hessiankit")
@@ -76,6 +78,7 @@ __all__ = [
     "ConvGroups",
     "DEFAULT_RULES",
     "Diagonal",
+    "EKFAC",
     "EXACT_MAX_PASSES",
     "FactorError",
     "Fisher",
@@ -90,6 +93,7 @@ __all__ = [
     "Kind",
     "Layer",
     "LayerDiagonal",
+    "LayerEKFAC",
     "LayerInfo",
     "LayerKron",
     "LayerRule",
@@ -108,6 +112,7 @@ __all__ = [
     "categorical",
     "compute",
     "diagonal",
+    "ekfac",
     "estimate",
     "from_dense",
     "gaussian",

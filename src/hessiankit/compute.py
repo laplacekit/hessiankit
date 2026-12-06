@@ -20,6 +20,7 @@ from hessiankit.errors import (
 )
 from hessiankit.factors import OutputFactors
 from hessiankit.reductions import (
+    EKFAC,
     KFAC,
     APositions,
     Capture,
@@ -153,9 +154,9 @@ def compute(
             one group are the same either way. For `kfac=` only, as `a_positions`. `None`
             takes `"separate"`.
         reductions: Reductions by name, each run on every layer in the same pass. The name
-            `"diagonal"` takes an `hk.Diagonal` and `"kron"` an `hk.KFAC`, whose states go
-            to `Result.diagonal` and `Result.kron`; any other name's states go to
-            `Result.extra[name]`.
+            `"diagonal"` takes an `hk.Diagonal`, `"kron"` an `hk.KFAC` and `"ekfac"` an
+            `hk.EKFAC`, whose states go to `Result.diagonal`, `Result.kron` and
+            `Result.ekfac`; any other name's states go to `Result.extra[name]`.
 
     Returns:
         A `Result` with a `LayerDiagonal` (if `diagonal`) and a `LayerKron` (if `kfac`) for
@@ -179,7 +180,7 @@ def compute(
             `"reduce"`; a layer is listed twice; `params` has a name the module doesn't
             have; `chunk_bytes` is below 1; `a_positions` or `conv_groups` is given without
             `kfac=` or is not one of its values; a shorthand is also in `reductions`; or
-            `"diagonal"` or `"kron"` names a reduction of another type.
+            `"diagonal"`, `"kron"` or `"ekfac"` names a reduction of another type.
         ArgumentTypeError: `reductions` is not a mapping, or a value of it is not a
             `Reduction`.
     """
@@ -402,11 +403,12 @@ def _run(
                 for r, red in reductions.items():
                     states[r][name] = red.update(states[r][name], capture)
 
-    builtin = {"diagonal": states.pop("diagonal", {}), "kron": states.pop("kron", {})}
+    builtin = {name: states.pop(name, {}) for name in ("diagonal", "kron", "ekfac")}
 
     return Result(
         diagonal=builtin["diagonal"],
         kron=builtin["kron"],
+        ekfac=builtin["ekfac"],
         extra=states,
         reductions={r: reductions[r] for r in states},
     )
@@ -434,8 +436,8 @@ def _check_reductions(reductions: Mapping[str, Reduction]) -> None:
 
     Raises:
         ArgumentTypeError: `reductions` is not a mapping, or a value lacks part of the protocol.
-        ConfigurationError: Nothing is requested, or `"diagonal"` or `"kron"` names a reduction of
-            another type than `Diagonal` or `KFAC`.
+        ConfigurationError: Nothing is requested, or `"diagonal"`, `"kron"` or `"ekfac"` names
+            a reduction of another type than `Diagonal`, `KFAC` or `EKFAC`.
     """
 
     _check_mapping(reductions)
@@ -448,7 +450,7 @@ def _check_reductions(reductions: Mapping[str, Reduction]) -> None:
     for name, red in reductions.items():
         _check_reduction_type(red, f"reductions[{name!r}]")
 
-    for name, kind in (("diagonal", Diagonal), ("kron", KFAC)):
+    for name, kind in (("diagonal", Diagonal), ("kron", KFAC), ("ekfac", EKFAC)):
         if name in reductions and not isinstance(reductions[name], kind):
             raise ConfigurationError(
                 f"reductions[{name!r}] must be hk.{kind.__name__}(): Result.{name} holds its "

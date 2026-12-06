@@ -190,7 +190,7 @@ def test_constants():
     # KFAC: 4 draws per example reach a correlation of 0.99 with the exact "full" KFAC
     # diagonal on the diffusion stand-in, where 1 draw gives 0.87 on a bad seed. The
     # diagonal: 32 draws reach 0.95 on the segmentation and LM stand-ins, 8 give 0.83, 0.79.
-    assert dict(hk.MC_SAMPLES) == {"kfac": 4, "diagonal": 32, "estimate": 32}
+    assert dict(hk.MC_SAMPLES) == {"kfac": 4, "ekfac": 32, "diagonal": 32, "estimate": 32}
 
 
 def test_reduce_threshold():

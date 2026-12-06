@@ -55,18 +55,24 @@ from hessiankit.likelihoods import Likelihood
 from hessiankit.reductions import KFACType, Layer, Reduction
 from hessiankit.rules import LayerRule
 
-Method = Literal["kfac", "diagonal", "estimate"]
-"""What the front door computes: KFAC factors, the exact GGN diagonal, or the reductions
-given to `hk.estimate`."""
+Method = Literal["kfac", "ekfac", "diagonal", "estimate"]
+"""What the front door computes: KFAC factors, EKFAC (two passes), the exact GGN diagonal,
+or the reductions given to `hk.estimate`."""
+
+KFAC_METHODS = ("kfac", "ekfac")
+"""The methods that compute KFAC factors, with its form rule: EKFAC's first pass is KFAC."""
 
 EXACT_MAX_PASSES = 64
 """Exact factors when they take at most this many backward passes per batch, else MC."""
 
-MC_SAMPLES: Mapping[str, int] = MappingProxyType({"kfac": 4, "diagonal": 32, "estimate": 32})
+MC_SAMPLES: Mapping[str, int] = MappingProxyType(
+    {"kfac": 4, "ekfac": 32, "diagonal": 32, "estimate": 32}
+)
 """Monte Carlo samples per example by method, unless `mc_samples` is given.
 
 `hk.estimate` takes the diagonal's count: it can't know what a reduction needs, and a
-per-parameter quantity needs the most.
+per-parameter quantity needs the most. `hk.ekfac` takes it too, for both passes: its scale
+is a per-parameter quantity, the diagonal in another basis.
 
 Measured against the exact factors on small stand-ins (a conv denoiser, a segmentation
 net), over 5 seeds: KFAC's diagonal correlates 0.99 with the exact one at 4 samples, and
@@ -164,8 +170,8 @@ class Plan:
     `str(plan)` gives a short table.
 
     Attributes:
-        method: `"kfac"`, `"diagonal"`, or `"estimate"` for the reductions of
-            `hk.estimate` (`plan(reductions=...)`).
+        method: `"kfac"`, `"ekfac"` (KFAC's choices, for two passes), `"diagonal"`, or
+            `"estimate"` for the reductions of `hk.estimate` (`plan(reductions=...)`).
         layers: The layers, by path, in the model's order.
         uncovered: Trainable parameters no layer covers, by name, each with the reason.
         output_shape: The output's shape on the batch.
@@ -235,7 +241,7 @@ class Plan:
             f"{self.event_axes}, {p} position{'s' if p != 1 else ''} per example"
         ]
 
-        kfac = self.method == "kfac"
+        kfac = self.method in KFAC_METHODS
         header = ["layer", "type", "T", "params"]
         header += ["A", "G", "r", "form"] if kfac else []
         rows = [header + ["mask"]]
@@ -287,6 +293,12 @@ class Plan:
             )
 
         lines.append(f"backward passes per batch: {self.backward_passes}")
+
+        if self.method == "ekfac":
+            lines.append(
+                "two passes over the batches: KFAC, then the scale in its eigenbases, with "
+                "the same Fisher, samples and draws"
+            )
         dtype = str(self.dtype).removeprefix("torch.")
         size = f"unknown ({self.memory_note or META_REASON})"
 
@@ -437,8 +449,10 @@ def make_plan(
     else:
         _one_of("form", form, FormOption)
 
-    if method != "kfac" and (isinstance(form, Mapping) or form != "auto"):
-        raise ConfigurationError(f'form applies to method="kfac" only; got form={form!r}')
+    if method not in KFAC_METHODS and (isinstance(form, Mapping) or form != "auto"):
+        raise ConfigurationError(
+            f'form applies to method="kfac" or "ekfac" only; got form={form!r}'
+        )
 
     if (method == "estimate") != (reductions is not None):
         raise ConfigurationError(
@@ -550,7 +564,7 @@ def make_plan(
     chosen_form: Literal["auto", "expand", "reduce"] | None = None
     form_reason = None
 
-    if method == "kfac":
+    if method in KFAC_METHODS:
         given = given_forms(form, infos)
         unknown = [n for n in given if n not in infos]
 
@@ -594,6 +608,10 @@ def make_plan(
 
     if method == "kfac":
         memory = sum(i.groups * (i.a**2 + i.g**2) for i in infos.values()) * dtype.itemsize
+    elif method == "ekfac":
+        # The factors, their bases of the same sizes, and the scale.
+        sizes = (i.groups * (2 * i.a**2 + 2 * i.g**2 + i.a * i.g) for i in infos.values())
+        memory = sum(sizes) * dtype.itemsize
     elif method == "diagonal":
         memory = sum(i.num_parameters for i in infos.values()) * dtype.itemsize
     elif reductions is not None:

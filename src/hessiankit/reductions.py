@@ -6,7 +6,8 @@ and output gradients `d`, with the masks, weights and signs that go with them) t
 reduction, which folds it into its state. States are per-batch sums: two states merge
 into the state of both batches, and `init` gives the zero.
 
-`Diagonal` and `KFAC` are the built-in reductions, written against the same protocol.
+`Diagonal`, `KFAC` and `EKFAC` are the built-in reductions, written against the same
+protocol.
 A new approximation is a class with `requires`, `init`, `update` and `merge`, passed to
 `compute(reductions=...)` or `hk.estimate`; `hessiankit.testing.check_reduction` tests it.
 """
@@ -18,10 +19,10 @@ from typing import ClassVar, Literal, Protocol, TypeVar, get_args, runtime_check
 import torch
 from torch import Tensor, nn
 
-from hessiankit._reduce import diagonal_sum, kfac_a, kfac_g
+from hessiankit._reduce import diagonal_sum, ekfac_sum, kfac_a, kfac_g
 from hessiankit.errors import ConfigurationError
 from hessiankit.factors import Grouping
-from hessiankit.results import LayerDiagonal, LayerKron
+from hessiankit.results import LayerDiagonal, LayerEKFAC, LayerKron
 
 KFACType = Literal["expand", "reduce"]
 """How KFAC treats several positions per example: expand them as examples, or sum them."""
@@ -429,3 +430,122 @@ class KFAC:
         """Whether the layer gets one pair of factors per group."""
 
         return self.conv_groups == "separate" and layer.groups > 1
+
+
+@dataclass(frozen=True)
+class EKFAC:
+    """EKFAC (George et al., 2018): the GGN's diagonal in KFAC's eigenbases, per layer.
+
+    The second pass of EKFAC. It holds the eigenbases `Q_A` and `Q_G` of KFAC's factors
+    from a first pass (`from_kfac`), and sums, per layer, the squares of the per-example
+    gradient matrices in them:
+    `scale = sum_n w_n sum_e s_ne (Q_G^T grad_ne Q_A)^2`, with
+    `grad_ne = sum_t d_nte x_nt^T` per group (see `Capture`). That is the exact diagonal of
+    the layer's GGN block in the basis `Q_G ⊗ Q_A`, so the trace is exact (`LayerEKFAC`).
+    The scale is linear in the output Hessian, like the diagonal, so it takes negative
+    signs. Under `compute(create_graph=True)` the scale is differentiable in the parameters
+    and the bases stay fixed.
+
+    The bases are stacked per group, `[G, ...]`, for a grouped convolution with stacked
+    KFAC factors (`conv_groups="separate"`), and 2-D otherwise. 2-D bases on a grouped
+    convolution (`conv_groups="average"`) take the full gradient matrix `[D_out, D_in (+1)]`,
+    group `g`'s rows from its own inputs `x[:, :, g]`.
+
+    `hk.ekfac` runs both passes with the same choices. By hand, run the second pass with the
+    first's layers, `fisher`, `mc_samples` and generator (see "Your own approximation").
+
+    Attributes:
+        qa: The input basis by layer path: the eigenvectors of KFAC's `a`, as columns.
+        qg: The output basis by layer path: the eigenvectors of KFAC's `g`, as columns.
+
+    Examples:
+        >>> import torch, hessiankit as hk
+        >>> from torch import nn
+        >>> model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 3)).eval()
+        >>> batches = [(torch.randn(16, 4), torch.randint(0, 3, (16,)))]
+        >>> kron = hk.kfac(model, batches, hk.Categorical()).kron
+        >>> r = hk.estimate(model, batches, hk.Categorical(), {"ekfac": hk.EKFAC.from_kfac(kron)})
+        >>> r.ekfac["2"].scale.shape
+        torch.Size([3, 9])
+    """
+
+    qa: Mapping[str, Tensor]
+    qg: Mapping[str, Tensor]
+    requires: ClassVar[Requirements] = Requirements(signs_allowed=True)
+
+    @classmethod
+    def from_kfac(cls, kron: Mapping[str, LayerKron]) -> "EKFAC":
+        """The eigenbases of KFAC's factors, by `torch.linalg.eigh` (per group when stacked).
+
+        Args:
+            kron: `LayerKron` by layer path, as in `Result.kron`.
+        """
+
+        qa = {name: torch.linalg.eigh(k.a).eigenvectors for name, k in kron.items()}
+        qg = {name: torch.linalg.eigh(k.g).eigenvectors for name, k in kron.items()}
+
+        return cls(qa, qg)
+
+    def init(self, layer: Layer, /) -> LayerEKFAC:
+        """The layer's bases in `layer.dtype` on `layer.device`, and a zero scale.
+
+        Raises:
+            ConfigurationError: The layer has no bases, or they don't fit its sizes.
+        """
+
+        qa, qg = self._bases(layer)
+        shape = (*qg.shape[:-1], qa.shape[-1])
+        zero = torch.zeros((), dtype=layer.dtype, device=layer.device)
+
+        return LayerEKFAC(qa, qg, torch.zeros(shape, dtype=layer.dtype, device=layer.device), zero)
+
+    def update(self, state: LayerEKFAC, capture: Capture, /) -> LayerEKFAC:
+        """Add one output factor's squared gradients in the state's bases."""
+
+        c = capture
+        scale = state.scale + ekfac_sum(c.d, c.x, c.weight * c.sign, state.qa, state.qg)
+
+        # The examples count once per batch, not once per output factor.
+        total = state.total_weight + c.weight.sum() if c.last else state.total_weight
+
+        return LayerEKFAC(state.qa, state.qg, scale, total)
+
+    def merge(self, a: LayerEKFAC, b: LayerEKFAC, /) -> LayerEKFAC:
+        """`a + b`; the bases must be the same."""
+
+        return a + b
+
+    def _bases(self, layer: Layer) -> tuple[Tensor, Tensor]:
+        """The layer's `qa` and `qg`, checked against its sizes and cast to its dtype."""
+
+        name = layer.name
+
+        if name not in self.qa or name not in self.qg:
+            raise ConfigurationError(
+                f"hk.EKFAC has no bases for layer {name!r}; it has them for "
+                f"{sorted(set(self.qa) & set(self.qg))}. Build it from KFAC factors of every "
+                f"layer it runs on (hk.EKFAC.from_kfac(result.kron)), or pass layers= with "
+                f"those layers"
+            )
+
+        qa, qg = self.qa[name], self.qg[name]
+        k, groups = layer.d_in + layer.has_bias, layer.groups
+        stacked = (groups, k, k), (groups, layer.d_out // groups, layer.d_out // groups)
+        whole = (k, k), (layer.d_out, layer.d_out)
+        shapes = (tuple(qa.shape), tuple(qg.shape))
+
+        if shapes != whole and not (groups > 1 and shapes == stacked):
+            options = f"{list(whole[0])} and {list(whole[1])}"
+
+            if groups > 1:
+                options += f", or per group {list(stacked[0])} and {list(stacked[1])}"
+
+            raise ConfigurationError(
+                f"hk.EKFAC's bases for layer {name!r} are qa {list(qa.shape)} and qg "
+                f"{list(qg.shape)}; the layer needs {options}"
+            )
+
+        return (
+            qa.to(device=layer.device, dtype=layer.dtype),
+            qg.to(device=layer.device, dtype=layer.dtype),
+        )

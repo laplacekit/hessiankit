@@ -1,9 +1,10 @@
-"""The front door: `kfac`, `diagonal`, `estimate` and `plan`, with defaults from the likelihood.
+"""The front door: `kfac`, `ekfac`, `diagonal`, `estimate` and `plan`, with defaults.
 
 Each call takes the model, an iterable of batches and a likelihood, picks the layers, the
 Fisher and the KFAC form by the rule in `hessiankit.defaults` on the first batch, runs
 `compute` on every batch with those choices, and returns the sum. `estimate` does the same
-for any reductions. `plan` states the choices without computing.
+for any reductions, and `ekfac` runs `kfac` and then `estimate` with `EKFAC`. `plan`
+states the choices without computing.
 """
 
 from collections.abc import Callable, Iterable, Mapping, Sequence
@@ -17,11 +18,18 @@ from torch.func import functional_call
 
 from hessiankit._form import Coherence, Form, pick, ratio
 from hessiankit.compute import Masks, _check_reductions, _run, _warn_if_training
-from hessiankit.defaults import FisherOption, Method, Plan, build_masks, make_plan
+from hessiankit.defaults import (
+    KFAC_METHODS,
+    FisherOption,
+    Method,
+    Plan,
+    build_masks,
+    make_plan,
+)
 from hessiankit.errors import ArgumentTypeError, ConfigurationError, FactorError
 from hessiankit.factors import OutputFactors
 from hessiankit.likelihoods import Likelihood
-from hessiankit.reductions import KFAC, Diagonal, KFACType, Reduction
+from hessiankit.reductions import EKFAC, KFAC, Diagonal, KFACType, Reduction
 from hessiankit.results import Result
 from hessiankit.rules import DEFAULT_RULES, LayerRule
 
@@ -140,15 +148,20 @@ def _front(
     generator: torch.Generator | None,
     create_graph: bool,
     rules: Mapping[type[nn.Module], LayerRule],
+    warn_training: bool = True,
 ) -> Result:
-    """Plan on the first batch, then `compute` on every batch with the plan's choices."""
+    """Plan on the first batch, then `compute` on every batch with the plan's choices.
+
+    `method="ekfac"` is `kfac` with `MC_SAMPLES["ekfac"]`, EKFAC's first pass.
+    """
 
     _check_likelihood(likelihood)
 
     if method == "estimate":
         _check_reductions(reductions or {})
 
-    _warn_if_training(model, stacklevel=4)
+    if warn_training:
+        _warn_if_training(model, stacklevel=4)
     it = iter(batches)
     first = next(it, None)
 
@@ -238,7 +251,7 @@ def _front(
             create_graph=create_graph,
         )
 
-        if method == "kfac" and i == 0:
+        if method in KFAC_METHODS and i == 0:
             part, r, todo = _choose_forms(plan, form, part)
 
         total = total + part
@@ -247,7 +260,7 @@ def _front(
     form_used: Literal["expand", "reduce", "per layer"] | None = None
 
     # Only kfac measures r; a KFAC given to estimate keeps what it computed.
-    if method == "kfac":
+    if method in KFAC_METHODS:
         krons = {name: replace(k, coherence=r[name]) for name, k in krons.items()}
         forms = {k.form for k in krons.values()}
         form_used = "per layer"
@@ -256,11 +269,12 @@ def _front(
             form_used = forms.pop()
 
     return Result(
-        total.diagonal,
-        krons,
-        dict(plan.uncovered),
-        total.extra,
-        total.reductions,
+        diagonal=total.diagonal,
+        kron=krons,
+        ekfac=total.ekfac,
+        uncovered=dict(plan.uncovered),
+        extra=total.extra,
+        reductions=total.reductions,
         fisher=plan.fisher,
         mc_samples=plan.mc_samples if plan.fisher == "mc" else None,
         form=form_used,
@@ -459,6 +473,131 @@ def kfac(
     )
 
 
+def ekfac(
+    model: nn.Module,
+    batches: Iterable[Batch],
+    likelihood: Likelihood,
+    *,
+    layers: Sequence[str] | None = None,
+    fisher: FisherOption = "auto",
+    mc_samples: int | None = None,
+    form: Form = "auto",
+    forward: Forward | None = None,
+    position_mask: Callable[[Any], Tensor] | None = None,
+    dtype: torch.dtype = torch.float64,
+    generator: torch.Generator | None = None,
+    rules: Mapping[type[nn.Module], LayerRule] = DEFAULT_RULES,
+) -> Result:
+    """EKFAC of the model's layers: KFAC, then the GGN's diagonal in its eigenbases.
+
+    Two passes over the batches. The first is `kfac` with these options, `mc_samples`
+    defaulting to `MC_SAMPLES["ekfac"]`. The second is `estimate` with
+    `hk.EKFAC.from_kfac` of its factors, on the same layers, with the first pass's
+    `fisher` and `mc_samples`, and the same draws: with `generator=None` each pass seeds a
+    new generator with 0, and a given generator's state is restored before the second
+    pass. A `DataLoader` that shuffles gives the two passes different orders; the result is
+    still correct, and with exact factors the same, but Monte Carlo labels then differ
+    between the passes, as they would between two calls of `kfac`.
+
+    `batches` must be iterable twice: a list, or a `DataLoader`, not an iterator or a
+    generator. There is no `create_graph`; `hk.EKFAC` under `compute(create_graph=True)`
+    differentiates the scale in fixed bases. `plan(method="ekfac")` prints the choices.
+
+    Args:
+        model: The model.
+        batches: A list or a `DataLoader` of `(inputs, targets)` or
+            `(inputs, targets, weights)`.
+        likelihood: The likelihood.
+        layers: Module paths, or `None` for the default (see `kfac`).
+        fisher: `"auto"`, or `"exact"`, `"mc"` or `"empirical"`.
+        mc_samples: Samples per example for `"mc"`, in both passes; `None` takes
+            `MC_SAMPLES["ekfac"]`. With `fisher="exact"` or `"empirical"` it raises
+            `ConfigurationError`.
+        form: KFAC's form, as for `kfac`; it sets the bases, not how the scale is summed.
+        forward: `forward(model, inputs)` returns the output tensor.
+        position_mask: `position_mask(inputs)` returns a mask `[N, T]` of positions to
+            keep. See `kfac`.
+        dtype: The dtype the sums accumulate in.
+        generator: Random generator for `"mc"`; `None` seeds a new one with 0 per pass.
+        rules: Layer rules by module type.
+
+    Returns:
+        A `Result` with a `LayerKron` (the first pass) and a `LayerEKFAC` per layer,
+        `uncovered`, and the choices: `fisher`, `mc_samples` and `form`.
+
+    Raises:
+        ConfigurationError: `batches` is an iterator (before any forward pass); and as for
+            `kfac`.
+        FactorError: As for `kfac`.
+        ArgumentTypeError: As for `kfac`.
+
+    Examples:
+        >>> import torch, hessiankit as hk
+        >>> from torch import nn
+        >>> model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 3)).eval()
+        >>> batches = [(torch.randn(16, 4), torch.randint(0, 3, (16,))) for _ in range(2)]
+        >>> result = hk.ekfac(model, batches, hk.Categorical())
+        >>> e = result.ekfac["2"]
+        >>> e.qa.shape, e.qg.shape, e.scale.shape, e.total_weight.item()
+        (torch.Size([9, 9]), torch.Size([3, 3]), torch.Size([3, 9]), 32.0)
+    """
+
+    if iter(batches) is batches:
+        raise ConfigurationError(
+            f"batches is an iterator ({type(batches).__name__}), which runs out after one "
+            f"pass, and EKFAC takes two passes; pass a list or a DataLoader"
+        )
+
+    state = None if generator is None else generator.get_state()
+    first = _front(
+        "ekfac",
+        model,
+        batches,
+        likelihood,
+        layers=layers,
+        fisher=fisher,
+        mc_samples=mc_samples,
+        form=form,
+        forward=forward,
+        position_mask=position_mask,
+        dtype=dtype,
+        generator=generator,
+        create_graph=False,
+        rules=rules,
+    )
+
+    if generator is not None and state is not None:
+        generator.set_state(state)
+
+    second = _front(
+        "estimate",
+        model,
+        batches,
+        likelihood,
+        reductions={"ekfac": EKFAC.from_kfac(first.kron)},
+        layers=list(first.kron),
+        fisher=first.fisher or "auto",
+        mc_samples=first.mc_samples,
+        form="auto",
+        forward=forward,
+        position_mask=position_mask,
+        dtype=dtype,
+        generator=generator,
+        create_graph=False,
+        rules=rules,
+        warn_training=False,
+    )
+
+    return Result(
+        kron=first.kron,
+        ekfac=second.ekfac,
+        uncovered=first.uncovered,
+        fisher=first.fisher,
+        mc_samples=first.mc_samples,
+        form=first.form,
+    )
+
+
 def diagonal(
     model: nn.Module,
     batches: Iterable[Batch],
@@ -640,18 +779,20 @@ def plan(
     create_graph: bool = False,
     rules: Mapping[type[nn.Module], LayerRule] = DEFAULT_RULES,
 ) -> Plan:
-    """What `kfac`, `diagonal` or `estimate` would do on this batch, and why, without computing.
+    """What `kfac`, `ekfac`, `diagonal` or `estimate` would do on this batch, without computing.
 
     The model runs forward once, with its buffers cloned, to find the layers and the
     output's shape, and one backward pass of the output's sum finds the layers it depends
     on. For KFAC with one output position per example, one more forward and backward pass,
     of a random combination of the output factors, estimates each layer's coherence `r`
     and the form it implies; no Hessian of the model is computed. The options are those
-    of `kfac` (`form` only with `method="kfac"`); `generator` and `create_graph` don't
-    change the plan and are taken so the same keywords work for all three. `method` is
-    `"kfac"` or `"diagonal"`; `None` takes `"kfac"`, or `"estimate"` when `reductions` (those
-    of `estimate`, by name) is given: the plan is then `estimate`'s, with the Fisher and the
-    grouping they ask for and the memory of their states.
+    of `kfac` (`form` only with `method="kfac"` or `"ekfac"`); `generator` and
+    `create_graph` don't change the plan and are taken so the same keywords work for all.
+    `method` is `"kfac"`, `"ekfac"` (KFAC's choices with `MC_SAMPLES["ekfac"]`, for its two
+    passes, and the memory of the factors, bases and scale) or `"diagonal"`; `None` takes
+    `"kfac"`, or `"estimate"` when `reductions` (those of `estimate`, by name) is given: the
+    plan is then `estimate`'s, with the Fisher and the grouping they ask for and the memory
+    of their states.
 
     Returns:
         A `Plan`; `print` it for a table of the layers, the uncovered parameters and the
@@ -662,8 +803,8 @@ def plan(
         UnsupportedLayerError: `layers` names a module the model doesn't have, or one
             `compute` would refuse.
         ConfigurationError: `reductions` with a `method` other than `"estimate"`; `form`
-            not `"auto"` with a `method` other than `"kfac"`; `form` naming a layer that
-            isn't computed for.
+            not `"auto"` with a `method` other than `"kfac"` or `"ekfac"`; `form` naming a
+            layer that isn't computed for.
 
     Examples:
         >>> import torch, hessiankit as hk

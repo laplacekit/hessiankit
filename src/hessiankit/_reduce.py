@@ -370,3 +370,61 @@ def coherent(d: Tensor, w: Tensor) -> tuple[Tensor, Tensor]:
     squares = torch.einsum("n,nto->", w, d**2)
 
     return summed, squares
+
+
+def ekfac_sum(
+    d: Tensor, x: Tensor, ws: Tensor, qa: Tensor, qg: Tensor, chunk_bytes: int = 2**28
+) -> Tensor:
+    """`sum_n ws_n (qg^T grad_n qa)^2` for one output factor, `grad_n` the gradient matrix.
+
+    Args:
+        d: Output gradients `[N, T, D_out]`, zero at deleted positions.
+        x: Inputs `[N, T, G, K]`, the bias column included.
+        ws: Weight times sign per example, `[N]`.
+        qa: `[G, K, K]` (one basis per group) or `[K, K]` (one for the whole layer).
+        qg: `[G, D_out / G, D_out / G]` or `[D_out, D_out]`, as `qa`.
+        chunk_bytes: Upper bound on the bytes of per-example gradients held at once when
+            they are needed. At least one example is always taken.
+
+    Returns:
+        `[G, D_out / G, K]` for stacked bases, else `[D_out, K]`.
+    """
+
+    n, t, d_out = d.shape
+    groups, k = x.shape[2], x.shape[3]
+    dg = d.unflatten(-1, (groups, -1))  # [N, T, G, D_out / G]
+
+    # One basis for the whole layer on a grouped layer: the gradient matrix's rows mix
+    # groups, so it is formed per example before the output basis.
+    if qa.dim() == 2 and groups > 1:
+        xr = torch.einsum("ntgi,iq->ntgq", x, qa)
+        chunk = max(1, chunk_bytes // (d_out * k * d.element_size()))
+        out = d.new_zeros(d_out, k)
+
+        for i in range(0, n, chunk):
+            grad = torch.einsum("ntgo,ntgq->ngoq", dg[i : i + chunk], xr[i : i + chunk])
+            p = torch.einsum("op,noq->npq", qg, grad.flatten(1, 2))
+            out = out + torch.einsum("n,npq->pq", ws[i : i + chunk], p**2)
+
+        return out
+
+    stacked = qa.dim() == 3
+
+    if not stacked:
+        qa, qg = qa[None], qg[None]
+
+    xr = torch.einsum("ntgi,giq->ntgq", x, qa)
+    dr = torch.einsum("ntgo,gop->ntgp", dg, qg)
+
+    if t == 1:
+        out = torch.einsum("n,ngp,ngq->gpq", ws, dr[:, 0] ** 2, xr[:, 0] ** 2)
+    else:
+        # Several positions: the gradient sums over positions before squaring.
+        chunk = max(1, chunk_bytes // (d_out * k * d.element_size()))
+        out = d.new_zeros(groups, d_out // groups, k)
+
+        for i in range(0, n, chunk):
+            p = torch.einsum("ntgp,ntgq->ngpq", dr[i : i + chunk], xr[i : i + chunk])
+            out = out + torch.einsum("n,ngpq->gpq", ws[i : i + chunk], p**2)
+
+    return out if stacked else out[0]

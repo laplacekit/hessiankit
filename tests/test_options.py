@@ -54,7 +54,7 @@ def test_front_door_refuses_an_unknown_option(option, value):
 def test_plan_refuses_an_unknown_method():
     model, batch = mlp_case()
 
-    with pytest.raises(ValueError, match="method must be one of 'kfac', 'diagonal'"):
+    with pytest.raises(ValueError, match="method must be one of 'kfac', 'ekfac', 'diagonal'"):
         hk.plan(model, batch, hk.Categorical(), method="diag")
 
 

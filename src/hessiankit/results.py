@@ -122,16 +122,65 @@ class LayerKron:
 
 
 @dataclass(frozen=True)
+class LayerEKFAC:
+    """EKFAC of one layer: KFAC's eigenbases and the GGN's diagonal in them, summed.
+
+    With `Q = Q_G ⊗ Q_A`, the columns of `qg` and `qa` the eigenvectors of KFAC's `g` and
+    `a`, `scale` is the diagonal of `Q^T B Q` for the layer's GGN block `B` (summed over the
+    examples), in the order of the gradient matrices `[D_out, D_in (+1)]`. The per-example
+    average is approximated by `Q diag(scale / W) Q^T` with `W` the `total_weight`. It has
+    the trace of `B / W`, and of the matrices diagonal in `Q` it is the closest to `B / W`
+    in Frobenius norm; KFAC's `(g / W) ⊗ (a / W)` is one of them.
+
+    A grouped convolution with stacked KFAC factors (`KFAC(conv_groups="separate")`) has
+    stacked bases, `qa` `[G, D_in (+1), D_in (+1)]` and `qg` `[G, D_out / G, D_out / G]`, and
+    `scale` `[G, D_out / G, D_in (+1)]`: group `i`'s block is
+    `(qg[i] ⊗ qa[i]) diag(scale[i]) (qg[i] ⊗ qa[i])^T`, and the blocks between groups are
+    zero, as in KFAC.
+
+    Attributes:
+        qa: The input basis, `[D_in + 1, D_in + 1]` with the bias column last when the layer
+            has a bias, else `[D_in, D_in]`; `[G, ...]` when stacked. Orthonormal columns.
+        qg: The output basis, `[D_out, D_out]`, or `[G, D_out / G, D_out / G]` when stacked.
+        scale: `sum_n w_n sum_e s_ne (qg^T grad_ne qa)^2`, `grad_ne` the per-example
+            gradient matrix of output factor `e` (see `Capture`): `[D_out, D_in (+1)]`, or
+            `[G, D_out / G, D_in (+1)]` when stacked. A sum, never divided.
+        total_weight: `W`, the summed weight of the examples that counted.
+    """
+
+    qa: Tensor
+    qg: Tensor
+    scale: Tensor
+    total_weight: Tensor
+
+    def __add__(self, other: "LayerEKFAC") -> "LayerEKFAC":
+        _same("scale", self.scale, other.scale)
+
+        for what, a, b in (("qa", self.qa, other.qa), ("qg", self.qg, other.qg)):
+            if a.shape != b.shape or not torch.equal(a, b):
+                raise FactorError(
+                    f"{what}: the two EKFAC states have different bases, so their scales "
+                    f"don't add up; compute both with the same hk.EKFAC"
+                )
+
+        return LayerEKFAC(
+            self.qa, self.qg, self.scale + other.scale, self.total_weight + other.total_weight
+        )
+
+
+@dataclass(frozen=True)
 class Result:
     """What `compute` returns: per layer, the states of the reductions it ran.
 
-    `+` adds two results layer by layer: the diagonal and the KFAC factors with their own
-    `+`, the states in `extra` with their reduction's `merge`. A layer or reduction in only
-    one of them is kept as is, so `Result()` is the identity.
+    `+` adds two results layer by layer: the diagonal, the KFAC factors and EKFAC with
+    their own `+`, the states in `extra` with their reduction's `merge`. A layer or
+    reduction in only one of them is kept as is, so `Result()` is the identity.
 
     Attributes:
         diagonal: `LayerDiagonal` by layer path.
         kron: `LayerKron` by layer path.
+        ekfac: `LayerEKFAC` by layer path (`hk.ekfac`, or `hk.EKFAC` under the name
+            `"ekfac"`).
         uncovered: Trainable parameters no layer covers, by name, each with the reason.
             `compute` leaves it empty; `+` takes the union.
         extra: The states of the other reductions, by reduction name, then by layer path
@@ -143,20 +192,21 @@ class Result:
             given.
         mc_samples: The Monte Carlo samples per example when `fisher` is `"mc"`, else
             `None`.
-        form: KFAC's form from `hk.kfac`: `"expand"` or `"reduce"` when every layer has
-            it, `"per layer"` when `form="auto"` picked different forms (each
+        form: KFAC's form from `hk.kfac` or `hk.ekfac`: `"expand"` or `"reduce"` when every
+            layer has it, `"per layer"` when `form="auto"` picked different forms (each
             `LayerKron.form` says which). `None` for the other calls and from `compute`.
 
     `+` keeps `fisher` and `mc_samples` when both sides agree, and raises `FactorError`
     when they differ: the sum of an exact and a Monte Carlo result, say, is neither. A
     `compute` result records no Fisher, so adding it to a front-door result raises too;
-    only an empty result (`Result()`, no diagonal, KFAC or other states) takes the other
+    only an empty result (`Result()`, no diagonal, KFAC, EKFAC or other states) takes the other
     side's. `form` is kept when equal or when one side has none (a diagonal), and raises
     when the two forms differ.
     """
 
     diagonal: Mapping[str, LayerDiagonal] = field(default_factory=dict)
     kron: Mapping[str, LayerKron] = field(default_factory=dict)
+    ekfac: Mapping[str, LayerEKFAC] = field(default_factory=dict)
     uncovered: Mapping[str, str] = field(default_factory=dict)
     extra: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     reductions: Mapping[str, "Reduction[Any]"] = field(default_factory=dict)
@@ -205,14 +255,15 @@ class Result:
             extra[name] = merged
 
         return Result(
-            _merge(self.diagonal, other.diagonal),
-            _merge(self.kron, other.kron),
-            uncovered,
-            extra,
-            reductions,
-            fisher,
-            mc_samples,
-            form,
+            diagonal=_merge(self.diagonal, other.diagonal),
+            kron=_merge(self.kron, other.kron),
+            ekfac=_merge(self.ekfac, other.ekfac),
+            uncovered=uncovered,
+            extra=extra,
+            reductions=reductions,
+            fisher=fisher,
+            mc_samples=mc_samples,
+            form=form,
         )
 
     def by_parameter(self) -> dict[str, Tensor]:
@@ -239,7 +290,7 @@ class Result:
         return out
 
 
-T = TypeVar("T", LayerDiagonal, LayerKron)
+T = TypeVar("T", LayerDiagonal, LayerKron, LayerEKFAC)
 
 
 def _merge(left: Mapping[str, T], right: Mapping[str, T]) -> dict[str, T]:
@@ -263,7 +314,7 @@ def _merge(left: Mapping[str, T], right: Mapping[str, T]) -> dict[str, T]:
 def _empty(r: Result) -> bool:
     """Whether `r` holds no states: `Result()`, the zero of `+`."""
 
-    return not (r.diagonal or r.kron or r.extra)
+    return not (r.diagonal or r.kron or r.ekfac or r.extra)
 
 
 def _fisher(a: Result, b: Result) -> tuple[Fisher | None, int | None]:
