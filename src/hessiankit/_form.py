@@ -6,7 +6,7 @@ computes its two sums as a reduction, alongside KFAC's own on the first batch.
 """
 
 import warnings
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping
 from dataclasses import dataclass
 from typing import ClassVar, Literal
 
@@ -91,19 +91,36 @@ def pick(
     p: int,
     r: Mapping[str, float],
     positions: Mapping[str, int],
+    silent: Collection[str] = (),
 ) -> dict[str, KFACType]:
     """The form of each layer: by `form_for` under `"auto"`, else the given one.
 
-    A given `"reduce"` warns for each layer whose output gradients cancel.
+    A given `"reduce"` warns for each layer whose output gradients cancel. Under `"auto"`
+    with one output position, a layer in `silent` (no output gradient counted on the first
+    batch, so `r` is undefined) warns that it takes expand without a measured `r`.
 
     Args:
         form: The front door's `form`.
         p: The output's positions per example.
         r: Each layer's coherence on the first batch.
         positions: Each layer's positions per example, for the warning.
+        silent: The layers whose output gradients were all zero on the first batch.
     """
 
     if form == "auto":
+        if p == 1:
+            for name in r:
+                if name not in silent:
+                    continue
+
+                warnings.warn(
+                    f"{name}: its output gradients are all zero on the first batch (or "
+                    f"the batch's weights are), so its form was decided without signal and "
+                    f'is expand. Pass form="expand" or form="reduce" to choose',
+                    HessiankitWarning,
+                    stacklevel=5,
+                )
+
         return {name: form_for(v, p) or "expand" for name, v in r.items()}
 
     if form == "reduce":

@@ -405,8 +405,17 @@ def make_plan(
         check_reductions(reductions)
         grouping = _grouping(reductions)
 
+    if mc_samples is not None and (not isinstance(mc_samples, int) or isinstance(mc_samples, bool)):
+        raise ConfigurationError(f"mc_samples must be an int; got {mc_samples!r}")
+
     if mc_samples is not None and mc_samples < 1:
         raise ConfigurationError(f"mc_samples must be at least 1; got {mc_samples}")
+
+    if mc_samples is not None and fisher in ("exact", "empirical"):
+        raise ConfigurationError(
+            f'mc_samples applies to fisher="mc" only; got fisher={fisher!r} and '
+            f'mc_samples={mc_samples}. Drop mc_samples, or pass fisher="mc"'
+        )
 
     modules = dict(model.named_modules(remove_duplicate=False))
 

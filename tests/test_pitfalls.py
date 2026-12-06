@@ -431,3 +431,104 @@ def test_layer_num_parameters():
 
     assert layer.num_parameters == 15
     assert not hasattr(layer, "parameters")
+
+
+@pytest.mark.parametrize(
+    ("kw", "match"),
+    [
+        ({"fisher": "exact", "mc_samples": 8}, r'mc_samples applies to fisher="mc" only'),
+        ({"fisher": "empirical", "mc_samples": 8}, r'mc_samples applies to fisher="mc" only'),
+        ({"mc_samples": True}, "mc_samples must be an int"),
+        ({"fisher": "mc", "mc_samples": 2.0}, "mc_samples must be an int"),
+    ],
+)
+def test_mc_samples_without_mc_is_refused(kw, match):
+    model, batch = mlp_case()
+
+    for call in (hk.kfac, hk.diagonal):
+        with pytest.raises(hk.ConfigurationError, match=match):
+            call(model, [batch], hk.Categorical(), **kw)
+
+    with pytest.raises(hk.ConfigurationError, match=match):
+        hk.plan(model, batch, hk.Categorical(), **kw)
+
+
+def test_mc_samples_with_auto_or_mc_still_runs():
+    model, batch = mlp_case()
+
+    assert hk.kfac(model, [batch], hk.Categorical(), fisher="mc", mc_samples=3).mc_samples == 3
+    assert hk.kfac(model, [batch], hk.Categorical(), mc_samples=3).fisher == "exact"
+
+
+def test_a_sum_of_two_coherences_has_none():
+    # Each batch's r is its own; their sum's r is unknown, so it is None, not the left one.
+    z = torch.zeros(2, 2, dtype=DT)
+    w = torch.ones((), dtype=DT)
+    a = hk.LayerKron(z, z, w, form="expand", coherence=0.5)
+    b = hk.LayerKron(z, z, w, form="expand", coherence=1.5)
+
+    assert (a + b).coherence is None
+    assert (a + a).coherence == 0.5
+    assert (a + hk.LayerKron(z, z, w, form="expand")).coherence == 0.5
+    assert (hk.LayerKron(z, z, w) + b).coherence == 1.5
+
+
+def test_a_first_batch_without_signal_warns_that_the_form_was_not_measured():
+    # All weights 0 on the first batch: no layer's output gradients count, so r is
+    # undefined and the form falls back to expand. That must not pass silently.
+    model, (x, y) = mlp_case()
+    zero = torch.zeros(6, dtype=DT)
+    batches = [(x, y, zero), (x, y)]
+
+    with pytest.warns(hk.HessiankitWarning, match=r"^0: .*without signal.*form=") as caught:
+        r = hk.kfac(model, batches, hk.Categorical())
+
+    assert {str(w.message).split(":")[0] for w in caught} >= {"0", "2"}
+    assert {k.form for k in r.kron.values()} == {"expand"}
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", hk.HessiankitWarning)
+        hk.kfac(model, batches, hk.Categorical(), form="expand")
+        hk.kfac(model, [(x, y)], hk.Categorical())
+
+
+def test_shards_with_different_forms_name_the_route_that_adds_up():
+    # Pooled conv: the first shard picks reduce for the conv and expand for the head; a
+    # second shard with form="expand" can't be added, and the error names hk.estimate with
+    # the first shard's forms, which can.
+    class Pooled(nn.Module):
+        def __init__(self) -> None:
+            super().__init__()
+            self.c = nn.Conv2d(1, 4, 3, padding=1)
+            self.h = nn.Linear(4, 3)
+
+        def forward(self, x):
+            return self.h(torch.relu(self.c(x)).mean((2, 3)))
+
+    torch.manual_seed(0)
+    model = Pooled().to(DT).eval()
+    x = torch.randn(32, 1, 6, 6, dtype=DT)
+    y = torch.randint(0, 3, (32,))
+    first = hk.kfac(model, [(x[:16], y[:16])], hk.Categorical())
+    other = hk.kfac(model, [(x[16:], y[16:])], hk.Categorical(), form="expand")
+
+    assert first.form == "per layer"
+
+    with pytest.raises(hk.FactorError, match=r"hk\.estimate.*hk\.KFAC.*a_positions=\"support\""):
+        first + other
+
+    forms = {name: k.form for name, k in first.kron.items()}
+    rest = hk.estimate(
+        model,
+        [(x[16:], y[16:])],
+        hk.Categorical(),
+        {"kron": hk.KFAC(forms, a_positions="support")},
+    )
+    both = first + rest
+    whole = hk.estimate(
+        model, [(x, y)], hk.Categorical(), {"kron": hk.KFAC(forms, a_positions="support")}
+    )
+
+    for name in forms:
+        torch.testing.assert_close(both.kron[name].a, whole.kron[name].a)
+        torch.testing.assert_close(both.kron[name].g, whole.kron[name].g)

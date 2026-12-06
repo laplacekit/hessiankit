@@ -117,7 +117,7 @@ class LayerKron:
             self.g + other.g,
             self.total_weight + other.total_weight,
             self.form or other.form,
-            self.coherence if self.coherence is not None else other.coherence,
+            _coherence(self.coherence, other.coherence),
         )
 
 
@@ -309,10 +309,27 @@ def _form(a: Form | None, b: Form | None) -> Form | None:
         raise FactorError(
             f"form: one result has KFAC form {a!r} and the other {b!r}, so their factors "
             f'don\'t add up to one KFAC. Pass the same form= ("expand" or "reduce") to '
-            f"both kfac calls"
+            f"both kfac calls, or keep the first result's forms per layer for the other: "
+            f'hk.estimate(..., {{"kron": hk.KFAC({{name: k.form for name, k in '
+            f'first.kron.items()}}, a_positions="support")}})'
         )
 
     return a if a is not None else b
+
+
+def _coherence(a: float | None, b: float | None) -> float | None:
+    """The `coherence` of a sum: the one both have, or the one that isn't `None`.
+
+    `None` when they differ, since no single batch measured the sum's.
+    """
+
+    if a is None:
+        return b
+
+    if b is None or a == b:
+        return a
+
+    return None
 
 
 def _same(what: str, a: Tensor, b: Tensor) -> None:

@@ -50,5 +50,6 @@ class HessiankitWarning(UserWarning):
 
     `kfac`, `diagonal`, `estimate` and `compute` warn when some module of the model is in
     training mode. `kfac` warns when a given reduce form's output gradients cancel over a
-    layer's positions.
+    layer's positions, and when `form="auto"` decides a layer's form on a first batch
+    whose output gradients at that layer are all zero (or whose weights are).
     """

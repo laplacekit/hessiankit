@@ -305,9 +305,11 @@ def _choose_forms(
         reductions of the later batches.
     """
 
-    r = {name: ratio(*sums) for name, sums in part.extra["coherence"].items()}
+    sums = part.extra["coherence"]
+    r = {name: ratio(*s) for name, s in sums.items()}
+    silent = {name for name, (_, squares) in sums.items() if not squares > 0}
     positions = {name: info.positions for name, info in plan.layers.items()}
-    forms = pick(form, plan.output_positions, r, positions)
+    forms = pick(form, plan.output_positions, r, positions, silent)
     reduced = part.extra.get("reduce", {})
     kron = {
         n: reduced[n] if f == "reduce" and n in reduced else part.kron[n] for n, f in forms.items()
@@ -384,6 +386,7 @@ def kfac(
             to `compute` as it is.
         fisher: `"auto"`, or `"exact"`, `"mc"` or `"empirical"`.
         mc_samples: Samples per example for `"mc"`; `None` takes `MC_SAMPLES["kfac"]`.
+            With `fisher="exact"` or `"empirical"` it raises `ConfigurationError`.
         form: `"auto"`, as above, or `"expand"` or `"reduce"` for every layer.
             Reduce sums a layer's output gradients over its positions before the outer
             product, which cancels to zero when positions enter the output with opposite
@@ -483,6 +486,7 @@ def diagonal(
         layers: Module paths, or `None` for the default (see `kfac`).
         fisher: `"auto"`, or `"exact"`, `"mc"` or `"empirical"`.
         mc_samples: Samples per example for `"mc"`; `None` takes `MC_SAMPLES["diagonal"]`.
+            With `fisher="exact"` or `"empirical"` it raises `ConfigurationError`.
         forward: `forward(model, inputs)` returns the output tensor.
         position_mask: `position_mask(inputs)` returns a mask `[N, T]` of positions to
             delete. See `kfac`.
@@ -566,6 +570,7 @@ def estimate(
         layers: Module paths, or `None` for the default (see `kfac`).
         fisher: `"auto"`, or `"exact"`, `"mc"` or `"empirical"`.
         mc_samples: Samples per example for `"mc"`; `None` takes `MC_SAMPLES["estimate"]`.
+            With `fisher="exact"` or `"empirical"` it raises `ConfigurationError`.
         forward: `forward(model, inputs)` returns the output tensor.
         position_mask: `position_mask(inputs)` returns a mask `[N, T]` of positions to
             keep. See `kfac`.
