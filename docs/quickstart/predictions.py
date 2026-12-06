@@ -4,12 +4,19 @@
 # jupyter: python3
 # ---
 #
-# **hessiankit** gives us a Hessian approximation: sums over the data, together with the total weight of the examples.
-# It doesn't build a posterior, and it doesn't predict.
-# That is the job of a Laplace library such as [**laplacekit**](https://laplacekit.org).
-# The step from a Hessian approximation to predictions is short, though, and we take it here in plain torch.
-# We build a Laplace posterior from the diagonal and from KFAC, choose its prior precision by the marginal likelihood, and predict with the linearized network, for a classifier and for a segmentation net.
-# Along the way, we check the results against the dense matrices of a model small enough to have them.
+# **hessiankit** gives us a Hessian approximation; the posterior and the predictions are the job of a Laplace library such as [**laplacekit**](https://laplacekit.org).
+# The step is short, though, and we take it here in plain torch, checking it against the dense matrices of a small model.
+#
+# The Laplace posterior is a Gaussian at the MAP estimate, $\mathcal{N}(\theta_\text{MAP}, \Lambda^{-1})$, whose precision $\Lambda$ is the GGN of the summed loss plus the prior precision.
+# If we linearize the network at $\theta_\text{MAP}$, its logits $f_*$ at a test input $x_*$ are Gaussian too:
+#
+# $$
+# f_* \sim \mathcal{N}\big(f(x_*; \theta_\text{MAP}),\, J_* \Lambda^{-1} J_*^\top\big) , \qquad
+# \Lambda = N \bar G + \tau I ,
+# $$
+#
+# with $J_*$ the Jacobian of the logits in the parameters, $\bar G$ the per-example average GGN, $N$ the number of training points and $\tau$ the prior precision.
+# The diagonal, KFAC and the rest change only how we apply $\Lambda^{-1}$.
 #
 # ## A small classifier
 #
@@ -65,16 +72,8 @@ print(theta_map.numel(), "parameters")
 # %% [markdown]
 # ## The posterior
 #
-# The Laplace approximation is a Gaussian at the MAP estimate, $\mathcal{N}(\theta_\text{MAP}, \Lambda^{-1})$, whose precision is the GGN of the summed loss plus the prior's:
-#
-# $$
-# \Lambda = N \bar G + \tau I .
-# $$
-#
-# Here $\bar G$ is the per-example average GGN, $N$ the number of training points, and $\tau$ the prior precision.
 # **hessiankit** returns the sum $\sum_n G_n$ and its total weight $W$, so $\bar G$ is the sum over $W$.
 # When the batches go over the training set once, as here, $N = W$ and $N \bar G$ is the sum itself.
-#
 # We ask for the diagonal and for KFAC, over the same batches:
 
 # %%
@@ -84,14 +83,12 @@ likelihood = hk.Categorical()
 diag = hk.diagonal(model, batches, likelihood)
 kron = hk.kfac(model, batches, likelihood)
 
+# by_parameter() is in the model's order, so d lines up with theta_map.
 d = torch.cat([v.flatten() for v in diag.by_parameter().values()])
 n_data = diag.diagonal["4"].total_weight
 print(d.shape, n_data, diag.fisher)
 
 # %% [markdown]
-# Exact factors for four classes take four backward passes per batch, within `hk.EXACT_MAX_PASSES` (64), so `hk.diagonal` and `hk.kfac` both use them.
-# The order of `by_parameter()` is the order of the model's parameters, so `d` lines up with `theta_map`.
-#
 # On a model this small, we can build the GGN as a dense matrix with `torch.func`, $\sum_n J_n^\top H_n J_n$ with $H_n$ the softmax Hessian, and compare its diagonal:
 
 
@@ -117,8 +114,6 @@ ggn = torch.einsum("ncp,ncd,ndq->pq", J, H, J)
 print(torch.allclose(d, ggn.diagonal()))
 
 # %% [markdown]
-# The diagonal posterior precision is `d + tau`, one number per parameter.
-#
 # KFAC approximates the block of each layer by $N (G / W) \otimes (A / W)$, for the layer's weight and bias as one matrix `[D_out, D_in + 1]`.
 # Each factor is small, so we eigendecompose it.
 # The eigenvalues of the block are then the products $N \lambda^G_i \lambda^A_j$, and those of the posterior precision are $N \lambda^G_i \lambda^A_j + \tau$ (see [KFAC](kfac.py#a-kronecker-laplace-posterior)).
@@ -137,11 +132,8 @@ for name in layers:
 # %% [markdown]
 # ## The prior precision
 #
-# What $\tau$ should we take?
-# The weight decay of training, $\tau_0$, is one answer.
-# A better one is the $\tau$ that makes the data most likely, with the parameters integrated out.
-# This is the marginal likelihood $p(\mathcal{D} \mid \tau)$, and the Laplace approximation gives it in closed form.
-# For a Gaussian prior and $P$ parameters,
+# Rather than keep the weight decay of training, $\tau_0$, we take the $\tau$ that makes the data most likely with the parameters integrated out.
+# Laplace gives this marginal likelihood in closed form; for a Gaussian prior and $P$ parameters,
 #
 # $$
 # \log p(\mathcal{D} \mid \tau) \approx \log p(\mathcal{D} \mid \theta_\text{MAP}) - \frac{\tau}{2} \lVert \theta_\text{MAP} \rVert^2 + \frac{P}{2} \log \tau - \frac{1}{2} \sum_{i=1}^{P} \log (\lambda_i + \tau) ,
@@ -189,16 +181,7 @@ tau_diag, tau_kron = tune(lam_diag), tune(lam_kron)
 print(f"diagonal: tau = {tau_diag:.2f}, KFAC: tau = {tau_kron:.2f}")
 
 # %% [markdown]
-# A grid over $\log \tau$ finds the same maximum, within its spacing:
-
-# %%
-grid = torch.linspace(-4, 6, 201, dtype=torch.float64)
-values = torch.stack([log_marglik(g, lam_kron) for g in grid])
-print(f"KFAC on the grid: tau = {grid[values.argmax()].exp():.2f}")
-
-# %% [markdown]
-# We also check the formula itself against the definition: the log-likelihood plus the log-prior at the MAP estimate, plus $\frac{P}{2} \log 2\pi$, minus half the log-determinant of the dense posterior precision.
-# The dense KFAC precision is block-diagonal, one Kronecker product per layer:
+# The sum of logs is the log-determinant of the dense KFAC precision, which is block-diagonal, one Kronecker product per layer:
 
 # %%
 P = theta_map.numel()
@@ -208,21 +191,12 @@ blocks = [
 ]
 precision = torch.block_diag(*blocks) + tau_kron * torch.eye(P)
 
-prior = torch.distributions.MultivariateNormal(
-    torch.zeros(P), precision_matrix=tau_kron * torch.eye(P)
-)
-reference = (
-    log_lik
-    + prior.log_prob(theta_map)
-    + P / 2 * math.log(2 * math.pi)
-    - torch.logdet(precision) / 2
-)
-
-print(torch.allclose(log_marglik(tau_kron.log(), lam_kron), reference))
+log_det = (lam_kron + tau_kron).log().sum()
+print(torch.allclose(torch.logdet(precision), log_det))
 
 # %% [markdown]
 # The dense precision orders the parameters as KFAC does, each layer's `[W, b]` row by row, which isn't the order of `theta_map` (each weight, then its bias).
-# The prior and the log-determinant don't depend on the order, but the predictive below does.
+# The log-determinant doesn't depend on the order, but the predictive below does.
 #
 # ::: {.callout-note collapse="true" title="The math"}
 # Laplace approximates the log posterior by a quadratic at $\theta_\text{MAP}$, so the normalizer $p(\mathcal{D} \mid \tau)$ is a Gaussian integral:
@@ -240,20 +214,11 @@ print(torch.allclose(log_marglik(tau_kron.log(), lam_kron), reference))
 #
 # ## The linearized predictive
 #
-# To predict, we integrate the network's prediction over the posterior.
-# That integral has no closed form.
-# But the network is close to linear in $\theta$ near $\theta_\text{MAP}$:
-#
-# $$
-# f(x; \theta) \approx f(x; \theta_\text{MAP}) + J(x) (\theta - \theta_\text{MAP}) ,
-# $$
-#
-# with $J(x)$ the Jacobian of the logits in the parameters.
-# Under the posterior, the logits of this linearized network are Gaussian, $\mathcal{N}(m(x), V(x))$ with $m(x) = f(x; \theta_\text{MAP})$ and $V(x) = J(x) \Lambda^{-1} J(x)^\top$.
+# The network's prediction averaged over the posterior has no closed form.
+# Near $\theta_\text{MAP}$, though, the network is close to linear in $\theta$, $f(x; \theta) \approx f(x; \theta_\text{MAP}) + J(x) (\theta - \theta_\text{MAP})$, and that gives the Gaussian at the top, $\mathcal{N}(m(x), V(x))$ with $m(x) = f(x; \theta_\text{MAP})$ and $V(x) = J(x) \Lambda^{-1} J(x)^\top$.
 # This is also the right predictive for a GGN posterior, which is the posterior of the linearized network ([Immer et al., 2021](https://arxiv.org/abs/2008.08400)).
 #
-# For $K$ classes, $V(x)$ is $K \times K$.
-# We get the $K$ rows of $J(x)$ from `jacrev`, one vector-Jacobian product per class, and apply $\Lambda^{-1}$ to them in each layer's eigenbasis: rotate, divide by the eigenvalues, and rotate back.
+# For $K$ classes, $V(x)$ is $K \times K$, and we get the $K$ rows of $J(x)$ from `jacrev`, one vector-Jacobian product per class, and apply $\Lambda^{-1}$ to them in each layer's eigenbasis: rotate, divide by the eigenvalues, and rotate back.
 # For KFAC, with $Q_G$ and $Q_A$ the eigenbases of the layer and $P$ its matrix of eigenvalues, $\Lambda^{-1}$ maps a `[D_out, D_in + 1]` matrix $M$ to $Q_G \big( (Q_G^\top M Q_A) \oslash P \big) Q_A^\top$.
 # For $V$ we apply a square root of $\Lambda^{-1}$ instead: rotate each row and divide by the square roots of the eigenvalues; $V$ is then the inner product of the results.
 
@@ -351,16 +316,6 @@ def linearized(xb, tau, n=1000):
 
 
 # %% [markdown]
-# Its sample covariance should approach $V(x)$, up to Monte Carlo error, a couple of percent with 20,000 samples:
-
-# %%
-logits = linearized(x_test[:5], tau_kron, n=20_000)
-centred = logits - logits.mean(0)
-covariance = torch.einsum("snk,snl->nkl", centred, centred) / (20_000 - 1)
-
-print(f"{(covariance - dense).norm() / dense.norm():.3f}")
-
-# %% [markdown]
 # We predict on the test points, which come from the same blobs, and on the far points, 12 or more away from the origin, where there is no data at all:
 
 
@@ -387,11 +342,10 @@ report("MC far", linearized(x_far, tau_kron).softmax(-1).mean(0))
 
 # %% [markdown]
 # The accuracy doesn't move: the linearized predictive keeps the MAP's mean logits.
-# Its confidence drops, from 0.984 to 0.859 on the test points and from 0.985 to 0.791 on the far ones, where the MAP network is as confident as on the data.
+# Its confidence drops, from 0.984 to 0.867 on the test points and from 0.985 to 0.792 on the far ones, where the MAP network is as confident as on the data and where we want the drop.
 # A ReLU network's features grow away from the data, and with them $J(x)$ and $V(x)$ ([Kristiadi et al., 2020](https://arxiv.org/abs/2002.10118)).
-# On the test points the drop raises the NLL from 0.025 to 0.160: the MAP gets 99% of them right, so any doubt about them is penalized.
-# The far points have no labels, and there the lower confidence is what we want.
-# The probit approximates the Monte Carlo average, but it is more confident here, 0.924 against 0.859 on the test points, with an NLL of 0.087.
+# On the test points, which the MAP gets 99% right, the drop raises the NLL from 0.025 to 0.150.
+# The probit approximates the Monte Carlo average, but it is more confident here, 0.924 against 0.867 on the test points, with an NLL of 0.087.
 #
 # ## EKFAC
 #
@@ -407,21 +361,17 @@ eig_ekfac = {
 lam_ekfac = torch.cat([lam.flatten() for lam, _, _ in eig_ekfac.values()])
 tau_ekfac = tune(lam_ekfac)
 
-print(f"EKFAC: tau = {tau_ekfac:.2f}")
-print(f"trace: GGN {ggn.trace():.1f}, EKFAC {lam_ekfac.sum():.1f}")
-print(f"       KFAC {lam_kron.sum():.1f}")
-
-for name, lam, t in [
-    ("KFAC", lam_kron, tau_kron),
-    ("EKFAC", lam_ekfac, tau_ekfac),
-]:
-    print(f"{name}: log marginal likelihood {log_marglik(t.log(), lam):.1f}")
+traces = [ggn.trace(), lam_ekfac.sum(), lam_kron.sum()]
+print("trace: GGN {:.1f}, EKFAC {:.1f}, KFAC {:.1f}".format(*traces))
+kfac_ml = log_marglik(tau_kron.log(), lam_kron)
+ekfac_ml = log_marglik(tau_ekfac.log(), lam_ekfac)
+print(f"log marginal likelihood: KFAC {kfac_ml:.1f}, EKFAC {ekfac_ml:.1f}")
 
 report("EKFAC probit", probit(x_test, tau_ekfac, eig_ekfac), y_test)
 report("EKFAC far", probit(x_far, tau_ekfac, eig_ekfac))
 
 # %% [markdown]
-# EKFAC's trace is the GGN's, while KFAC's is about twice as large here.
+# EKFAC's trace is the GGN's, while KFAC's is about twice as large.
 # The marginal likelihood prefers EKFAC, -46.0 against -57.1, and its probit is less confident than KFAC's: 0.872 against 0.924 on the test points, and 0.810 against 0.867 on the far ones.
 #
 # ## Dense blocks and low rank
@@ -454,7 +404,7 @@ lows = {
 }
 
 # %% [markdown]
-# We check the predictive with all pairs against the inverse of the dense precision, block by block, on the five test points from above:
+# We check the predictive with all pairs against the dense precision's inverse on the five test points from above:
 
 # %%
 blocks = [n_data * b.matrix / b.total_weight for b in dense_blocks.values()]
@@ -468,11 +418,13 @@ print(torch.allclose(low, dense))
 # Then we tune $\tau$ and predict as before, with the eigenvalues that the top 20 leave out set to zero:
 
 # %%
+taus = {}
+
 for name, low in lows.items():
     mu = [n_data * layer.values / layer.total_weight for layer in low.values()]
     lam = torch.cat(mu)
     lam = torch.cat([lam, lam.new_zeros(P - len(lam))])
-    tau_low = tune(lam)
+    tau_low = taus[name] = tune(lam)
 
     marglik = log_marglik(tau_low.log(), lam)
     print(f"{name}: tau = {tau_low:.2f}, log marginal likelihood {marglik:.1f}")
@@ -482,12 +434,74 @@ for name, low in lows.items():
     report(f"{name} far", probit(x_far, tau_low, low, variance))
 
 # %% [markdown]
-# The dense blocks keep all of each layer's block, and the marginal likelihood prefers them to EKFAC, -39.2 against -46.0.
-# Their probit is about as confident as EKFAC's: 0.878 on the test points and 0.800 on the far ones.
-# The top 20 of 388 eigenvalues set the rest to zero, so in those directions the posterior keeps the prior's variance $1 / \tau$.
-# The predictive is less confident, 0.812 and 0.726.
-# Its marginal likelihood, -33.8, is that of a smaller GGN, so we don't compare it with the others.
+# The marginal likelihood prefers the dense blocks to EKFAC, -39.2 against -46.0, and their probit is about as confident: 0.878 on the test points and 0.800 on the far ones.
+# The top 20 of 388 eigenvalues set the rest to zero, so in those directions the posterior keeps the prior's variance $1 / \tau$, and the predictive is less confident, 0.812 and 0.726.
+# Its marginal likelihood, -33.8, is that of a smaller GGN, so we don't compare it.
 #
+# ## Side by side
+#
+# We draw the probit's confidence, the largest class probability, over the plane for the diagonal, KFAC and the dense blocks, each with its own $\tau$.
+# The diagonal posterior's precision is `d + tau`, so its $\Lambda^{-1}$ divides each parameter by $d_i + \tau$:
+
+
+# %%
+def diagonal_variance(xb, tau, d=d):
+    """V(x) = J Λ⁻¹ Jᵀ, [N, C, C], for the diagonal posterior."""
+
+    J = jacobian(xb)
+    return J / (d + tau) @ J.mT
+
+
+report("diag probit", probit(x_test, tau_diag, d, diagonal_variance), y_test)
+report("diag far", probit(x_far, tau_diag, d, diagonal_variance))
+
+side = torch.linspace(-25, 25, 61, dtype=torch.float64)
+plane = torch.stack(torch.meshgrid(side, side, indexing="xy"), -1)  # [y, x, 2]
+posteriors = {
+    "diagonal": (tau_diag, d, diagonal_variance),
+    "KFAC": (tau_kron, eig, logit_variance),
+    "dense blocks": (taus["dense"], lows["dense"], low_rank_variance),
+}
+confidence = {
+    name: probit(plane.reshape(-1, 2), *post).max(-1).values.reshape(61, 61)
+    for name, post in posteriors.items()
+}
+
+# %%
+#| code-fold: true
+#| code-summary: "The plotting code"
+#| fig-cap: "Away from the four blobs, the MAP net is near certain; the diagonal posterior lowers its confidence the most there (0.763 on average over the far points), KFAC the least (0.867)."
+from matplotlib.colors import LinearSegmentedColormap
+
+grey = "#888888"  # reads on the light and on the dark theme
+plt.rcParams.update({
+    "figure.facecolor": "none",
+    "text.color": grey,
+    "axes.edgecolor": grey,
+    "axes.labelcolor": grey,
+    "xtick.color": grey,
+    "ytick.color": grey,
+})  # fmt: skip
+teal = LinearSegmentedColormap.from_list(
+    "teal", ["#F3F4F6", "#0F766E", "#134E4A"]
+)
+
+fig, axes = plt.subplots(1, 4, figsize=(7, 2.5), width_ratios=[1, 1, 1, 0.05])
+
+for ax, (name, conf) in zip(axes, confidence.items(), strict=False):
+    image = ax.imshow(
+        conf, cmap=teal, vmin=0.5, vmax=1, origin="lower", extent=(-25, 25) * 2
+    )
+    ax.scatter(*x.T, s=0.5, color=grey)
+    ax.set_title(name, fontsize=10)
+    ax.set_xticks([])
+    ax.set_yticks([])
+
+fig.colorbar(image, cax=axes[-1], label="confidence")
+fig.tight_layout()
+plt.show()
+
+# %% [markdown]
 # ## Sampling the weights
 #
 # Why linearize at all?
@@ -510,9 +524,9 @@ for scale in (10, 100):
 
 # %% [markdown]
 # With the tuned $\tau$, the sampled predictive is far too uncertain on the test points, which the network fits well.
-# The GGN posterior is a Gaussian for the linearized network, and its samples reach far enough from $\theta_\text{MAP}$ that the real network no longer behaves like its linearization: other ReLUs switch on and off, and the logits move far from the MAP's.
-# A prior ten times stronger keeps the samples close enough to give about the probit's NLL (0.101 against 0.087), and a hundred times stronger gives about the MAP's (0.028 against 0.025), at the price of a smaller variance everywhere.
-# So weight sampling needs its own $\tau$, tuned on a validation set, say, and the marginal likelihood's choice is too small for it, while the linearized predictive works with that choice as it is.
+# The GGN posterior is a Gaussian for the linearized network, and its samples reach so far from $\theta_\text{MAP}$ that other ReLUs switch on and off and the logits move far from the MAP's.
+# A prior ten times stronger gives about the probit's NLL (0.099 against 0.087), and a hundred times stronger about the MAP's (0.029 against 0.025), with a smaller variance everywhere.
+# So weight sampling needs its own $\tau$, tuned on a validation set, say, while the linearized predictive works with the marginal likelihood's.
 #
 # ## A per-pixel variance map
 #
@@ -566,7 +580,8 @@ theta_seg = torch.cat([p.flatten() for p in seg_params.values()])
 with torch.no_grad():
     log_lik = -F.cross_entropy(seg(x_seg), y_seg, reduction="sum")
 
-lam = d_seg.float()
+grid = torch.linspace(-4, 6, 201, dtype=torch.float64)
+lam = d_seg.float()  # the sums are float64, the model float32
 values = torch.stack([log_marglik(g, lam, log_lik, theta_seg) for g in grid])
 tau_seg = grid[values.argmax()].exp().float()
 variance = {
@@ -577,8 +592,6 @@ variance = {
 print(f"tau = {tau_seg:.2f}")
 
 # %% [markdown]
-# The diagonal comes in float64, the default of `hk.diagonal` for its sums, and this model is in float32, so we cast it.
-#
 # We draw a new image and replace a $6 \times 6$ patch by noise with four times the standard deviation of the training images.
 # A sample of the diagonal posterior is $\sigma \odot z$, with $\sigma^2$ the posterior variances and $z$ standard normal, and the variance of the linearized logits over the samples, summed over the classes, is the map:
 
@@ -608,34 +621,22 @@ variance_map = logits.var(0).sum(1)[0]  # [16, 16]
 
 patch = torch.zeros(16, 16, dtype=torch.bool)
 patch[4:10, 4:10] = True
-print(
-    f"patch {variance_map[patch].mean():.1f}, rest {variance_map[~patch].mean():.1f}"
-)
+inside, outside = variance_map[patch].mean(), variance_map[~patch].mean()
+print(f"patch {inside:.1f}, rest {outside:.1f}")
 
 # %% [markdown]
-# With a diagonal posterior, the variance of logit $k$ is exactly $\sum_p J_{kp}^2 \sigma_p^2$.
-# This net is small enough for the dense Jacobian of all $3 \times 256$ logits, so we compare that with the sampled variance:
+# Here is the map next to the MAP's predictive entropy, each on its own scale:
 
 # %%
-jac = jacrev(lambda p: functional_call(seg, p, (image,)))(seg_params)
-J_seg = torch.cat([jac[k].reshape(3 * 256, -1) for k in seg_params], 1)
-sigma2 = torch.cat([v.flatten() for v in variance.values()])
-exact = (J_seg**2 @ sigma2).reshape(3, 16, 16)
-sampled_var = logits.var(0)[0]
-
-print(f"{(sampled_var - exact).norm() / exact.norm():.3f}")
-
-# %% [markdown]
-# With 500 samples, a variance estimate is off by about $\sqrt{2 / 500} \approx 0.06$, and that is what we see.
-# Here is the map next to the MAP's predictive entropy:
-
-# %%
+#| code-fold: true
+#| code-summary: "The plotting code"
+#| fig-cap: "The noise patch stands out in the variance map and barely shows in the entropy."
 with torch.no_grad():
     probs = seg(image).softmax(1)[0]
 
 entropy = torch.special.entr(probs).sum(0)  # -p log p, with 0 log 0 = 0
 
-fig, axes = plt.subplots(1, 3, figsize=(9, 3.2))
+fig, axes = plt.subplots(1, 3, figsize=(7, 2.5))
 panels = [
     (image[0].permute(1, 2, 0).sigmoid(), "image"),
     (entropy, "MAP entropy"),
@@ -643,15 +644,14 @@ panels = [
 ]
 
 for ax, (panel, title) in zip(axes, panels, strict=True):
-    ax.imshow(panel.numpy(), cmap="viridis")
-    ax.set_title(title)
+    ax.imshow(panel.numpy(), cmap=teal)  # the image is RGB and ignores it
+    ax.set_title(title, fontsize=10)
     ax.axis("off")
 
-plt.tight_layout()
+fig.tight_layout()
 plt.show()
 
 # %% [markdown]
-# The patch is bright in the variance map and mostly dark in the entropy.
 # The labels are a function of the input, so the MAP net labels the noise confidently, and its entropy stays low.
 # The variance is high because the data constrain the weights that make those predictions only weakly: inputs this large never appeared in training.
 # For class probabilities per pixel, average the softmax of the sampled logits, or apply the probit pixel by pixel with each pixel's logit variances.

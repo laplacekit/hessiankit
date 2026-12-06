@@ -5,6 +5,15 @@
 # ---
 #
 # Segmentation labels have void pixels (pixels whose label the loss ignores), and batches of sequences have padding. Neither should contribute to the GGN.
+# A mask $m_{n,t}$ marks the positions $t$ of example $n$ that count, 1 to keep and 0 to drop.
+# KFAC's $A$ then sums over the kept positions only and averages over their number $T_n$ (here with expand, see [KFAC](kfac.py)):
+#
+# $$
+# A = \sum_n \frac{1}{T_n} \sum_t m_{n,t}\, x_{n,t} x_{n,t}^\top , \qquad
+# T_n = \sum_t m_{n,t} .
+# $$
+#
+# $G$ and the diagonal drop the masked positions too, with one exception for masks on the output, below.
 # We start with a small segmentation model: a 3x3 convolution and a 1x1 head, mapping images `[N, 3, H, W]` to logits `[N, C, H, W]`, with the label 255 marking void pixels.
 
 # %%
@@ -92,8 +101,9 @@ lm = (
     nn.Sequential(nn.Linear(8, 16), nn.Tanh(), nn.Linear(16, 5)).double().eval()
 )
 lengths = torch.tensor([12, 3, 7, 12, 1])
-tokens = torch.randn(5, 12, 8, dtype=torch.float64)  # [N, T, D], padded
+tokens = torch.randn(5, 12, 8, dtype=torch.float64)  # [N, T, D]
 real = torch.arange(12) < lengths[:, None]  # [N, T]
+tokens[~real] = 2 * torch.randn(8, dtype=torch.float64)  # one pad embedding
 real = real[..., None]  # [N, T, 1], like logits [N, T, C]
 
 
@@ -126,6 +136,74 @@ for n in range(5):
 for name in ["0", "2"]:
     p, u = padded.kron[name], unpadded.kron[name]
     print(name, torch.allclose(p.a, u.a), torch.allclose(p.g, u.g))
+
+# %% [markdown]
+# Without the mask, the 25 pad tokens count as tokens.
+# They all carry the same pad embedding, so they add one large rank-one term to $A$.
+# We compare the first layer's $A / W$ with and without the mask, with expand as in the equation at the top:
+
+# %%
+with_mask, without = (
+    hk.compute(
+        lm, None, tokens, lm_factors, layers=["0"], kfac="expand", **mask
+    ).kron["0"]
+    for mask in ({"output_mask": real}, {})
+)
+a_mask = with_mask.a / with_mask.total_weight
+a_all = without.a / without.total_weight
+
+change = torch.linalg.norm(a_all - a_mask) / torch.linalg.norm(a_mask)
+print(f"relative change {change:.2f}")
+
+# %%
+#| code-fold: true
+#| code-summary: "The plotting code"
+#| fig-cap: "The mask keeps 35 of the 60 token positions; without it, the pad embedding adds one strong pattern across $A$."
+import matplotlib.pyplot as plt
+from matplotlib.colors import LinearSegmentedColormap
+
+grey = "#888888"  # reads on the light and on the dark theme
+plt.rcParams.update({
+    "figure.facecolor": "none",
+    "text.color": grey,
+    "axes.edgecolor": grey,
+    "axes.labelcolor": grey,
+    "xtick.color": grey,
+    "ytick.color": grey,
+})  # fmt: skip
+signed = LinearSegmentedColormap.from_list(
+    "signed", ["#C2410C", "#F3F4F6", "#0F766E"]
+)
+teal = LinearSegmentedColormap.from_list(
+    "teal", ["#F3F4F6", "#0F766E", "#134E4A"]
+)
+
+panels = {
+    "A with mask": a_mask,
+    f"without (change {change:.2f})": a_all,
+    "without − with": a_all - a_mask,
+}
+vmax = max(m.abs().max().item() for m in panels.values())
+fig, axes = plt.subplots(
+    1, 5, figsize=(7, 2.5), width_ratios=[1.6, 1, 1, 1, 0.05]
+)
+
+axes[0].imshow(real[..., 0], cmap=teal, vmin=0, vmax=1.4)
+axes[0].set_title("positions that count", fontsize=10)
+axes[0].set_xlabel("token t")
+axes[0].set_ylabel("sequence n")
+axes[0].set_xticks([])
+axes[0].set_yticks([])
+
+for ax, (title, m) in zip(axes[1:], panels.items(), strict=False):
+    image = ax.imshow(m, cmap=signed, vmin=-vmax, vmax=vmax)
+    ax.set_title(title, fontsize=10)
+    ax.set_xticks([])
+    ax.set_yticks([])
+
+fig.colorbar(image, cax=axes[-1])
+fig.tight_layout()
+plt.show()
 
 # %% [markdown]
 # This holds for the token model because its tokens don't interact.

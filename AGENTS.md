@@ -294,8 +294,13 @@ make docs-pages  # Cloudflare's build: frozen outputs only, no torch, own .venv-
 - Docstrings: Google style, short and plain. No marketing words.
 - API reference, docstrings, README and this file: impersonal, direct, short
   sentences.
-- Quickstart pages (`docs/quickstart/`): the author's voice ("we"), code first
-  and short, math only in a collapsed "The math" callout.
+- Quickstart pages (`docs/quickstart/`): the author's voice ("we"), short.
+  Math is visible and comes first: a short paragraph with the idea and the
+  defining equation, then the code, then a figure. Longer derivations go in a
+  collapsed "The math" callout. Figures use the shared style (transparent
+  background, grey text and axes, teal and orange maps, never magma) and
+  Inter Display, which `docs/ipython` sets for every page; pages don't set
+  fonts.
 - All prose: GitHub alerts (README) or Quarto callouts (docs) for notes; the
   `---` dash sparingly. The name is **hessiankit** in prose: `**hessiankit**`
   in the docs, `<code><b>hessiankit</b></code>` in the README. Code imports it
