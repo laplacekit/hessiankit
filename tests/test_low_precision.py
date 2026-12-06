@@ -480,5 +480,264 @@ def test_reuse_tolerance():
 
     assert _reuse_tolerance(torch.float64) == 1e-8
     assert _reuse_tolerance(torch.float32) == 1e-3
-    assert _reuse_tolerance(torch.bfloat16) == 0.125
-    assert _reuse_tolerance(torch.float16) == 0.015625
+    assert _reuse_tolerance(torch.bfloat16) == 2**-6
+    assert _reuse_tolerance(torch.float16) == 2**-9
+
+
+# The reuse check at large batches: LayerNorm unchecked, the other norms checked ------------
+
+
+def wide(norm: nn.Module, rows: int) -> tuple[nn.Module, Tensor]:
+    """A bfloat16 model `Linear, norm, Linear` on `rows` examples of one position, one output.
+
+    With a Gaussian likelihood the exact factor is the same at every example, so the norm's
+    output gradients have a nonzero mean per channel: the case where torch's bfloat16 sum
+    in the LayerNorm backward stagnates.
+    """
+
+    torch.manual_seed(0)
+    model = nn.Sequential(nn.Linear(4, 16), norm, nn.Linear(16, 1))
+
+    return model.to(torch.bfloat16).eval(), torch.randn(rows, 4, dtype=torch.bfloat16)
+
+
+@pytest.mark.parametrize("norm", [nn.LayerNorm, nn.RMSNorm], ids=["layernorm", "rmsnorm"])
+def test_a_trailing_norm_at_65536_rows_runs_and_is_right(norm):
+    model, x = wide(norm(16), 2**16)
+    y = torch.zeros(x.shape[0], 1, dtype=torch.bfloat16)
+    reference = deepcopy(model).to(DT)
+
+    got = hk.diagonal(model, [(x, y)], hk.Gaussian(), fisher="exact")
+    want = hk.diagonal(reference, [(x.to(DT), y.to(DT))], hk.Gaussian(), fisher="exact")
+
+    assert set(got.diagonal) == {"0", "1", "2"}
+    compare(got, want, torch.bfloat16)
+
+
+@pytest.mark.parametrize("norm", ["groupnorm", "batchnorm"])
+def test_a_channel_norm_at_65536_positions_runs(norm):
+    torch.manual_seed(0)
+    layer = nn.GroupNorm(4, 16) if norm == "groupnorm" else batchnorm(16)
+    body = [nn.Conv2d(2, 16, 1), layer, nn.AdaptiveAvgPool2d(1), nn.Flatten()]
+    model = nn.Sequential(*body, nn.Linear(16, 1)).to(torch.bfloat16).eval()
+    x = torch.randn(256, 2, 16, 16, dtype=torch.bfloat16)
+    y = torch.zeros(256, 1, dtype=torch.bfloat16)
+
+    got = hk.diagonal(model, [(x, y)], hk.Gaussian(), fisher="exact")
+    want = hk.diagonal(deepcopy(model).to(DT), [(x.to(DT), y.to(DT))], hk.Gaussian())
+
+    assert set(got.diagonal) == {"0", "1", "4"}
+    compare(got, want, torch.bfloat16)
+
+
+class MyLayerNorm(nn.LayerNorm):
+    """A LayerNorm subclass; its rule is inherited."""
+
+
+def test_a_layernorm_subclass_in_bfloat16_is_left_out_or_warns():
+    model, x = wide(MyLayerNorm(16), 8)
+    y = torch.zeros(8, 1, dtype=torch.bfloat16)
+
+    plan = hk.plan(model, (x, y), hk.Gaussian())
+
+    assert "1" not in plan.layers
+    assert (
+        "can't be checked in torch.bfloat16; run the model in float32" in plan.uncovered["1.weight"]
+    )
+
+    with pytest.warns(hk.HessiankitWarning, match="1: the reuse check is skipped"):
+        got = hk.diagonal(model, [(x, y)], hk.Gaussian(), layers=["0", "1", "2"])
+
+    assert set(got.diagonal) == {"0", "1", "2"}
+
+    # In float32 it is checked and covered.
+    assert "1" in hk.plan(model.float(), (x.float(), y.float()), hk.Gaussian()).layers
+
+
+class Tied(nn.Module):
+    """Two Linear layers with one weight."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.a = nn.Linear(5, 5)
+        self.b = nn.Linear(5, 5)
+        self.b.weight = self.a.weight
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.b(torch.tanh(self.a(x)))
+
+
+class ScaledReuse(nn.Module):
+    """A weight used again outside its layer, at a tenth."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc1 = nn.Linear(4, 5)
+        self.fc = nn.Linear(5, 5)
+
+    def forward(self, x: Tensor) -> Tensor:
+        h = torch.tanh(self.fc1(x))
+
+        return self.fc(h) + 0.1 * F.linear(h, self.fc.weight)
+
+
+class TenPercent(nn.Linear):
+    """A subclass whose output is 1.1 times its parent's."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        return 1.1 * super().forward(x)
+
+
+class TanhGroupNorm(nn.GroupNorm):
+    """A GroupNorm with a fused tanh, near-linear for small outputs."""
+
+    def forward(self, x: Tensor) -> Tensor:
+        return torch.tanh(super().forward(x))
+
+
+def tanh_norm_net() -> nn.Module:
+    torch.manual_seed(0)
+    norm = TanhGroupNorm(2, 4)
+
+    with torch.no_grad():
+        norm.weight.fill_(0.2)
+        norm.bias.zero_()
+
+    return nn.Sequential(nn.Conv2d(2, 4, 3, padding=1), norm, nn.Flatten(), nn.Linear(64, 3))
+
+
+@pytest.mark.parametrize(
+    ("make", "layers", "match"),
+    [
+        (Tied, ["a"], r"^a\.weight"),
+        (ScaledReuse, ["fc1", "fc"], r"^fc\.weight"),
+        (lambda: nn.Sequential(TenPercent(4, 3)), ["0"], r"(?s)^0\.weight.*TenPercent"),
+        (tanh_norm_net, ["0", "1", "3"], r"(?s)^1\.weight.*TanhGroupNorm"),
+    ],
+    ids=["tied", "reuse-0.1", "subclass-1.1", "tanh-groupnorm"],
+)
+def test_moderate_reuse_is_caught_in_bfloat16(make, layers, match):
+    torch.manual_seed(0)
+    model = make().to(torch.bfloat16).eval()
+    shape = (8, 2, 4, 4) if make is tanh_norm_net else (8, 5 if make is Tied else 4)
+    x = torch.randn(shape, dtype=torch.bfloat16)
+    y = torch.randint(0, 3, (8,))
+
+    with pytest.raises(hk.FunctionalReuseError, match=match):
+        hk.diagonal(model, [(x, y)], hk.Categorical(), layers=layers)
+
+    # A subclass is found by the discovery probe and left out.
+    if isinstance(model, nn.Sequential):
+        plan = hk.plan(model, (x, y), hk.Categorical())
+        subclass = "1" if make is tanh_norm_net else "0"
+
+        assert "output isn't" in plan.uncovered[f"{subclass}.weight"]
+
+
+# Likelihoods other than Categorical ---------------------------------------------------------
+
+
+def softmax_hessian(f: Tensor, y: Tensor | None) -> Tensor:
+    p = f.softmax(-1)
+
+    return torch.diag_embed(p) - p[..., :, None] * p[..., None, :]
+
+
+LIKELIHOODS = {
+    "huber": (lambda: hk.FromLoss(nn.HuberLoss(reduction="sum")), "float"),
+    "cross-entropy": (lambda: hk.FromLoss(nn.CrossEntropyLoss(reduction="sum")), "class"),
+    "from-hessian": (lambda: hk.FromHessian(softmax_hessian), "class"),
+    "bernoulli": (hk.Bernoulli, "binary"),
+    "gaussian": (hk.Gaussian, "float"),
+}
+
+
+def targets_for(kind: str, n: int, dtype: torch.dtype) -> Tensor:
+    torch.manual_seed(1)
+
+    if kind == "class":
+        return torch.randint(0, 5, (n,))
+
+    if kind == "binary":
+        return torch.randint(0, 2, (n, 5)).to(dtype)
+
+    return torch.randn(n, 5).to(dtype)
+
+
+@pytest.mark.parametrize("low", LOW, ids=str)
+@pytest.mark.parametrize("name", list(LIKELIHOODS))
+@pytest.mark.parametrize("method", ["diagonal", "kfac"])
+def test_other_likelihoods_match_float64(method, name, low):
+    make, kind = LIKELIHOODS[name]
+    lowered, reference = pair("mlp", low)
+    batches = [(x, targets_for(kind, x.shape[0], low)) for x, _ in lowered.batches]
+    ref_batches = [(x.to(DT), cast(y, DT)) for x, y in batches]
+    run = getattr(hk, method)
+
+    got = run(lowered.model, batches, make(), fisher="exact", dtype=torch.float32)
+    want = run(reference.model, ref_batches, make(), fisher="exact")
+
+    compare(got, want, low)
+
+
+@pytest.mark.parametrize("low", LOW, ids=str)
+@pytest.mark.parametrize("name", ["bernoulli", "gaussian"])
+def test_mc_is_reproducible(name, low):
+    make, kind = LIKELIHOODS[name]
+    lowered, _ = pair("mlp", low)
+    batches = [(x, targets_for(kind, x.shape[0], low)) for x, _ in lowered.batches]
+
+    def draw() -> dict[str, Tensor]:
+        gen = torch.Generator().manual_seed(0)
+        result = hk.kfac(lowered.model, batches, make(), fisher="mc", generator=gen)
+
+        return tensors(result)
+
+    first, second = draw(), draw()
+
+    for key, t in first.items():
+        assert torch.isfinite(t).all()
+        torch.testing.assert_close(t, second[key], rtol=0, atol=0)
+
+
+def test_autocast():
+    case = mlp()
+    model = deepcopy(case.model).float()
+    batches = [(x.float(), y) for x, y in case.batches]
+
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        plan = hk.plan(model, batches[0], hk.Categorical())
+        got = hk.diagonal(model, batches, hk.Categorical(), fisher="exact")
+
+    assert not plan.uncovered
+    want = hk.diagonal(
+        deepcopy(model).to(DT), [(x.to(DT), y) for x, y in batches], hk.Categorical()
+    )
+    compare(got, want, torch.bfloat16)
+
+
+def test_factors_round_once_from_float32():
+    torch.manual_seed(0)
+    f = (4 * torch.randn(6, 5)).to(torch.bfloat16)
+
+    got = hk.categorical(f, kind="exact")
+    want = hk.categorical(f.to(DT), kind="exact").vectors.to(torch.bfloat16)
+
+    assert got.vectors.dtype == torch.bfloat16
+    torch.testing.assert_close(got.vectors, want, rtol=0, atol=0)
+
+
+def test_dense_ggn_sums_in_float32():
+    from hessiankit.testing import dense_ggn
+
+    lowered, reference = pair("mlp", torch.bfloat16)
+    x = lowered.batches[0][0]
+
+    def factors(f: Tensor) -> hk.OutputFactors:
+        return hk.categorical(f, kind="exact")
+
+    got = dense_ggn(lowered.model, None, x, factors, layers=["4"])["4"]
+    want = dense_ggn(reference.model, None, x.to(DT), factors, layers=["4"])["4"]
+
+    assert got.dtype == torch.float32
+    assert relative(got, want) < TOLERANCE[torch.bfloat16]

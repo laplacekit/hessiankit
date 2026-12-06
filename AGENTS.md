@@ -96,14 +96,20 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   layers that run more than once and layers the output doesn't depend on (an
   auxiliary head). Trainable ones are reported, never dropped
   silently. A `LayerRule` passed through `rules=` covers a new layer type.
-- **Low precision:** bfloat16 and float16 models run through every front
-  door. The passes run in the model's dtype, the products and sums in
-  `dtype=`. The reuse check's tolerance comes from the dtype the layer ran
-  in (`_reuse_tolerance` in `_capture.py`): `1e-8` for float64, else
-  `max(1e-3, 16 * eps)`, so 0.125 for bfloat16. `hk.compute` without
-  `dtype=` sums in the output's dtype promoted to at least float32, so
-  never in bfloat16 or float16. `tests/test_low_precision.py` checks
-  each front door against float64 with the same rounded weights.
+- **Low precision:** bfloat16 and float16 models, and float32 models under
+  `torch.autocast`, run through every front door. The passes run in the
+  model's dtype; the output factors, `from_dense`'s `eigh`, `plan`'s
+  coherence and `testing.dense_ggn` work in at least float32; the products
+  and sums run in `dtype=` (`hk.compute` without it: the output's dtype,
+  at least float32). The reuse check's tolerance comes from the dtype the
+  layer ran in (`_reuse_tolerance` in `_capture.py`): `1e-8` for float64,
+  else `max(1e-3, 2 * eps)`, so 0.0156 for bfloat16. `nn.LayerNorm` in
+  bfloat16 or float16 isn't checked (`_skips_reuse_check`): torch's
+  backward sums its gradients in that dtype and can be off by more than
+  half at 65,536 rows. A plain `nn.LayerNorm` is covered anyway; a
+  subclass is left out under `layers=None` and warns when named.
+  `tests/test_low_precision.py` checks each front door against float64
+  with the same rounded weights.
 - **Results are sums, not posteriors.** Divide by `total_weight` for the
   per-example average. A Laplace posterior's precision is
   `n_data * sum / total_weight + tau` for the diagonal, and

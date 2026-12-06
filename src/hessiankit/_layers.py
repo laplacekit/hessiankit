@@ -8,7 +8,14 @@ import torch
 from torch import Tensor, nn
 from torch.utils.hooks import RemovableHandle
 
-from hessiankit._capture import Resolved, _reuse_tolerance, check_reuse, parameters, shown
+from hessiankit._capture import (
+    Resolved,
+    _reuse_tolerance,
+    _skips_reuse_check,
+    check_reuse,
+    parameters,
+    shown,
+)
 from hessiankit.errors import FunctionalReuseError, UnsupportedLayerError
 from hessiankit.rules import LayerRule, _rule_for, _rule_owner
 
@@ -20,7 +27,8 @@ class Probe:
     """What the probe forward left.
 
     `foreign` maps each module whose rule came from a parent class, and whose output on the
-    probe isn't that parent's, to the parent class.
+    probe isn't that parent's, to the parent class. `unchecked` maps each such module that
+    the reuse check can't run on (a LayerNorm subclass in half precision) to its dtype.
     """
 
     output: Any
@@ -28,6 +36,7 @@ class Probe:
     inputs: Mapping[int, Tensor]
     reached: frozenset[int]
     foreign: Mapping[int, type[nn.Module]] = field(default_factory=dict)
+    unchecked: Mapping[int, torch.dtype] = field(default_factory=dict)
 
 
 def probe(
@@ -89,6 +98,7 @@ def probe(
 
     reached: set[int] = set()
     foreign: dict[int, type[nn.Module]] = {}
+    unchecked: dict[int, torch.dtype] = {}
 
     if isinstance(output, Tensor) and output.requires_grad and zeros:
         keys = list(zeros)
@@ -105,13 +115,15 @@ def probe(
 
         for key, layer in candidates.items():
             if key in reached and key in grads and counts.get(key) == 1 and key in saved:
-                if not _reuse_holds(layer, saved[key], grads[key], by_name):
+                if _skips_reuse_check(layer, grads[key].dtype):
+                    unchecked[key] = grads[key].dtype
+                elif not _reuse_holds(layer, saved[key], grads[key], by_name):
                     foreign[key] = layer.rule_of
 
     if isinstance(output, Tensor):
         output = output.detach()
 
-    return Probe(output, counts, saved, frozenset(reached), foreign)
+    return Probe(output, counts, saved, frozenset(reached), foreign, unchecked)
 
 
 def inherited(model: nn.Module, rules: Mapping[type[nn.Module], LayerRule]) -> dict[int, Resolved]:
@@ -275,6 +287,14 @@ def why_not(
         rule.check(sub, run.inputs[id(sub)], path)
     except UnsupportedLayerError as error:
         return f"its rule refuses its input: {error}"
+
+    dtype = run.unchecked.get(id(sub))
+
+    if dtype is not None:
+        return (
+            f"its class {type(sub).__name__} subclasses nn.LayerNorm, whose rule can't be "
+            f"checked in {dtype}; run the model in float32 to cover it"
+        )
 
     parent = run.foreign.get(id(sub))
 

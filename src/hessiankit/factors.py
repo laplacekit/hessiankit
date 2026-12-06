@@ -275,6 +275,10 @@ def categorical(
     """
 
     _check_options(f, kind, grouping, mc_samples)
+
+    # In at least float32, rounded once at the end: a bfloat16 softmax is coarse.
+    out, f = f.dtype, f.to(_working(f.dtype))
+
     if not -f.ndim <= class_dim < f.ndim:
         raise FactorError(
             f"class_dim {class_dim} is out of range for f of shape {tuple(f.shape)} "
@@ -313,7 +317,7 @@ def categorical(
         y = _need_targets(targets, shape, "class indices")
         v = (torch.nn.functional.one_hot(y.long(), c).to(p.dtype) - p).unsqueeze(0)
 
-    return OutputFactors(v.movedim(-1, cd + 1))
+    return OutputFactors(v.movedim(-1, cd + 1).to(out))
 
 
 def bernoulli(
@@ -350,6 +354,9 @@ def bernoulli(
     """
 
     _check_options(f, kind, grouping, mc_samples)
+
+    # In at least float32, rounded once at the end: a bfloat16 sigmoid is coarse.
+    out, f = f.dtype, f.to(_working(f.dtype))
     p = torch.sigmoid(f)
 
     if targets is not None:
@@ -369,7 +376,7 @@ def bernoulli(
         y = _need_targets(targets, f.shape, "labels")
         v = (y.to(p.dtype) - p).unsqueeze(0)
 
-    return OutputFactors(v)
+    return OutputFactors(v.to(out))
 
 
 def gaussian(
@@ -409,6 +416,9 @@ def gaussian(
     """
 
     _check_options(f, kind, grouping, mc_samples)
+
+    # In at least float32, rounded once at the end.
+    out, f = f.dtype, f.to(_working(f.dtype))
     sd = torch.as_tensor(sigma, dtype=f.dtype, device=f.device)
 
     try:
@@ -439,7 +449,7 @@ def gaussian(
         y = _need_targets(targets, f.shape, "targets")
         v = ((y.to(f.dtype) - f) / sd**2).unsqueeze(0)
 
-    return OutputFactors(v)
+    return OutputFactors(v.to(out))
 
 
 def from_dense(hessian: Tensor, output_shape: tuple[int, ...]) -> OutputFactors:
@@ -447,8 +457,9 @@ def from_dense(hessian: Tensor, output_shape: tuple[int, ...]) -> OutputFactors:
 
     With `H = Q diag(lambda) Q^T`, factor `e` is `sqrt(|lambda_e|) q_e` with sign
     `sign(lambda_e)`, so indefinite Hessians work too. An eigenvalue within
-    `eps * K * max|lambda|` of zero (`eps` of the dtype) counts as zero and gets sign +1,
-    so a PSD Hessian gives positive signs only.
+    `eps * K * max|lambda|` of zero (`eps` of the Hessian's dtype) counts as zero and gets
+    sign +1, so a PSD Hessian gives positive signs only. The decomposition runs in at least
+    float32, and the factors come back in the Hessian's dtype.
 
     The factors keep the graph of `hessian`, through `torch.linalg.eigh`. Its gradient is
     not defined at repeated or zero eigenvalues; pass `hessian.detach()` when the factors
@@ -478,11 +489,19 @@ def from_dense(hessian: Tensor, output_shape: tuple[int, ...]) -> OutputFactors:
             f"but the hessian is {k} x {k}"
         )
 
-    lam, q = torch.linalg.eigh(h)
-    v = (q * lam.abs().sqrt().unsqueeze(-2)).permute(2, 0, 1)
+    # In at least float32: torch has no eigh in bfloat16 or float16, and it would be unstable.
+    lam, q = torch.linalg.eigh(h.to(_working(h.dtype)))
+    v = (q * lam.abs().sqrt().unsqueeze(-2)).permute(2, 0, 1).to(h.dtype)
 
-    # Rounding leaves a zero eigenvalue of a PSD Hessian at -1e-17, say: that is a zero.
-    tol = torch.finfo(lam.dtype).eps * k * lam.abs().amax(-1, keepdim=True)
+    # Rounding leaves a zero eigenvalue of a PSD Hessian at -1e-17, say: that is a zero. The
+    # rounding is the Hessian's own, so the tolerance takes its dtype's epsilon.
+    tol = torch.finfo(h.dtype).eps * k * lam.abs().amax(-1, keepdim=True)
     signs = torch.where(lam < -tol, -1.0, 1.0).to(h.dtype).T
 
     return OutputFactors(v.reshape(k, h.shape[0], *output_shape), signs.contiguous())
+
+
+def _working(dtype: torch.dtype) -> torch.dtype:
+    """The dtype the factors are computed in: `dtype` promoted to at least float32."""
+
+    return torch.promote_types(dtype, torch.float32)

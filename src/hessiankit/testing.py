@@ -63,7 +63,8 @@ def dense_ggn(
         weights: Example weights `[N]`; `None` weighs every example 1.
 
     Returns:
-        By layer, the block `[P, P]`, `P` the number of the layer's weight and bias entries.
+        By layer, the block `[P, P]`, `P` the number of the layer's weight and bias entries,
+            in the output's dtype promoted to at least float32.
 
     Examples:
         >>> import torch, hessiankit as hk
@@ -93,19 +94,22 @@ def dense_ggn(
     fac = factors(f)
     n = f.shape[0]
     jac = jacrev(output)(wanted)  # by name, [*f.shape, *param.shape]
-    v = fac.vectors.reshape(fac.num, n, -1).to(f.dtype)
-    s = torch.ones(fac.num, n, dtype=f.dtype, device=f.device)
+
+    # The products and sums in at least float32, as `compute` without `dtype=`.
+    dt = torch.promote_types(f.dtype, torch.float32)
+    v = fac.vectors.reshape(fac.num, n, -1).to(dt)
+    s = torch.ones(fac.num, n, dtype=dt, device=f.device)
 
     if fac.signs is not None:
-        s = fac.signs.to(f.dtype)
+        s = fac.signs.to(dt)
 
     if weights is not None:
-        s = s * weights.to(f.dtype)
+        s = s * weights.to(dt)
 
     blocks: dict[str, Tensor] = {}
 
     for layer, ns in names.items():
-        j = torch.cat([jac[name].reshape(n, v.shape[-1], -1) for name in ns], -1)
+        j = torch.cat([jac[name].reshape(n, v.shape[-1], -1).to(dt) for name in ns], -1)
         u = torch.einsum("enk,nkp->enp", v, j)  # J_n^T v_ne
         blocks[layer] = torch.einsum("en,enp,enq->pq", s, u, u)
 

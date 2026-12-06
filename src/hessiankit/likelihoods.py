@@ -670,10 +670,15 @@ class FromLoss:
                 f"{tuple(targets.shape)}"
             )
 
-        # One row per example and position.
+        # One row per example and position, in at least float32: the loss Hessian and its
+        # eigendecomposition aren't formed in bfloat16 or float16.
         rows = math.prod(lead)
-        f_rows = f.reshape(rows, *event)
+        work = torch.promote_types(f.dtype, torch.float32)
+        f_rows = f.reshape(rows, *event).to(work)
         y_rows = targets.reshape(rows, *targets.shape[start:])
+
+        if y_rows.is_floating_point():
+            y_rows = y_rows.to(torch.promote_types(y_rows.dtype, work))
         exact = fisher == "exact"
         inner = torch.func.hessian(self.loss) if exact else torch.func.grad(self.loss)
 
@@ -706,11 +711,13 @@ class FromLoss:
             ) from error
 
         if not exact:
-            return OutputFactors(-out.reshape(f.shape).unsqueeze(0))
+            return OutputFactors(-out.reshape(f.shape).unsqueeze(0).to(f.dtype))
 
         k = math.prod(event)
+        fac = _hessian_factors(out.reshape(*lead, k, k), f, start, grouping)
+        signs = None if fac.signs is None else fac.signs.to(f.dtype)
 
-        return _hessian_factors(out.reshape(*lead, k, k), f, start, grouping)
+        return OutputFactors(fac.vectors.to(f.dtype), signs)
 
     def fishers(self) -> frozenset[Fisher]:
         """`"exact"` and `"empirical"`."""

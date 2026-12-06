@@ -815,15 +815,17 @@ def _coherence(
         gen = torch.Generator(device=f.device).manual_seed(0)
         fac = likelihood.factors(f, targets, fisher=fisher, generator=gen, grouping="full")
         shape = fac.vectors.shape[:2]
-        xi = torch.randint(0, 2, shape, generator=gen, device=f.device).to(f.dtype) * 2 - 1
+        # The sum over the factors in at least float32, rounded once at the end.
+        work = torch.promote_types(f.dtype, torch.float32)
+        xi = torch.randint(0, 2, shape, generator=gen, device=f.device).to(work) * 2 - 1
 
         if fac.signs is not None:
             negative = bool((fac.signs < 0).any())
-            xi = xi * fac.signs.clamp_min(0).to(f.dtype).sqrt()
+            xi = xi * fac.signs.clamp_min(0).to(work).sqrt()
 
-        v = torch.einsum("en,en...->n...", xi, fac.vectors.to(f.dtype))
+        v = torch.einsum("en,en...->n...", xi, fac.vectors.to(work))
 
-        return OutputFactors(v.unsqueeze(0))
+        return OutputFactors(v.unsqueeze(0).to(f.dtype))
 
     pm = None if position_mask is None else position_mask(inputs)
 

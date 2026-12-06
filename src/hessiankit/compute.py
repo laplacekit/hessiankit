@@ -11,6 +11,7 @@ from torch.func import functional_call
 from hessiankit._capture import (
     Resolved,
     _reuse_tolerance,
+    _skips_reuse_check,
     backward,
     forward,
     parameters,
@@ -392,7 +393,14 @@ def _run(
                 # The check compares with autograd's gradient, so it takes the layer's input
                 # and output gradient as they were, before any mask, at the tolerance of the
                 # dtype they were captured in.
-                tol = _reuse_tolerance(run.grads[name].dtype)
+                captured = run.grads[name].dtype
+
+                if name in unchecked and _skips_reuse_check(layer, captured):
+                    _warn_unchecked(layer, captured)
+                    unchecked.discard(name)
+                    del raw[name]
+
+                tol = _reuse_tolerance(captured)
 
                 if name in unchecked and reuse_check(layer, d, raw[name], grads, tol):
                     unchecked.discard(name)
@@ -555,6 +563,26 @@ def _with_bias(x: Tensor, has_bias: bool) -> Tensor:
         return x
 
     return torch.cat([x, x.new_ones(*x.shape[:-1], 1)], -1)
+
+
+def _warn_unchecked(layer: Resolved, dtype: torch.dtype) -> None:
+    """Warn that the reuse check is skipped on a LayerNorm subclass in half precision.
+
+    A plain `nn.LayerNorm` runs torch's own forward, so only a weight also used elsewhere
+    would go unnoticed, and it gets no warning.
+    """
+
+    if type(layer.module) is nn.LayerNorm:
+        return
+
+    warnings.warn(
+        f"{layer.name}: the reuse check is skipped in {dtype}, where torch's LayerNorm "
+        f"backward is too coarse to compare with, so a forward of "
+        f"{type(layer.module).__name__} that isn't nn.LayerNorm's goes unnoticed. Run the "
+        f"model in float32 to check it",
+        HessiankitWarning,
+        stacklevel=2,
+    )
 
 
 def _check_factors(fac: OutputFactors, f: Tensor) -> None:

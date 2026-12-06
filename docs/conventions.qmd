@@ -276,26 +276,36 @@ Curvlinops unfolds convolution inputs with zero padding whatever the padding mod
 
 ## Low precision
 
-A bfloat16 or float16 model works with every front door as it is.
-The forward pass, the output factors and the backward passes run in the model's dtype.
+A bfloat16 or float16 model works with every front door as it is, and so does a float32 model under `torch.autocast`.
+The forward and backward passes run in the model's dtype, and so do the norm rules' recomputed $\hat x$.
+The output factors are computed in at least float32 from the model's output and rounded once to its dtype; `from_dense` decomposes the Hessian in at least float32 too, and `hk.FromLoss` forms it there.
 Each layer's inputs and output gradients are then cast to `dtype=` (float64 by default, or float32), and the products and sums run in that dtype.
+`hk.compute` without `dtype=` sums in the output's dtype promoted to at least float32, so a bfloat16 or float16 model gives float32 results there: with an 8-bit mantissa, a long bfloat16 sum of small products drops terms.
 **hessiankit** returns the sums and inverts nothing.
 KFAC is unstable in low precision because of its inverses and eigendecompositions (SINGD, Lin et al., ICML 2024), so take those in float32 or float64, the dtype the result is already in.
 There is no loss scaling for float16.
 
 The error was measured per layer, as the relative Frobenius error against the same model in float64 with the Categorical likelihood.
-The models were an MLP, a conv net with GroupNorm, transformers up to width 256, 64 tokens and a vocabulary of 1000, and a 12-block MLP with LayerNorm.
+The models were an MLP, a conv net with GroupNorm, transformers up to width 256, 64 tokens and a vocabulary of 1000, and a 12-block MLP with LayerNorm, all freshly initialized, so their logits were small.
 In bfloat16 the diagonal and the KFAC factors were within 0.2 to 2% of float64, in float16 within 0.02 to 1%, and no entry underflowed to zero.
+The error grows with the logits, since bfloat16 logits are $|f| / 256$ apart.
+On an MLP whose head was scaled up, the bfloat16 error was 0.7% at a median top probability of 0.77, then 2.2%, 16% and 62% with the head 4, 16 and 64 times larger again; in float16 it was 0.1%, 0.3%, 2.4% and 6.9%, and at the largest head 64 diagonal entries underflowed to zero.
+This error comes from the model's forward pass in low precision, before **hessiankit** sees the output.
 
 The reuse check compares autograd's gradient of each weight with the one rebuilt from the layer's input and output gradient.
-The two sum the same products in another order, so in low precision they differ by rounding, up to 1.5% in bfloat16 and 0.2% in float16.
-The check's relative tolerance follows the dtype the layer ran in: $10^{-8}$ in float64, and $\max(10^{-3}, 16\,\epsilon)$ otherwise, with $\epsilon$ the dtype's machine epsilon.
-That is $10^{-3}$ in float32, 0.0156 in float16 and 0.125 in bfloat16.
-A weight used again outside its layer (`F.linear(h, fc.weight)`) doubles its gradient, and so does a subclass that returns `2 * super().forward(x)`; the check raises on both in bfloat16.
-A reuse that changes the gradient by less than the tolerance passes.
+The two sum the same products in another order, so in low precision they differ by rounding: about 2e-3 in bfloat16 and 3e-4 in float16 for the linear, convolution, RMSNorm, GroupNorm and BatchNorm rules, whatever the batch size.
+The check's relative tolerance follows the dtype the layer ran in: $10^{-8}$ in float64, and $\max(10^{-3}, 2\,\epsilon)$ otherwise, with $\epsilon$ the dtype's machine epsilon.
+That is $10^{-3}$ in float32, 0.00195 in float16 and 0.0156 in bfloat16.
+A reuse that changes a weight's gradient by less than that passes, and the layer's GGN block is then off by up to about twice the tolerance: 3% in bfloat16.
+In bfloat16 the check raises on a weight used again outside its layer at a tenth of its size (`fc(h) + 0.1 * F.linear(h, fc.weight)`), on a subclass that returns `1.1 * super().forward(x)`, on a tied weight and on a GroupNorm subclass with a fused `tanh` in its near-linear range.
 
-`hk.compute` without `dtype=` sums in the output's dtype promoted to at least float32, so a bfloat16 or float16 model gives float32 results there.
-In bfloat16, with an 8-bit mantissa, a long running sum of small products would drop terms.
+`nn.LayerNorm` in bfloat16 and float16 is the exception: there the check doesn't run.
+torch's backward of `nn.LayerNorm` sums the weight's and bias's gradients over the rows in the model's dtype, so autograd's own gradient, the check's reference, is the noise.
+At 65,536 rows it was 17% off in bfloat16 with zero-mean output gradients and 93% off when they had a mean of 1 (float16: 2.3% and 50%).
+**hessiankit**'s result for the layer is unaffected, since it is rebuilt from $\hat x$ and the output gradients in `dtype=`.
+A plain `nn.LayerNorm` is covered without the check: its forward is torch's own, and the only thing that goes unnoticed is a weight also used outside it.
+A subclass of `nn.LayerNorm` (timm's `LayerNormAct`, say) can't be told apart from a different computation, so the front door leaves it out and lists it in `uncovered`; named in `layers=`, it is computed with a `HessiankitWarning` that the check was skipped.
+A run of the model in float32, on a small batch, gives the full check on every layer.
 
 ## Per-step use
 
@@ -312,6 +322,7 @@ Left out of the front door's defaults and listed in `result.uncovered` with the 
 
 - Layers without a rule: everything but `nn.Linear`, `nn.Conv1d`, `nn.Conv2d`, the norms of [Norm layers](#norm-layers) and their subclasses, so `nn.Embedding`, `nn.MultiheadAttention`, `nn.Conv3d`, `nn.ConvTranspose2d`, GPT-2's `Conv1D` and a model's own norm class, such as Llama's `LlamaRMSNorm`. A `LayerRule` in `rules=` covers any of them ([Your own layers](quickstart/layers.py)). A subclass takes its parent's rule.
 - Subclasses whose output isn't their parent's, such as a norm with a fused activation (timm's `BatchNormAct2d`): the reuse check finds them on the first batch. Named in `layers=`, they raise `FunctionalReuseError`.
+- A subclass of `nn.LayerNorm` in bfloat16 or float16, which the reuse check can't run on (see [Low precision](#low-precision)). Named in `layers=`, it is computed with a `HessiankitWarning`.
 - A BatchNorm in training mode or without running statistics, which its rule refuses.
 - Frozen layers, and a layer whose bias alone is frozen (the whole layer).
 - Tied weights, and layers that run more than once in the forward pass.

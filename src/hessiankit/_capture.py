@@ -14,7 +14,7 @@ from hessiankit.errors import (
     FunctionalReuseError,
     UnsupportedLayerError,
 )
-from hessiankit.rules import LayerRule, _rule_owner
+from hessiankit.rules import LayerNormRule, LayerRule, _rule_owner
 
 
 @dataclass(frozen=True)
@@ -270,15 +270,29 @@ def _reuse_tolerance(dtype: torch.dtype) -> float:
     """The relative tolerance of `check_reuse` for tensors captured in `dtype`.
 
     The rebuilt gradient and autograd's sum the same products in another order, so they
-    differ by rounding in the model's dtype, up to about 2e-3 relative in float16 and 2e-2
-    in bfloat16. Sixteen times the dtype's epsilon, at least 1e-3, is above that and well
-    below what reuse adds: a weight used twice doubles its gradient.
+    differ by rounding in the model's dtype: about 2e-3 relative in bfloat16 and 3e-4 in
+    float16 for the linear, convolution and norm rules, flat in the batch size. Twice the
+    dtype's epsilon, at least 1e-3, is above that: 0.0156 in bfloat16, 0.00195 in float16.
+    A reuse that changes a weight's gradient by less passes, and the GGN block of that
+    layer is then off by up to about twice the tolerance.
     """
 
     if dtype == torch.float64:
         return 1e-8
 
-    return max(1e-3, 16 * torch.finfo(dtype).eps)
+    return max(1e-3, 2 * torch.finfo(dtype).eps)
+
+
+def _skips_reuse_check(layer: Resolved, dtype: torch.dtype) -> bool:
+    """Whether `check_reuse` can't run on the layer in `dtype`: a LayerNorm in half precision.
+
+    torch's backward of `nn.LayerNorm` sums the weight's and bias's gradients over the rows
+    in the model's dtype. In bfloat16 and float16 that sum stagnates once the running total
+    outgrows its terms, so autograd's own gradient, the check's reference, can be off by
+    more than half at 65,536 rows. The other rules' gradients stay accurate.
+    """
+
+    return isinstance(layer.rule, LayerNormRule) and dtype in (torch.bfloat16, torch.float16)
 
 
 def check_reuse(
