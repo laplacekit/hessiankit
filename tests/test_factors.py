@@ -352,7 +352,7 @@ def test_categorical_bad_targets_raise():
     with pytest.raises(hk.FactorError, match="class indices"):
         hk.categorical(f, kind="empirical", targets=torch.zeros(4))
 
-    with pytest.raises(hk.FactorError, match="range"):
+    with pytest.raises(hk.FactorError, match=r"in \[0, 3\); got 0\.\.3"):
         hk.categorical(f, kind="empirical", targets=torch.tensor([0, 1, 2, 3]))
 
 

@@ -95,7 +95,7 @@ def by_hand(
             kfac=form,
             weights=weights,
             dtype=DT,
-            a_positions=a,
+            a_positions=None if form is None else a,
             **only(hand_masks(name, x, y), [f"m.{n}" for n in layers]),
         )
 
@@ -400,7 +400,7 @@ def test_bernoulli_with_void_pixels_through_the_front_door(method):
         output_mask=keep,
         event_axes=(),
         dtype=DT,
-        a_positions="support",
+        a_positions="support" if method == "kfac" else None,
     )
 
     assert_same(got, want)
@@ -647,7 +647,7 @@ class Signed(nn.Module):
 
 def test_form_and_warning_come_from_the_first_batch():
     torch.manual_seed(0)
-    model = Signed().to(DT)
+    model = Signed().to(DT).eval()
     y = torch.randint(0, 2, (4, 1)).to(DT)
 
     def batch(sign: float):

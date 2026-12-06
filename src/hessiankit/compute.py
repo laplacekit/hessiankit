@@ -1,5 +1,6 @@
 """`compute`: one forward, one backward pass per output factor, and the reductions."""
 
+import warnings
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any, get_args
 
@@ -10,7 +11,13 @@ from torch.func import functional_call
 from hessiankit._capture import Resolved, backward, forward, parameters, resolve
 from hessiankit._capture import check_reuse as reuse_check
 from hessiankit._reduce import check_output_mask, check_weights, counted, layer_masks
-from hessiankit.errors import CaptureError, FactorError
+from hessiankit.errors import (
+    ArgumentTypeError,
+    CaptureError,
+    ConfigurationError,
+    FactorError,
+    HessiankitWarning,
+)
 from hessiankit.factors import OutputFactors
 from hessiankit.reductions import (
     KFAC,
@@ -45,8 +52,8 @@ def compute(
     check_reuse: bool = True,
     create_graph: bool = False,
     chunk_bytes: int = 2**28,
-    a_positions: APositions = "all",
-    conv_groups: ConvGroups = "separate",
+    a_positions: APositions | None = None,
+    conv_groups: ConvGroups | None = None,
     reductions: Mapping[str, Reduction] | None = None,
 ) -> Result:
     """The exact GGN diagonal, the KFAC factors, or any reduction, of a batch, by layer.
@@ -75,7 +82,8 @@ def compute(
     no unmasked position does not count). A mask derived from `output_mask` is weaker: it
     leaves output gradients alone (see `output_mask`). Works under `torch.no_grad()` too,
     also with `create_graph`. The model runs in the mode it is in: call `module.eval()`
-    first, or batch statistics couple the examples and dropout makes the result random.
+    first, or batch statistics couple the examples and dropout makes the result random (a
+    module in training mode gets a `HessiankitWarning`).
 
     Args:
         module: The model. It is never changed, buffers included, and needs no
@@ -136,11 +144,13 @@ def compute(
             layer's output gradient is nonzero for at least one output factor: a head that
             runs on every token of which one is kept gets the kept token's `A`. Neither
             changes `G`, the diagonal or `total_weight`. The front door passes `"support"`.
-            For `kfac=` only.
+            For `kfac=` only: given without it, it raises `ConfigurationError` (a KFAC in
+            `reductions=` takes it as `hk.KFAC(a_positions=...)`). `None` takes `"all"`.
         conv_groups: `"separate"` gives a grouped convolution one `A` and one `G` per
             group, stacked on a leading axis (`LayerKron`); `"average"` averages its inputs
             over the groups and keeps one full `G`, as Curvlinops 3.0.1 does. Layers with
-            one group are the same either way. For `kfac=` only.
+            one group are the same either way. For `kfac=` only, as `a_positions`. `None`
+            takes `"separate"`.
         reductions: Reductions by name, each run on every layer in the same pass. The name
             `"diagonal"` takes an `hk.Diagonal` and `"kron"` an `hk.KFAC`, whose states go
             to `Result.diagonal` and `Result.kron`; any other name's states go to
@@ -164,26 +174,38 @@ def compute(
             names a layer not requested; or `output_mask` is given and
             a layer with neither `T = P` nor `T = 1` has no entry in `masks`. All before any
             backward pass.
-        ValueError: Nothing is requested, `kfac` is not `None`, `"expand"` or `"reduce"`, a
-            layer is listed twice, `params` has a name the module doesn't have,
-            `chunk_bytes` is below 1, `a_positions` is not `"all"` or `"support"`,
-            `conv_groups` is not `"separate"` or `"average"`, a
-            shorthand is also in `reductions`, or `"diagonal"` or `"kron"` names a reduction
-            of another type.
-        TypeError: A value of `reductions` is not a `Reduction`.
+        ConfigurationError: Nothing is requested; `kfac` is not `None`, `"expand"` or
+            `"reduce"`; a layer is listed twice; `params` has a name the module doesn't
+            have; `chunk_bytes` is below 1; `a_positions` or `conv_groups` is given without
+            `kfac=` or is not one of its values; a shorthand is also in `reductions`; or
+            `"diagonal"` or `"kron"` names a reduction of another type.
+        ArgumentTypeError: `reductions` is not a mapping, or a value of it is not a
+            `Reduction`.
+
+    Warns:
+        HessiankitWarning: The module or a submodule is in training mode.
     """
 
     if kfac is not None and (isinstance(kfac, bool) or kfac not in get_args(KFACType)):
-        raise ValueError(f"kfac must be None, 'expand' or 'reduce'; got {kfac!r}")
+        raise ConfigurationError(f"kfac must be None, 'expand' or 'reduce'; got {kfac!r}")
 
-    if a_positions not in get_args(APositions):
-        raise ValueError(f"a_positions must be 'all' or 'support'; got {a_positions!r}")
+    for option, value in (("a_positions", a_positions), ("conv_groups", conv_groups)):
+        if value is not None and kfac is None:
+            raise ConfigurationError(
+                f"{option}={value!r} applies to kfac= only, and kfac= is not given. For a KFAC "
+                f"in reductions=, put it on hk.KFAC(..., {option}={value!r}) there"
+            )
 
-    if conv_groups not in get_args(ConvGroups):
-        raise ValueError(f"conv_groups must be 'separate' or 'average'; got {conv_groups!r}")
+    if a_positions is not None and a_positions not in get_args(APositions):
+        raise ConfigurationError(f"a_positions must be 'all' or 'support'; got {a_positions!r}")
+
+    if conv_groups is not None and conv_groups not in get_args(ConvGroups):
+        raise ConfigurationError(
+            f"conv_groups must be 'separate' or 'average'; got {conv_groups!r}"
+        )
 
     if isinstance(chunk_bytes, bool) or chunk_bytes < 1:
-        raise ValueError(f"chunk_bytes must be at least 1; got {chunk_bytes}")
+        raise ConfigurationError(f"chunk_bytes must be at least 1; got {chunk_bytes}")
 
     given_reductions = {} if reductions is None else reductions
     _check_mapping(given_reductions)
@@ -195,14 +217,14 @@ def compute(
             "kron",
             kfac is not None,
             "kfac=",
-            lambda: KFAC(kfac or "expand", a_positions, conv_groups),
+            lambda: KFAC(kfac or "expand", a_positions or "all", conv_groups or "separate"),
         ),
     ):
         if not wanted:
             continue
 
         if name in todo:
-            raise ValueError(
+            raise ConfigurationError(
                 f"{flag} is short for reductions[{name!r}], which is given too; pass one of them"
             )
 
@@ -210,6 +232,8 @@ def compute(
 
     def given(f: Tensor, positions: Mapping[str, int]) -> Masks:
         return masks, output_mask, event_axes, None
+
+    warn_if_training(module, stacklevel=3)
 
     return _run(
         module,
@@ -390,19 +414,36 @@ def _run(
     )
 
 
+def warn_if_training(module: nn.Module, stacklevel: int) -> None:
+    """Warn (`HessiankitWarning`) when the module or one of its submodules is in training mode."""
+
+    training = [name or type(module).__name__ for name, m in module.named_modules() if m.training]
+
+    if not training:
+        return
+
+    shown = ", ".join(map(repr, training[:3])) + (", ..." if len(training) > 3 else "")
+    warnings.warn(
+        f"the model is in training mode ({shown}), so batch statistics couple the examples "
+        f"and dropout is random; call model.eval() first",
+        HessiankitWarning,
+        stacklevel=stacklevel,
+    )
+
+
 def check_reductions(reductions: Mapping[str, Reduction]) -> None:
     """Refuse an empty mapping, a value that isn't a `Reduction`, and misused built-in names.
 
     Raises:
-        TypeError: `reductions` is not a mapping, or a value lacks part of the protocol.
-        ValueError: Nothing is requested, or `"diagonal"` or `"kron"` names a reduction of
+        ArgumentTypeError: `reductions` is not a mapping, or a value lacks part of the protocol.
+        ConfigurationError: Nothing is requested, or `"diagonal"` or `"kron"` names a reduction of
             another type than `Diagonal` or `KFAC`.
     """
 
     _check_mapping(reductions)
 
     if not reductions:
-        raise ValueError(
+        raise ConfigurationError(
             "nothing to compute; pass diagonal=True, kfac=... or reductions={name: reduction}"
         )
 
@@ -411,7 +452,7 @@ def check_reductions(reductions: Mapping[str, Reduction]) -> None:
             members = ("requires", "init", "update", "merge")
             # Only to say what is missing; dispatch never looks at names.
             missing = [m for m in members if not hasattr(red, m)]
-            raise TypeError(
+            raise ArgumentTypeError(
                 f"reductions[{name!r}] is a {type(red).__name__}, which lacks "
                 f"{', '.join(missing)}; a reduction has requires (hk.Requirements), "
                 f"init(layer), update(state, capture) and merge(a, b)"
@@ -419,7 +460,7 @@ def check_reductions(reductions: Mapping[str, Reduction]) -> None:
 
     for name, kind in (("diagonal", Diagonal), ("kron", KFAC)):
         if name in reductions and not isinstance(reductions[name], kind):
-            raise ValueError(
+            raise ConfigurationError(
                 f"reductions[{name!r}] must be hk.{kind.__name__}(): Result.{name} holds its "
                 f"states. Give a reduction of your own another name; its states go to "
                 f"Result.extra[name]"
@@ -428,7 +469,7 @@ def check_reductions(reductions: Mapping[str, Reduction]) -> None:
 
 def _check_mapping(reductions: object) -> None:
     if not isinstance(reductions, Mapping):
-        raise TypeError(
+        raise ArgumentTypeError(
             f"reductions must be a mapping from a name to a reduction, such as "
             f"{{'dense': DenseBlock()}}; got {type(reductions).__name__}"
         )

@@ -9,16 +9,16 @@ for any reductions. `plan` states the choices without computing.
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from itertools import chain
-from typing import Any
+from typing import Any, Literal
 
 import torch
 from torch import Tensor, nn
 from torch.func import functional_call
 
 from hessiankit._form import Coherence, pick, ratio
-from hessiankit.compute import Masks, _run, check_reductions
+from hessiankit.compute import Masks, _run, check_reductions, warn_if_training
 from hessiankit.defaults import FisherOption, FormOption, Method, Plan, build_masks, make_plan
-from hessiankit.errors import FactorError
+from hessiankit.errors import ArgumentTypeError, ConfigurationError, FactorError
 from hessiankit.factors import OutputFactors
 from hessiankit.likelihoods import Likelihood
 from hessiankit.reductions import KFAC, Diagonal, KFACType, Reduction
@@ -69,7 +69,7 @@ def _unpack(batch: Any, i: int) -> tuple[Any, Tensor | None, Tensor | None]:
                 "pick the model's inputs out of b with forward="
             )
 
-        raise ValueError(
+        raise ConfigurationError(
             f"batch {i} must be (inputs, targets) or (inputs, targets, weights), with targets "
             f"None when there are none; got {type(batch).__name__}"
             + (f" of length {len(batch)}" if isinstance(batch, tuple | list) else "")
@@ -83,13 +83,13 @@ def _check_likelihood(likelihood: Any) -> None:
     """Refuse a likelihood class, a string or anything else that isn't a `Likelihood`."""
 
     if isinstance(likelihood, type):
-        raise TypeError(
+        raise ArgumentTypeError(
             f"likelihood must be an instance, not the class {likelihood.__name__}: pass "
             f"{likelihood.__name__}(), e.g. hk.Categorical()"
         )
 
     if not isinstance(likelihood, Likelihood):
-        raise TypeError(
+        raise ArgumentTypeError(
             f"likelihood must be a Likelihood, such as hk.Categorical(), hk.Bernoulli(), "
             f"hk.Gaussian() or hk.FromHessian(...); got {type(likelihood).__name__}"
         )
@@ -148,11 +148,12 @@ def _front(
     if method == "estimate":
         check_reductions(reductions or {})
 
+    warn_if_training(model, stacklevel=4)
     it = iter(batches)
     first = next(it, None)
 
     if first is None:
-        raise ValueError("batches is empty; pass an iterable of (inputs, targets) batches")
+        raise ConfigurationError("batches is empty; pass an iterable of (inputs, targets) batches")
 
     call = _caller(model, forward)
     inputs, targets, _ = _unpack(first, 0)
@@ -242,10 +243,28 @@ def _front(
 
         total = total + part
 
-    # Only kfac measures r; a KFAC given to estimate keeps what it computed.
-    krons = {name: replace(k, coherence=r[name]) if r else k for name, k in total.kron.items()}
+    krons = dict(total.kron)
+    form_used: Literal["expand", "reduce", "per layer"] | None = None
 
-    return Result(total.diagonal, krons, dict(plan.uncovered), total.extra, total.reductions)
+    # Only kfac measures r; a KFAC given to estimate keeps what it computed.
+    if method == "kfac":
+        krons = {name: replace(k, coherence=r[name]) for name, k in krons.items()}
+        forms = {k.form for k in krons.values()}
+        form_used = "per layer"
+
+        if len(forms) == 1:
+            form_used = forms.pop()
+
+    return Result(
+        total.diagonal,
+        krons,
+        dict(plan.uncovered),
+        total.extra,
+        total.reductions,
+        fisher=plan.fisher,
+        mc_samples=plan.mc_samples if plan.fisher == "mc" else None,
+        form=form_used,
+    )
 
 
 def _first_reductions(
@@ -323,7 +342,8 @@ def kfac(
     is its expectation. Every batch then goes through `compute` with them, and the results
     are added: a later batch with more positions keeps the first batch's exact or MC. The
     model is never changed, and it runs in the mode it is in: call `model.eval()` first, or
-    batch statistics couple the examples and dropout makes the result random.
+    batch statistics couple the examples and dropout makes the result random. A model with
+    any module in training mode gets a `HessiankitWarning`, once per call.
 
     The form is expand on every layer when the output has several positions per example
     (tokens, pixels). With one, it is picked per layer on the first batch, from the
@@ -387,17 +407,23 @@ def kfac(
         rules: Layer rules by module type.
 
     Returns:
-        A `Result` with a `LayerKron` per layer, with its `form` and `coherence`, and
-        `uncovered`, the trainable parameters no layer covers with the reason.
+        A `Result` with a `LayerKron` per layer, with its `form` and `coherence`;
+        `uncovered`, the trainable parameters no layer covers with the reason; and the
+        choices made: `fisher` (exact, MC or empirical), `mc_samples` and `form`.
 
     Raises:
         FactorError: The likelihood can't give the chosen Fisher; `"empirical"` without
-            targets; no layer to compute for; or a mask doesn't fit.
-        ValueError: `batches` is empty, a batch is not a tuple of 2 or 3, or `fisher` or
-            `form` is not one of its values.
-        TypeError: `likelihood` is a class or not a `Likelihood`.
+            targets; a target out of range for the likelihood (a void label without
+            `ignore_index`, say); no layer to compute for; or a mask doesn't fit.
+        ConfigurationError: `batches` is empty, a batch is not a tuple of 2 or 3, or
+            `fisher` or `form` is not one of its values.
+        ArgumentTypeError: `likelihood` is a class or not a `Likelihood`.
         HessiankitError: Whatever `compute` raises, such as for an explicit layer it
             refuses.
+
+    Warns:
+        HessiankitWarning: Some module of the model is in training mode; a given
+            `form="reduce"` cancels on a layer.
 
     Examples:
         >>> import torch, hessiankit as hk
@@ -468,12 +494,16 @@ def diagonal(
         rules: Layer rules by module type.
 
     Returns:
-        A `Result` with a `LayerDiagonal` per layer and `uncovered`.
+        A `Result` with a `LayerDiagonal` per layer, `uncovered`, `fisher` and
+        `mc_samples`.
 
     Raises:
         FactorError: As for `kfac`.
-        ValueError: As for `kfac`.
-        TypeError: As for `kfac`.
+        ConfigurationError: As for `kfac`.
+        ArgumentTypeError: As for `kfac`.
+
+    Warns:
+        HessiankitWarning: Some module of the model is in training mode.
 
     Examples:
         >>> import torch, hessiankit as hk
@@ -549,12 +579,16 @@ def estimate(
         rules: Layer rules by module type.
 
     Returns:
-        A `Result` with the states of each reduction by layer, and `uncovered`.
+        A `Result` with the states of each reduction by layer, `uncovered`, `fisher` and
+        `mc_samples`.
 
     Raises:
         FactorError: As for `kfac`, and when a reduction refuses the factors' signs.
-        ValueError: As for `kfac`; the reductions ask for different groupings.
-        TypeError: As for `kfac`; `reductions` is not a mapping of reductions.
+        ConfigurationError: As for `kfac`; the reductions ask for different groupings.
+        ArgumentTypeError: As for `kfac`; `reductions` is not a mapping of reductions.
+
+    Warns:
+        HessiankitWarning: Some module of the model is in training mode.
 
     Examples:
         >>> import torch, hessiankit as hk
@@ -624,7 +658,7 @@ def plan(
         FactorError: As for `kfac`.
         UnsupportedLayerError: `layers` names a module the model doesn't have, or one
             `compute` would refuse.
-        ValueError: `reductions` with a `method` other than `"estimate"`.
+        ConfigurationError: `reductions` with a `method` other than `"estimate"`.
 
     Examples:
         >>> import torch, hessiankit as hk

@@ -39,7 +39,7 @@ from hessiankit._capture import resolve
 from hessiankit._form import AUTO_REASON, SEVERAL_REASON, Coherence, form_for, ratio
 from hessiankit._layers import Call, check_names, choose, probe
 from hessiankit.compute import Masks, _run, check_reductions
-from hessiankit.errors import CaptureError, FactorError
+from hessiankit.errors import CaptureError, ConfigurationError, FactorError
 from hessiankit.factors import Fisher, Grouping, OutputFactors
 from hessiankit.likelihoods import Likelihood
 from hessiankit.reductions import Layer, Reduction
@@ -73,12 +73,14 @@ FormOption = Literal["auto", "expand", "reduce"]
 
 
 def _one_of(name: str, value: object, options: Any) -> None:
-    """Raise `ValueError` unless `value` is one of the `Literal` `options`."""
+    """Raise `ConfigurationError` unless `value` is one of the `Literal` `options`."""
 
     allowed = get_args(options)
 
     if isinstance(value, bool) or value not in allowed:
-        raise ValueError(f"{name} must be one of {', '.join(map(repr, allowed))}; got {value!r}")
+        raise ConfigurationError(
+            f"{name} must be one of {', '.join(map(repr, allowed))}; got {value!r}"
+        )
 
 
 @dataclass(frozen=True)
@@ -89,7 +91,7 @@ class LayerInfo:
         type: The module's type name, `"Linear"` say.
         positions: `T`, the positions per example of its input on the first batch (tokens,
             pixels of a convolution's output; 1 for `[N, D]`).
-        parameters: The number of entries of its weight and bias.
+        num_parameters: The number of entries of its weight and bias.
         a: The size of KFAC's input factor `A`, the bias column included; per group for a
             grouped convolution.
         g: The size of KFAC's output-gradient factor `G`; per group (`D_out / G`) when
@@ -111,7 +113,7 @@ class LayerInfo:
 
     type: str
     positions: int
-    parameters: int
+    num_parameters: int
     a: int
     g: int
     mask: str
@@ -144,7 +146,10 @@ class Plan:
         backward_passes: Backward passes of the batch, one per output factor.
         memory: Bytes of the result in `dtype`. For `"estimate"`, the bytes of the tensors
             in the states `init` returns (on the meta device, so nothing is allocated);
-            `None` when an `init` doesn't run there.
+            `None` when an `init` doesn't run there; `memory_note` says why.
+        memory_note: Why `memory` is `None`: an `init` that needs data, which a meta
+            tensor doesn't have, or the exception an `init` raised, with the reduction's
+            name. `None` when `memory` is known.
         dtype: The dtype the sums accumulate in.
         training: Whether some module of the model is in training mode. The front door
             runs the model as it is; `str(plan)` then adds a note to call `model.eval()`.
@@ -176,6 +181,7 @@ class Plan:
     backward_passes: int
     memory: int | None
     dtype: torch.dtype
+    memory_note: str | None = None
     training: bool = False
     reductions: tuple[str, ...] = ()
     grouping: Grouping = "full"
@@ -198,7 +204,7 @@ class Plan:
         rows = [header + ["mask"]]
 
         for name, info in self.layers.items():
-            row = [name, info.type, str(info.positions), str(info.parameters)]
+            row = [name, info.type, str(info.positions), str(info.num_parameters)]
 
             if kfac:
                 r = "-" if info.coherence is None else f"{info.coherence:.2f}"
@@ -239,7 +245,7 @@ class Plan:
 
         lines.append(f"backward passes per batch: {self.backward_passes}")
         dtype = str(self.dtype).removeprefix("torch.")
-        size = "unknown (an init doesn't run on the meta device)"
+        size = f"unknown ({self.memory_note or META_REASON})"
 
         if self.memory is not None:
             size = _bytes(self.memory)
@@ -385,10 +391,10 @@ def make_plan(
     _one_of("form", form, FormOption)
 
     if method != "kfac" and form != "auto":
-        raise ValueError(f'form applies to method="kfac" only; got form={form!r}')
+        raise ConfigurationError(f'form applies to method="kfac" only; got form={form!r}')
 
     if (method == "estimate") != (reductions is not None):
-        raise ValueError(
+        raise ConfigurationError(
             'method="estimate" goes with reductions=, and reductions= with no other method; '
             f"got method={method!r} and reductions={reductions!r}"
         )
@@ -400,7 +406,7 @@ def make_plan(
         grouping = _grouping(reductions)
 
     if mc_samples is not None and mc_samples < 1:
-        raise ValueError(f"mc_samples must be at least 1; got {mc_samples}")
+        raise ConfigurationError(f"mc_samples must be at least 1; got {mc_samples}")
 
     modules = dict(model.named_modules(remove_duplicate=False))
 
@@ -514,13 +520,14 @@ def make_plan(
             infos[name] = replace(info, coherence=r.get(name), form=implied)
 
     memory: int | None = None
+    memory_note: str | None = None
 
     if method == "kfac":
         memory = sum(i.groups * (i.a**2 + i.g**2) for i in infos.values()) * dtype.itemsize
     elif method == "diagonal":
-        memory = sum(i.parameters for i in infos.values()) * dtype.itemsize
+        memory = sum(i.num_parameters for i in infos.values()) * dtype.itemsize
     elif reductions is not None:
-        memory = _memory(reductions, specs.values())
+        memory, memory_note = _memory(reductions, specs.values())
 
     return Plan(
         method=method,
@@ -536,6 +543,7 @@ def make_plan(
         form_reason=form_reason,
         backward_passes=passes,
         memory=memory,
+        memory_note=memory_note,
         dtype=dtype,
         training=any(m.training for m in model.modules()),
         reductions=tuple(reductions or ()),
@@ -547,14 +555,14 @@ def _grouping(reductions: Mapping[str, Reduction]) -> Grouping:
     """The grouping the reductions ask for; `"full"` when none does.
 
     Raises:
-        ValueError: Two reductions ask for different groupings.
+        ConfigurationError: Two reductions ask for different groupings.
     """
 
     asked = {name: r.requires.grouping for name, r in reductions.items()}
     kinds = {g for g in asked.values() if g is not None}
 
     if len(kinds) > 1:
-        raise ValueError(
+        raise ConfigurationError(
             f"the reductions ask for different groupings of the exact factors: "
             f"{ {n: g for n, g in asked.items() if g is not None} }; run them in separate calls"
         )
@@ -562,21 +570,42 @@ def _grouping(reductions: Mapping[str, Reduction]) -> Grouping:
     return kinds.pop() if kinds else "full"
 
 
-def _memory(reductions: Mapping[str, Reduction], layers: Iterable[Layer]) -> int | None:
-    """The bytes of the tensors in the states `init` gives, run on the meta device."""
+def _memory(
+    reductions: Mapping[str, Reduction], layers: Iterable[Layer]
+) -> tuple[int | None, str | None]:
+    """The bytes of the tensors in the states `init` gives, run on the meta device.
+
+    Returns:
+        The bytes, or `None` with the reason: an `init` that needs data, which a meta
+        tensor doesn't have, or the exception another `init` raised.
+    """
 
     total = 0
 
     for layer in layers:
-        for r in reductions.values():
+        for name, r in reductions.items():
             try:
                 state = r.init(layer)
-            except Exception:  # noqa: BLE001 (a report only; compute runs init for real)
-                return None
+            except Exception as error:  # noqa: BLE001 (shown in the plan; compute raises it)
+                # torch's errors for data a meta tensor lacks name the device (`.item()`,
+                # copies, NumPy); any other error is the reduction's, and is shown.
+                meta = isinstance(error, RuntimeError | NotImplementedError | TypeError)
+
+                if meta and "meta" in str(error).lower():
+                    return None, META_REASON
+
+                return None, _raised(name, error)
 
             total += _nbytes(state)
 
-    return total
+    return total, None
+
+
+META_REASON = "an init doesn't run on the meta device"
+
+
+def _raised(name: str, error: Exception) -> str:
+    return f"reductions[{name!r}].init raised {type(error).__name__}: {error}"
 
 
 def _nbytes(state: Any) -> int:

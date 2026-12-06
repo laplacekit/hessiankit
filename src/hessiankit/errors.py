@@ -5,6 +5,22 @@ class HessiankitError(Exception):
     """Base class for every error hessiankit raises."""
 
 
+class ConfigurationError(HessiankitError, ValueError):
+    """An option or argument has a value that is not allowed.
+
+    An unknown `Literal` option, a number out of range, an empty iterable of batches, a
+    batch that is not a tuple of 2 or 3, an option that only applies together with another
+    one. Also a `ValueError`, so `except ValueError` catches it.
+    """
+
+
+class ArgumentTypeError(HessiankitError, TypeError):
+    """An argument has the wrong type: a likelihood class instead of an instance, say.
+
+    Also a `TypeError`, so `except TypeError` catches it.
+    """
+
+
 class UnsupportedLayerError(HessiankitError):
     """A layer path names no module, or no rule covers the layer's type or its input shape."""
 
@@ -32,5 +48,7 @@ class FactorError(HessiankitError):
 class HessiankitWarning(UserWarning):
     """A result that is computed as asked but is likely not what was meant.
 
-    `kfac` warns when the reduce form's output gradients cancel over a layer's positions.
+    `kfac`, `diagonal`, `estimate` and `compute` warn when some module of the model is in
+    training mode. `kfac` warns when a given reduce form's output gradients cancel over a
+    layer's positions.
     """

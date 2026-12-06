@@ -20,7 +20,7 @@ class DenseBlock:
     requires = hk.Requirements()
 
     def init(self, layer):
-        p = layer.parameters
+        p = layer.num_parameters
 
         return torch.zeros(p, p, dtype=layer.dtype, device=layer.device)
 
@@ -283,7 +283,7 @@ def test_layer_counts_the_parameters():
         module = net.model.get_submodule(name)
 
         assert layer.weight_shape == tuple(module.weight.shape)
-        assert layer.parameters == sum(p.numel() for p in module.parameters())
+        assert layer.num_parameters == sum(p.numel() for p in module.parameters())
         assert layer.d_out * layer.d_in == module.weight.numel()
 
     assert layers["2"].groups == 2

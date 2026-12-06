@@ -16,7 +16,7 @@ from typing import Protocol, get_args, runtime_checkable
 import torch
 from torch import Tensor
 
-from hessiankit.errors import FactorError
+from hessiankit.errors import ConfigurationError, FactorError
 from hessiankit.factors import (
     Fisher,
     Grouping,
@@ -110,7 +110,8 @@ class Categorical:
             images `[N, C, H, W]`.
         ignore_index: The void label (`-100` for padding tokens, `255` for void pixels).
             Positions with it get zero factors and `False` in the output mask. `None` when
-            no label is void.
+            no label is void. Any other label outside `[0, C)` raises `FactorError`, for
+            every Fisher, so a void label never counts as a class by mistake.
 
     Examples:
         >>> import torch, hessiankit as hk
@@ -208,7 +209,8 @@ class Bernoulli:
 
     Attributes:
         ignore_index: The void label. Entries with it get zero factors and `False` in the
-            output mask. `None` when no label is void.
+            output mask. `None` when no label is void. Any other target outside `[0, 1]`
+            raises `FactorError`, for every Fisher.
 
     Examples:
         >>> import torch, hessiankit as hk
@@ -452,12 +454,14 @@ class FromHessian:
                 `2 K` when some eigenvalue is negative.
 
         Raises:
-            ValueError: Unknown `grouping`.
+            ConfigurationError: Unknown `grouping`.
             FactorError: `fisher` is not `"exact"`, or the Hessian has the wrong shape.
         """
 
         if grouping not in get_args(Grouping):
-            raise ValueError(f"grouping must be one of {get_args(Grouping)}; got {grouping!r}")
+            raise ConfigurationError(
+                f"grouping must be one of {get_args(Grouping)}; got {grouping!r}"
+            )
 
         if fisher != "exact":
             raise FactorError(

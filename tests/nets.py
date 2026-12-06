@@ -72,4 +72,4 @@ def make(name: str, n: int = 5, dtype: torch.dtype = torch.float64, seed: int = 
     else:
         raise ValueError(name)
 
-    return Net(model.to(dtype), x.to(dtype), layers)
+    return Net(model.to(dtype).eval(), x.to(dtype), layers)

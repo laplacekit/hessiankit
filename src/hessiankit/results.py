@@ -13,6 +13,7 @@ import torch
 from torch import Tensor
 
 from hessiankit.errors import FactorError
+from hessiankit.factors import Fisher
 
 if TYPE_CHECKING:
     from hessiankit.reductions import Reduction
@@ -137,6 +138,18 @@ class Result:
             (`compute(reductions={name: ...})`).
         reductions: The reductions of `extra`, by name, whose `merge` `+` uses. Kept so
             that results of several batches add up without the caller merging by hand.
+        fisher: The Fisher the front door used: `"exact"`, `"mc"` or `"empirical"`, after
+            `fisher="auto"` picked one. `None` from `compute`, which takes the factors as
+            given.
+        mc_samples: The Monte Carlo samples per example when `fisher` is `"mc"`, else
+            `None`.
+        form: KFAC's form from `hk.kfac`: `"expand"` or `"reduce"` when every layer has
+            it, `"per layer"` when `form="auto"` picked different forms (each
+            `LayerKron.form` says which). `None` for the other calls and from `compute`.
+
+    `+` keeps `fisher`, `mc_samples` and `form` when both sides agree or one side has
+    `None`, and raises `FactorError` when they differ: the sum of an exact and a Monte Carlo
+    result, say, is neither.
     """
 
     diagonal: Mapping[str, LayerDiagonal] = field(default_factory=dict)
@@ -144,8 +157,14 @@ class Result:
     uncovered: Mapping[str, str] = field(default_factory=dict)
     extra: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     reductions: Mapping[str, "Reduction[Any]"] = field(default_factory=dict)
+    fisher: Fisher | None = None
+    mc_samples: int | None = None
+    form: Literal["expand", "reduce", "per layer"] | None = None
 
     def __add__(self, other: "Result") -> "Result":
+        fisher = _record("fisher", self.fisher, other.fisher)
+        mc_samples = _record("mc_samples", self.mc_samples, other.mc_samples)
+        form = _record("form", self.form, other.form)
         uncovered = dict(self.uncovered)
 
         for name, reason in other.uncovered.items():
@@ -189,6 +208,9 @@ class Result:
             uncovered,
             extra,
             reductions,
+            fisher,
+            mc_samples,
+            form,
         )
 
     def by_parameter(self) -> dict[str, Tensor]:
@@ -234,6 +256,21 @@ def _merge(left: Mapping[str, T], right: Mapping[str, T]) -> dict[str, T]:
             raise FactorError(f"{name}: {error}") from None
 
     return out
+
+
+R = TypeVar("R")
+
+
+def _record(what: str, a: R | None, b: R | None) -> R | None:
+    """`a` and `b` when equal, the one that isn't `None`, else `FactorError`."""
+
+    if a is not None and b is not None and a != b:
+        raise FactorError(
+            f"{what} {a!r} can't be added to {b!r}: the results were computed with different "
+            f"choices; pass the same {what}= to both calls"
+        )
+
+    return a if a is not None else b
 
 
 def _same(what: str, a: Tensor, b: Tensor) -> None:

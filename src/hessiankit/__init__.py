@@ -19,11 +19,15 @@ another approximation, which `compute(reductions=...)` and `estimate` run like t
 `Diagonal` and `KFAC`. `hessiankit.testing` checks a reduction against the dense GGN.
 """
 
+from importlib.metadata import version
+
 from hessiankit._form import REDUCE_CANCEL_RATIO, REDUCE_COHERENCE
 from hessiankit.compute import compute
 from hessiankit.defaults import EXACT_MAX_PASSES, MC_SAMPLES, LayerInfo, Plan
 from hessiankit.errors import (
+    ArgumentTypeError,
     CaptureError,
+    ConfigurationError,
     FactorError,
     FunctionalReuseError,
     HessiankitError,
@@ -56,13 +60,18 @@ from hessiankit.reductions import (
 from hessiankit.results import LayerDiagonal, LayerKron, Result
 from hessiankit.rules import DEFAULT_RULES, Conv2dRule, LayerRule, LinearRule
 
+__version__ = version("hessiankit")
+"""The installed version of hessiankit."""
+
 __all__ = [
     "APositions",
+    "ArgumentTypeError",
     "Batch",
     "Bernoulli",
     "Capture",
     "CaptureError",
     "Categorical",
+    "ConfigurationError",
     "Conv2dRule",
     "ConvGroups",
     "DEFAULT_RULES",

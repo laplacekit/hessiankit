@@ -19,6 +19,7 @@ import torch
 from torch import Tensor, nn
 
 from hessiankit._reduce import diagonal_sum, kfac_a, kfac_g
+from hessiankit.errors import ConfigurationError
 from hessiankit.factors import Grouping
 from hessiankit.results import LayerDiagonal, LayerKron
 
@@ -83,7 +84,7 @@ class Layer:
     device: torch.device
 
     @property
-    def parameters(self) -> int:
+    def num_parameters(self) -> int:
         """The number of entries of the weight and the bias."""
 
         return self.d_out * self.d_in + (self.d_out if self.has_bias else 0)
@@ -211,7 +212,7 @@ class Diagonal:
     Examples:
         >>> import torch, hessiankit as hk
         >>> from torch import nn
-        >>> model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 3))
+        >>> model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 3)).eval()
         >>> x = torch.randn(16, 4)
         >>> r = hk.compute(
         ...     model, None, x, lambda f: hk.categorical(f, kind="exact"),
@@ -226,7 +227,7 @@ class Diagonal:
 
     def __post_init__(self) -> None:
         if isinstance(self.chunk_bytes, bool) or self.chunk_bytes < 1:
-            raise ValueError(f"chunk_bytes must be at least 1; got {self.chunk_bytes}")
+            raise ConfigurationError(f"chunk_bytes must be at least 1; got {self.chunk_bytes}")
 
     def init(self, layer: Layer, /) -> LayerDiagonal:
         """Zeros shaped like the weight and the bias."""
@@ -301,7 +302,7 @@ class KFAC:
     Examples:
         >>> import torch, hessiankit as hk
         >>> from torch import nn
-        >>> model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 3))
+        >>> model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 3)).eval()
         >>> x = torch.randn(16, 4)
         >>> r = hk.compute(
         ...     model, None, x, lambda f: hk.categorical(f, kind="exact"),
@@ -321,16 +322,18 @@ class KFAC:
 
         for form in forms:
             if isinstance(form, bool) or form not in get_args(KFACType):
-                raise ValueError(
+                raise ConfigurationError(
                     f"KFAC's form must be 'expand' or 'reduce', or such a form by layer path; "
                     f"got {self.form!r}"
                 )
 
         if self.a_positions not in get_args(APositions):
-            raise ValueError(f"a_positions must be 'all' or 'support'; got {self.a_positions!r}")
+            raise ConfigurationError(
+                f"a_positions must be 'all' or 'support'; got {self.a_positions!r}"
+            )
 
         if self.conv_groups not in get_args(ConvGroups):
-            raise ValueError(
+            raise ConfigurationError(
                 f"conv_groups must be 'separate' or 'average'; got {self.conv_groups!r}"
             )
 
@@ -341,7 +344,7 @@ class KFAC:
             return self.form
 
         if layer not in self.form:
-            raise ValueError(
+            raise ConfigurationError(
                 f"KFAC(form=...) has no form for layer {layer!r}; it has forms for "
                 f"{sorted(self.form)}. Give every requested layer a form"
             )

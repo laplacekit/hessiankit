@@ -26,7 +26,7 @@ from typing import Literal, get_args
 import torch
 from torch import Tensor
 
-from hessiankit.errors import FactorError
+from hessiankit.errors import ConfigurationError, FactorError
 
 Fisher = Literal["exact", "mc", "empirical"]
 """Which matrix the factors stand for: the Hessian, its MC estimate, or the empirical Fisher."""
@@ -141,13 +141,13 @@ def _check_options(f: Tensor, kind: str, grouping: str, mc_samples: int) -> None
     """Raise on an unknown option or an output without a batch axis and an output axis."""
 
     if kind not in get_args(Kind):
-        raise ValueError(f"kind must be one of {get_args(Kind)}; got {kind!r}")
+        raise ConfigurationError(f"kind must be one of {get_args(Kind)}; got {kind!r}")
 
     if grouping not in get_args(Grouping):
-        raise ValueError(f"grouping must be one of {get_args(Grouping)}; got {grouping!r}")
+        raise ConfigurationError(f"grouping must be one of {get_args(Grouping)}; got {grouping!r}")
 
     if mc_samples < 1:
-        raise ValueError(f"mc_samples must be at least 1; got {mc_samples}")
+        raise ConfigurationError(f"mc_samples must be at least 1; got {mc_samples}")
 
     if f.ndim < 2:
         raise FactorError(
@@ -168,6 +168,46 @@ def _need_targets(targets: Tensor | None, shape: torch.Size, what: str) -> Tenso
         )
 
     return targets.detach()
+
+
+def _check_classes(targets: Tensor, shape: torch.Size, classes: int) -> None:
+    """Refuse targets that are not integer class indices in `[0, classes)` of `shape`."""
+
+    y = targets.detach()
+
+    if y.shape != shape:
+        raise FactorError(
+            f"targets must be class indices of shape {tuple(shape)}; got shape {tuple(y.shape)}"
+        )
+
+    if y.is_floating_point() or y.is_complex() or y.dtype == torch.bool:
+        raise FactorError(f"targets must be integer class indices; got dtype {y.dtype}")
+
+    if y.numel() and (y.min() < 0 or y.max() >= classes):
+        raise FactorError(
+            f"targets must be class indices in [0, {classes}); got {y.min().item()}.."
+            f"{y.max().item()}. For void labels such as 255 or -100, pass ignore_index= "
+            f"(hk.Categorical(ignore_index=255)); in compute, mask them with output_mask"
+        )
+
+
+def _check_labels(targets: Tensor, shape: torch.Size) -> None:
+    """Refuse targets that are not labels in `[0, 1]` of `shape`."""
+
+    y = targets.detach()
+
+    if y.shape != shape:
+        raise FactorError(
+            f"targets must be labels of shape {tuple(shape)}; got shape {tuple(y.shape)}"
+        )
+
+    if y.numel() and not bool(((y >= 0) & (y <= 1)).all()):
+        raise FactorError(
+            f"targets must be labels in [0, 1] (soft labels are fine); got "
+            f"{y.min().item()}..{y.max().item()}. For void labels such as -100, pass "
+            f"ignore_index= (hk.Bernoulli(ignore_index=-100)); in compute, mask them with "
+            f"output_mask"
+        )
 
 
 def _from_sqrt(s: Tensor, grouping: Grouping) -> Tensor:
@@ -215,8 +255,9 @@ def categorical(
     Args:
         f: Logits `[N, ...]`, the class axis at `class_dim`, any other axes positions.
         kind: `"exact"`, `"mc"` or `"empirical"`.
-        targets: Class indices of `f`'s shape without the class axis. Needed for
-            `"empirical"`.
+        targets: Class indices in `[0, C)` of `f`'s shape without the class axis. Needed
+            for `"empirical"`; checked whenever given, for every kind, so a void label
+            (255, -100) raises instead of counting.
         generator: Random generator for `"mc"`. Labels are drawn with `torch.multinomial`
             over the logits flattened to `[(N, *positions), C]`, in that order.
         mc_samples: Number of draws `S` for `"mc"`.
@@ -228,7 +269,7 @@ def categorical(
         exact `"columns"`, `E = S` for `"mc"`, `E = 1` for `"empirical"`.
 
     Raises:
-        ValueError: Unknown `kind` or `grouping`, or `mc_samples < 1`.
+        ConfigurationError: Unknown `kind` or `grouping`, or `mc_samples < 1`.
         FactorError: `f` has no output axis, `class_dim` is out of range or the batch axis,
             or the targets are missing, of the wrong shape or type, or out of range.
     """
@@ -247,6 +288,10 @@ def categorical(
 
     p = f.movedim(cd, -1).softmax(-1)
     c = p.shape[-1]
+    shape = f.shape[:cd] + f.shape[cd + 1 :]
+
+    if targets is not None:
+        _check_classes(targets, shape, c)
 
     if kind == "exact":
         sp = p.sqrt()
@@ -265,15 +310,7 @@ def categorical(
         v = torch.stack(draws)
 
     else:
-        shape = f.shape[:cd] + f.shape[cd + 1 :]
         y = _need_targets(targets, shape, "class indices")
-
-        if y.is_floating_point() or y.is_complex() or y.dtype == torch.bool:
-            raise FactorError(f"targets must be integer class indices; got dtype {y.dtype}")
-
-        if y.numel() and (y.min() < 0 or y.max() >= c):
-            raise FactorError(f"targets must be in the range [0, {c}); got {y.min()}..{y.max()}")
-
         v = (torch.nn.functional.one_hot(y.long(), c).to(p.dtype) - p).unsqueeze(0)
 
     return OutputFactors(v.movedim(-1, cd + 1))
@@ -298,7 +335,7 @@ def bernoulli(
         f: Logits `[N, ..., K]`. The last axis holds the columns, the others positions.
         kind: `"exact"`, `"mc"` or `"empirical"`.
         targets: Labels in `[0, 1]` of `f`'s shape (soft labels are fine). Needed for
-            `"empirical"`.
+            `"empirical"`; checked whenever given, for every kind.
         generator: Random generator for `"mc"`.
         mc_samples: Number of draws `S` for `"mc"`.
         grouping: How exact factors of several positions are grouped.
@@ -307,13 +344,16 @@ def bernoulli(
         Factors `[E, *f.shape]`.
 
     Raises:
-        ValueError: Unknown `kind` or `grouping`, or `mc_samples < 1`.
+        ConfigurationError: Unknown `kind` or `grouping`, or `mc_samples < 1`.
         FactorError: `f` has no output axis, or the targets are missing, of the wrong
             shape, or outside `[0, 1]`.
     """
 
     _check_options(f, kind, grouping, mc_samples)
     p = torch.sigmoid(f)
+
+    if targets is not None:
+        _check_labels(targets, f.shape)
 
     if kind == "exact":
         v = _from_sqrt(torch.diag_embed((p * (1 - p)).sqrt()), grouping)
@@ -327,14 +367,6 @@ def bernoulli(
 
     else:
         y = _need_targets(targets, f.shape, "labels")
-
-        if y.numel() and not bool(((y >= 0) & (y <= 1)).all()):
-            raise FactorError(
-                f"targets must be labels in [0, 1] (soft labels are fine); got "
-                f"{y.min().item()}..{y.max().item()}. Void labels go to "
-                f"hk.Bernoulli(ignore_index=...)"
-            )
-
         v = (y.to(p.dtype) - p).unsqueeze(0)
 
     return OutputFactors(v)
@@ -371,7 +403,7 @@ def gaussian(
         Factors `[E, *f.shape]`.
 
     Raises:
-        ValueError: Unknown `kind` or `grouping`, or `mc_samples < 1`.
+        ConfigurationError: Unknown `kind` or `grouping`, or `mc_samples < 1`.
         FactorError: `f` has no output axis, `sigma` is not positive or does not broadcast
             to `f`, or the targets are missing or of the wrong shape.
     """

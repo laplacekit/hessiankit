@@ -8,7 +8,12 @@ import torch
 from torch import Tensor, nn
 from torch.utils.hooks import RemovableHandle
 
-from hessiankit.errors import CaptureError, FunctionalReuseError, UnsupportedLayerError
+from hessiankit.errors import (
+    CaptureError,
+    ConfigurationError,
+    FunctionalReuseError,
+    UnsupportedLayerError,
+)
 from hessiankit.rules import LayerRule
 
 
@@ -46,7 +51,7 @@ def resolve(
 
     for name in layers:
         if any(layer.name == name for layer in found):
-            raise ValueError(f"layers lists {name!r} twice")
+            raise ConfigurationError(f"layers lists {name!r} twice")
 
         if name not in modules:
             raise UnsupportedLayerError(f"{name}: no such module in {type(module).__name__}")
@@ -105,7 +110,7 @@ def parameters(
     unknown = sorted(set(params) - set(live))
 
     if unknown:
-        raise ValueError(f"params has names the module doesn't have: {unknown}")
+        raise ConfigurationError(f"params has names the module doesn't have: {unknown}")
 
     wanted = {layer.weight for layer in layers} | {layer.bias for layer in layers if layer.bias}
     call: dict[str, Tensor] = {}

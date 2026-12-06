@@ -87,3 +87,8 @@ convention = "google"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+filterwarnings = [
+  # Most test models are built in training mode and have neither dropout nor batch norm.
+  # tests/test_pitfalls.py checks the warning with filters of its own.
+  "ignore:the model is in training mode:hessiankit.errors.HessiankitWarning",
+]

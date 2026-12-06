@@ -158,12 +158,88 @@ def test_check_reduction_leaves_the_model_alone():
     assert all(torch.equal(before[k], v) for k, v in model.state_dict().items())
 
 
-def test_check_reduction_needs_two_examples():
+def test_check_reduction_needs_three_examples():
     case = use_cases.mlp()
     x, y = case.batches[0]
 
-    with pytest.raises(ValueError, match="at least 2 examples"):
-        check_reduction(DenseBlock(), case.model, (x[:1], y[:1]), case.likelihood)
+    with pytest.raises(hk.ConfigurationError, match="at least 3 examples"):
+        check_reduction(DenseBlock(), case.model, (x[:2], y[:2]), case.likelihood)
+
+
+@dataclass(frozen=True)
+class RunningMean:
+    """The per-example mean of the dense block, with a merge that averages two means.
+
+    The merge is right for two states of as many examples, so the identity and two equal
+    halves pass; it is not associative.
+    """
+
+    requires = hk.Requirements()
+
+    def init(self, layer):
+        return DenseBlock().init(layer), 0
+
+    def update(self, state, c):
+        block = DenseBlock().update(torch.zeros_like(state[0]), c) / c.x.shape[0]
+
+        return state[0] + block, c.x.shape[0]
+
+    def merge(self, a, b):
+        if a[1] == 0:
+            return b
+
+        if b[1] == 0:
+            return a
+
+        return (a[0] + b[0]) / 2, a[1] + b[1]
+
+
+def test_check_reduction_catches_a_merge_that_is_not_associative():
+    case = use_cases.mlp()
+    x = torch.randn(6, 6, dtype=DT)
+    y = torch.randint(0, 10, (6,))
+
+    with pytest.raises(AssertionError, match="associativity"):
+        check_reduction(RunningMean(), case.model, (x, y), case.likelihood)
+
+
+@dataclass(frozen=True)
+class Unweighted(DenseBlock):
+    """Ignores the example weights."""
+
+    def update(self, state, c):
+        return super().update(state, hk.Capture(**{**vars(c), "weight": torch.ones_like(c.weight)}))
+
+
+@dataclass(frozen=True)
+class Unsigned(DenseBlock):
+    """Takes negative signs and drops them."""
+
+    def update(self, state, c):
+        return super().update(state, hk.Capture(**{**vars(c), "sign": c.sign.abs()}))
+
+
+def test_check_reduction_catches_ignored_weights():
+    case = use_cases.mlp()
+
+    with pytest.raises(AssertionError, match="weights: weight 2 vs the example repeated"):
+        check_reduction(Unweighted(), case.model, case.batches[0], case.likelihood)
+
+
+def test_check_reduction_catches_ignored_signs():
+    case = use_cases.mlp()
+
+    # With the likelihood's factors, all signs are +1 and Unsigned is DenseBlock.
+    with pytest.raises(AssertionError, match="signed factors: reference"):
+        check_reduction(
+            Unsigned(), case.model, case.batches[0], case.likelihood, reference=lambda b: b
+        )
+
+
+def test_check_reduction_takes_a_float32_tolerance():
+    case = use_cases.mlp()
+
+    check_reduction(Drifting(), case.model, case.batches[0], case.likelihood, float32_rtol=0.1)
 
 
 def test_docstring_examples_run():
