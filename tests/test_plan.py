@@ -422,3 +422,30 @@ def test_str_names_the_mask_of_a_layer_with_other_positions():
     row = next(r for r in rows if r[:3] == ["2", "Conv2d", "16"])
 
     assert " ".join(row).endswith("examples with a kept output")
+
+
+@pytest.mark.parametrize("fisher", ["exact", "mc"])
+def test_coherence_estimate_draws_on_the_batch_device(monkeypatch, fisher):
+    # The machine is CPU only, so a generator or a draw made without a device would still
+    # work here and break on CUDA. Every generator and random draw that plan makes must name
+    # the batch's device explicitly.
+    case = use_cases.reward()
+    made = []
+    generator, randint = torch.Generator, torch.randint
+
+    def recording_generator(*args, **kw):
+        made.append(("Generator", kw.get("device")))
+        return generator(*args, **kw)
+
+    def recording_randint(*args, **kw):
+        made.append(("randint", kw.get("device")))
+        return randint(*args, **kw)
+
+    monkeypatch.setattr(torch, "Generator", recording_generator)
+    monkeypatch.setattr(torch, "randint", recording_randint)
+    p = hk.plan(case.model, case.batches[0], case.likelihood, fisher=fisher, **case.kwargs())
+
+    assert p.layers["2"].coherence is not None
+    assert {kind for kind, _ in made} >= {"Generator", "randint"}
+    assert all(torch.device(d) == case.batches[0][0].device for _, d in made if d is not None), made
+    assert None not in [d for _, d in made], made

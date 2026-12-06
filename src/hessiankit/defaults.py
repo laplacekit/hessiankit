@@ -517,7 +517,16 @@ def make_plan(
 
         if p == 1:
             r = _coherence(
-                model, call, inputs, targets, likelihood, list(infos), kind, position_mask, rules
+                model,
+                call,
+                inputs,
+                targets,
+                likelihood,
+                list(infos),
+                kind,
+                position_mask,
+                dtype,
+                rules,
             )
 
         for name, info in infos.items():
@@ -627,6 +636,7 @@ def _coherence(
     layers: list[str],
     fisher: Fisher,
     position_mask: Callable[[Any], Tensor] | None,
+    dtype: torch.dtype,
     rules: Mapping[type[nn.Module], LayerRule],
 ) -> dict[str, float]:
     """Each layer's coherence `r`, estimated from one backward pass.
@@ -639,13 +649,16 @@ def _coherence(
     if not layers:
         return {}
 
-    gen = torch.Generator().manual_seed(0)
     negative = False
 
     def factors(f: Tensor) -> OutputFactors:
         nonlocal negative
+
+        # On the batch's device, as the front door's own generator.
+        gen = torch.Generator(device=f.device).manual_seed(0)
         fac = likelihood.factors(f, targets, fisher=fisher, generator=gen, grouping="full")
-        xi = torch.randint(0, 2, fac.vectors.shape[:2], generator=gen).to(f.dtype) * 2 - 1
+        shape = fac.vectors.shape[:2]
+        xi = torch.randint(0, 2, shape, generator=gen, device=f.device).to(f.dtype) * 2 - 1
 
         if fac.signs is not None:
             negative = bool((fac.signs < 0).any())
@@ -672,7 +685,7 @@ def _coherence(
         kfac="expand",
         weights=None,
         masks_for=masks_for,
-        dtype=torch.float64,
+        dtype=dtype,
         rules=rules,
         check_reuse=False,
         create_graph=False,
