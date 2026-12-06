@@ -138,8 +138,11 @@ def compute(
             least float32: float32 for a bfloat16 or float16 output.
         rules: Layer rules by module type. A module takes the rule of the first class in
             its MRO that `rules` lists.
-        check_reuse: Check, for each layer on the first output factor that reaches it, that
-            its autograd gradient equals the one rebuilt from its input and output gradient.
+        check_reuse: Check, for each layer on the first output factor that gives it a usable
+            gradient, that its autograd gradient equals the one rebuilt from its input and
+            output gradient. A factor whose gradients are zero, or below the normal range of
+            the model's dtype, is skipped; a float16 layer whose factors are all like that
+            goes unchecked.
             This catches a parameter used outside its layer's call, a rule that lays out
             a layer's input or output gradient in another order than its weight, and a
             subclass whose output isn't that of the parent class whose rule it takes.
