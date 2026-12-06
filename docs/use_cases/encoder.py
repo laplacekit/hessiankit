@@ -100,4 +100,4 @@ print(all(same))
 #
 # - Without `position_mask`, the padded tokens count in every adapter's $A$ and in its number of positions. Always pass the attention mask when there is padding.
 # - `form="reduce"` sums each sequence's tokens on every layer, the form [Eschenhagen et al. (2023)](https://arxiv.org/abs/2311.00636) derive for one loss per sequence. It warns on a layer whose tokens cancel: adapters on the keys would get a zero $G$, since a softmax doesn't change when every key moves by the same vector.
-# - `nn.MultiheadAttention`, `nn.Embedding`, norms and GPT-2's `Conv1D` have no rule; trainable parameters in them are listed under `uncovered`. Pass `rules=` with a [rule of your own](../quickstart/layers.py) to cover them.
+# - `nn.MultiheadAttention`, `nn.Embedding` and GPT-2's `Conv1D` have no rule; trainable parameters in them are listed under `uncovered`. Pass `rules=` with a [rule of your own](../quickstart/layers.py) to cover them.

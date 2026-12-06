@@ -61,9 +61,11 @@ GOTCHAS = [
     " examples and dropout is random; the calls warn (`hk.HessiankitWarning`).",
     "- Batches are `(inputs, targets)` tuples (a third entry is per-example"
     " weights), not dicts.",
-    "- Built-in rules cover `nn.Linear`, `nn.Conv1d`, `nn.Conv2d` and their"
-    " subclasses. Layers without a rule (norms, `nn.Embedding`,"
-    " `nn.MultiheadAttention`), frozen, tied or reused layers are left out and"
+    "- Built-in rules cover `nn.Linear`, `nn.Conv1d`, `nn.Conv2d`, the weight"
+    " and bias of `nn.LayerNorm`, `nn.RMSNorm`, `nn.GroupNorm` and"
+    " `nn.BatchNorm1d/2d/3d`, and their subclasses. Layers without a rule"
+    " (`nn.Embedding`, `nn.MultiheadAttention`, a model's own norm class such"
+    " as `LlamaRMSNorm`), frozen, tied or reused layers are left out and"
     " listed in `result.uncovered`; check it.",
     "- Exact factors take one backward pass per output position and class."
     " Above `hk.EXACT_MAX_PASSES` (64) on the first batch, the default"

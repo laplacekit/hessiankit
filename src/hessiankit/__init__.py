@@ -60,7 +60,17 @@ from hessiankit.reductions import (
     Requirements,
 )
 from hessiankit.results import LayerDiagonal, LayerEKFAC, LayerKron, Result
-from hessiankit.rules import DEFAULT_RULES, Conv1dRule, Conv2dRule, LayerRule, LinearRule
+from hessiankit.rules import (
+    DEFAULT_RULES,
+    BatchNormRule,
+    Conv1dRule,
+    Conv2dRule,
+    GroupNormRule,
+    LayerNormRule,
+    LayerRule,
+    LinearRule,
+    RMSNormRule,
+)
 
 __version__ = version("hessiankit")
 """The installed version of hessiankit."""
@@ -69,6 +79,7 @@ __all__ = [
     "APositions",
     "ArgumentTypeError",
     "Batch",
+    "BatchNormRule",
     "Bernoulli",
     "Capture",
     "CaptureError",
@@ -86,6 +97,7 @@ __all__ = [
     "FromHessian",
     "FunctionalReuseError",
     "Gaussian",
+    "GroupNormRule",
     "Grouping",
     "HessiankitError",
     "HessiankitWarning",
@@ -97,6 +109,7 @@ __all__ = [
     "LayerEKFAC",
     "LayerInfo",
     "LayerKron",
+    "LayerNormRule",
     "LayerRule",
     "Likelihood",
     "LinearRule",
@@ -105,6 +118,7 @@ __all__ = [
     "Plan",
     "REDUCE_CANCEL_RATIO",
     "REDUCE_COHERENCE",
+    "RMSNormRule",
     "Reduction",
     "Requirements",
     "Result",

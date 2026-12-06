@@ -137,7 +137,17 @@ def test_rules_satisfy_the_protocol():
 
 
 def test_default_rules_is_read_only():
-    assert set(hk.DEFAULT_RULES) == {nn.Linear, nn.Conv1d, nn.Conv2d}
+    assert set(hk.DEFAULT_RULES) == {
+        nn.Linear,
+        nn.Conv1d,
+        nn.Conv2d,
+        nn.LayerNorm,
+        nn.RMSNorm,
+        nn.GroupNorm,
+        nn.BatchNorm1d,
+        nn.BatchNorm2d,
+        nn.BatchNorm3d,
+    }
     assert isinstance(hk.DEFAULT_RULES[nn.Linear], hk.LinearRule)
     assert isinstance(hk.DEFAULT_RULES[nn.Conv1d], hk.Conv1dRule)
     assert isinstance(hk.DEFAULT_RULES[nn.Conv2d], hk.Conv2dRule)

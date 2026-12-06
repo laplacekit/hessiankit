@@ -73,6 +73,12 @@ def resolve(
         own = dict(sub.named_parameters(recurse=False))
         extra = sorted(set(own) - {"weight", "bias"})
 
+        if not own:
+            raise UnsupportedLayerError(
+                f"{name}: {type(sub).__name__} has no parameters of its own (no weight), so "
+                f"there is nothing to compute for it; leave it out of layers="
+            )
+
         if "weight" not in own or extra:
             raise UnsupportedLayerError(
                 f"{name}: a layer needs a weight and at most a bias as its own parameters; "

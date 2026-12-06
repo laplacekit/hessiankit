@@ -269,7 +269,7 @@ def test_reference_gets_each_layer():
 
     check_reduction(DenseBlock(), case.model, case.batches[0], case.likelihood, reference=reference)
 
-    assert set(seen) == {"0", "3", "6"}
+    assert set(seen) == {"0", "1", "3", "6"}  # "1": the BatchNorm2d
 
     for name, (layer, shape) in seen.items():
         module = case.model.get_submodule(name)

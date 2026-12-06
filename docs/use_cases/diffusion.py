@@ -106,5 +106,5 @@ print(f"exact KFAC vs exact diagonal: {corr(exact, ggn):.3f}")
 # ## When to override
 #
 # - A different $\sigma$ or a loss weight per time step: `sigma=` takes a tensor that broadcasts against the output, and a batch can carry per-example weights as its third entry.
-# - A Hugging Face `diffusers` UNet returns an object: `forward=lambda m, x: m(x["x"], x["t"]).sample`. Its convolutions and `nn.Linear` layers have rules; its norms don't, and `plan` lists them under `uncovered`.
+# - A Hugging Face `diffusers` UNet returns an object: `forward=lambda m, x: m(x["x"], x["t"]).sample`. Its convolutions, `nn.Linear` and `nn.GroupNorm` layers have rules, and `plan` lists any other trainable parameter under `uncovered`.
 # - Last-layer Laplace: `layers=["out"]`.

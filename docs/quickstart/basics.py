@@ -55,7 +55,7 @@ print(result.fisher, result.mc_samples, result.form)
 # %% [markdown]
 # `uncovered` names each parameter we left out, with the reason.
 # The result also records what it ran with: the Fisher, its samples, and the KFAC form.
-# The defaults leave parameters out too, and list them the same way: a `LayerNorm` has no rule, say, and the base layer under a LoRA adapter is frozen.
+# The defaults leave parameters out too, and list them the same way: an `nn.Embedding` has no rule, say, and the base layer under a LoRA adapter is frozen.
 #
 # ## A diagonal Laplace posterior
 #

@@ -195,9 +195,9 @@ def test_unknown_layer_and_no_rule():
     with pytest.raises(hk.UnsupportedLayerError, match="nope"):
         hk.compute(Aux().to(DT), None, X, exact, layers=["nope"], diagonal=True)
 
-    model = nn.Sequential(nn.Linear(4, 4), nn.LayerNorm(4), nn.Linear(4, 3)).to(DT)
+    model = nn.Sequential(nn.Linear(4, 4), nn.PReLU(4), nn.Linear(4, 3)).to(DT)
 
-    with pytest.raises(hk.UnsupportedLayerError, match="LayerNorm"):
+    with pytest.raises(hk.UnsupportedLayerError, match="PReLU"):
         hk.compute(model, None, X, exact, layers=["1"], diagonal=True)
 
     assert no_hooks(model)

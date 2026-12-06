@@ -35,12 +35,12 @@ likelihood = hk.Categorical()
 print(hk.plan(model, batches[0], likelihood))
 
 # %% [markdown]
-# The two convolutions and the linear head are in.
+# The two convolutions, the `BatchNorm2d` and the linear head are in.
 # A convolution has one position per output pixel ($T = 256$ and $64$).
 # The global average pool adds the pixels up into one output, so their gradients point the same way, and `r` (how much they add up, estimated) is far above 4.
-# KFAC takes its reduce form for both convolutions, which sums the pixels' gradients before the outer product. Expand would count each pixel as an example with $1/T$ of the gradient, and its $G$ would come out up to $T$ times too small.
+# KFAC takes its reduce form for both convolutions and the `BatchNorm2d`, which sums the pixels' gradients before the outer product. Expand would count each pixel as an example with $1/T$ of the gradient, and its $G$ would come out up to $T$ times too small.
 # Ten classes take ten backward passes per batch, so the Fisher is exact.
-# The `BatchNorm2d` has no rule, so `plan` lists its parameters as uncovered.
+# The `BatchNorm2d` has a scale and a shift per channel, so its $A$ and $G$ are one $2 \times 2$ and one $1 \times 1$ per channel. It needs eval mode: in training mode its rule refuses it, and `plan` lists it as uncovered.
 #
 # The default call is one line, and `hk.diagonal` takes the same arguments:
 

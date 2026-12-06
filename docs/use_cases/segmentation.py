@@ -64,7 +64,7 @@ print(hk.plan(model, batches[0], likelihood, forward=upsampled))
 # The head's layers work at $8 \times 8$, not at the $32 \times 32$ of the output, so a void pixel doesn't map to one of their positions.
 # The mask they get is `examples with a kept output`: all their positions, in every image with at least one labelled pixel.
 # That leaves $G$ and the diagonal unaffected by the void pixels; only KFAC's $A$ also counts positions that feed void pixels alone.
-# The `BatchNorm2d` of the head has no rule and is listed as uncovered.
+# The `BatchNorm2d` of the head is in too, with one $2 \times 2$ $A$ per channel.
 
 # %%
 result = hk.kfac(model, batches, likelihood, forward=upsampled)

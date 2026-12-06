@@ -77,9 +77,15 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   Both target the same matrix.
   `hk.compute` with factors grouped `"columns"` gives Curvlinops' exact KFAC,
   which differs when positions interact (attention).
+- **Norms:** the weight and bias of `nn.LayerNorm`, `nn.RMSNorm`,
+  `nn.GroupNorm` and `nn.BatchNorm1d/2d/3d` have rules, one group per
+  channel: KFAC's `a` is `[C, 2, 2]` and `g` is `[C, 1, 1]`. A BatchNorm in
+  training mode or without running statistics is refused by its rule. A norm
+  without affine parameters has nothing to compute and is not a layer.
 - **Uncovered:** layers without a rule (anything but `nn.Linear`,
-  `nn.Conv1d`, `nn.Conv2d` and their subclasses: `nn.Embedding`, norms,
-  `nn.MultiheadAttention`, GPT-2's `Conv1D`), frozen layers, tied weights,
+  `nn.Conv1d`, `nn.Conv2d`, the norms above and their subclasses:
+  `nn.Embedding`, `nn.MultiheadAttention`, GPT-2's `Conv1D`, a model's own
+  norm class such as Llama's `LlamaRMSNorm`), frozen layers, tied weights,
   layers that run more than once and layers the output doesn't depend on (an
   auxiliary head). Trainable ones are reported, never dropped
   silently. A `LayerRule` passed through `rules=` covers a new layer type.

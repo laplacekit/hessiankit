@@ -92,7 +92,7 @@ def check_names(
 
     for name in layers:
         if name not in modules:
-            known = [n for n, m in modules.items() if _rule_for(m, rules) is not None]
+            known = [n for n, m in modules.items() if _has_rule_and_weight(m, rules)]
             shown = ", ".join(repr(n) for n in known[:8]) + (", ..." if len(known) > 8 else "")
             raise UnsupportedLayerError(
                 f"{name!r}: no such module in {type(model).__name__}; pass paths from "
@@ -198,6 +198,14 @@ def why_not(
         return f"its rule refuses its input: {error}"
 
     return None
+
+
+def _has_rule_and_weight(module: nn.Module, rules: Mapping[type[nn.Module], LayerRule]) -> bool:
+    """Whether the module has a rule and a weight of its own, so it can be a layer."""
+
+    own = dict(module.named_parameters(recurse=False))
+
+    return _rule_for(module, rules) is not None and "weight" in own
 
 
 def _join(prefix: str, name: str) -> str:

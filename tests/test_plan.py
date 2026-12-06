@@ -14,13 +14,12 @@ import hessiankit.defaults
 # KFAC's exact factors take positions x event size passes, as the diagonal's do, so the
 # segmentation (64 x 5) and diffusion (36 x 3) stand-ins go MC. The form is "auto", picked
 # per layer (see test_front for which).
-NORM = {"norm.weight": "no rule for LayerNorm", "norm.bias": "no rule for LayerNorm"}
 ATTENTION = ["q", "k", "v", "o"]
 EXPECTED = {
     "mlp": (["0", "2"], {}, "exact", "auto", 10, 1),
     "cnn": (
-        ["0", "3", "6"],
-        {"1.weight": "no rule for BatchNorm2d", "1.bias": "no rule for BatchNorm2d"},
+        ["0", "1", "3", "6"],
+        {},
         "exact",
         "auto",
         10,
@@ -35,24 +34,24 @@ EXPECTED = {
         1,
     ),
     "encoder": (
-        [*ATTENTION, "head"],
-        {"embed.weight": "no rule for Embedding", **NORM},
+        ["norm", *ATTENTION, "head"],
+        {"embed.weight": "no rule for Embedding"},
         "exact",
         "auto",
         3,
         1,
     ),
     "lm": (
-        [*ATTENTION, "up", "down", "lm_head"],
-        {"embed.weight": "no rule for Embedding", **NORM},
+        ["norm", *ATTENTION, "up", "down", "lm_head"],
+        {"embed.weight": "no rule for Embedding"},
         "mc",
         "auto",
         4,
         4,
     ),
     "lm_tied": (
-        [*ATTENTION, "up", "down"],
-        {"embed.weight": "no rule for Embedding", **NORM, "lm_head.weight": "tied to embed.weight"},
+        ["norm", *ATTENTION, "up", "down"],
+        {"embed.weight": "no rule for Embedding", "lm_head.weight": "tied to embed.weight"},
         "mc",
         "auto",
         4,
@@ -63,8 +62,8 @@ EXPECTED = {
     "reward": (["0", "2"], {}, "exact", "auto", 1, 1),
     "pooled_cnn": (["0", "2", "6"], {}, "exact", "auto", 10, 1),
     "pooled_llm": (
-        ["body.q", "body.k", "body.v", "body.o", "body.up", "body.down", "score"],
-        {"body.embed.weight": "no rule for Embedding"} | {f"body.{k}": v for k, v in NORM.items()},
+        ["body.norm", "body.q", "body.k", "body.v", "body.o", "body.up", "body.down", "score"],
+        {"body.embed.weight": "no rule for Embedding"},
         "exact",
         "auto",
         3,
@@ -394,7 +393,7 @@ def test_layer_masks_are_reported():
     enc = plan_of("encoder")
 
     assert {n: i.mask for n, i in enc.layers.items()} == {
-        **dict.fromkeys(ATTENTION, "position_mask"),
+        **dict.fromkeys(["norm", *ATTENTION], "position_mask"),
         "head": "none",
     }
 

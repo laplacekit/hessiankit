@@ -324,10 +324,10 @@ def test_no_layer_error_hints_by_reason():
 
     assert "layers= without the reused modules" in str(error.value)
 
-    norm = nn.Sequential(nn.LayerNorm(6)).to(DT)
+    prelu = nn.Sequential(nn.PReLU(6)).to(DT)
 
-    with pytest.raises(hk.FactorError, match="no rule for LayerNorm") as error:
-        hk.kfac(norm, [(batch[0][:, 0], None)], hk.Gaussian())
+    with pytest.raises(hk.FactorError, match="no rule for PReLU") as error:
+        hk.kfac(prelu, [(batch[0][:, 0], None)], hk.Gaussian())
 
     assert "rules=" in str(error.value)
 
@@ -541,7 +541,8 @@ def test_segformer_head_takes_expand_on_every_layer():
     auto = hk.kfac(model, batches, likelihood, forward=upsampled)
     plan = hk.plan(model, batches[0], likelihood, forward=upsampled)
 
-    assert len(auto.kron) == 4
+    # Two projections, the fuse and classifier convolutions, and the BatchNorm2d.
+    assert len(auto.kron) == 5
     assert set(forms_of(auto).values()) == {"expand"}
     assert {i.form for i in plan.layers.values()} == {"expand"}
     # r above 2, the lower end of the plan's close calls.

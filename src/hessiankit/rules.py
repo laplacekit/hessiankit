@@ -11,6 +11,7 @@ grads reshaped to `[N, T, G, D_out / G]`, the weight gradient flattened to `[D_o
 `einsum("ntgo,ntgi->goi", d, inputs)` reshaped to `[D_out, D_in]`.
 """
 
+import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
@@ -159,6 +160,197 @@ class Conv2dRule:
         return g.flatten(2).transpose(1, 2)
 
 
+@dataclass(frozen=True)
+class LayerNormRule:
+    """Rule for the weight and bias of `nn.LayerNorm` on inputs `[N, *positions, *shape]`.
+
+    `shape` is the module's `normalized_shape`, `C` its number of entries and `T` the
+    product of the position sizes (1 without positions). Each entry is a group of its own:
+    `G = C`, `D_in = 1` and `D_out = C`. The input is the normalized input without the
+    affine map.
+    """
+
+    def check(self, module: nn.Module, x: Tensor, name: str, /) -> None:
+        """Refuse a module that isn't `nn.LayerNorm` and inputs without a batch axis."""
+
+        if not isinstance(module, nn.LayerNorm):
+            raise UnsupportedLayerError(
+                f"{name}: LayerNormRule needs an nn.LayerNorm, got {type(module).__name__}"
+            )
+
+        _check_trailing(module.normalized_shape, x, name)
+
+    def inputs(self, module: nn.Module, x: Tensor, /) -> Tensor:
+        """The normalized input as `[N, T, C, 1]`."""
+
+        assert isinstance(module, nn.LayerNorm)
+
+        x_hat = F.layer_norm(x, module.normalized_shape, eps=module.eps)
+
+        return _trailing(x_hat, module.normalized_shape)[..., None]
+
+    def grads(self, module: nn.Module, g: Tensor, /) -> Tensor:
+        """The output gradient as `[N, T, C]`."""
+
+        assert isinstance(module, nn.LayerNorm)
+
+        return _trailing(g, module.normalized_shape)
+
+
+@dataclass(frozen=True)
+class RMSNormRule:
+    """Rule for the weight of `nn.RMSNorm` on inputs `[N, *positions, *shape]`.
+
+    As `LayerNormRule`, with the input divided by its root mean square.
+    """
+
+    def check(self, module: nn.Module, x: Tensor, name: str, /) -> None:
+        """Refuse a module that isn't `nn.RMSNorm` and inputs without a batch axis."""
+
+        if not isinstance(module, nn.RMSNorm):
+            raise UnsupportedLayerError(
+                f"{name}: RMSNormRule needs an nn.RMSNorm, got {type(module).__name__}"
+            )
+
+        _check_trailing(module.normalized_shape, x, name)
+
+    def inputs(self, module: nn.Module, x: Tensor, /) -> Tensor:
+        """The normalized input as `[N, T, C, 1]`."""
+
+        assert isinstance(module, nn.RMSNorm)
+
+        x_hat = F.rms_norm(x, module.normalized_shape, eps=module.eps)
+
+        return _trailing(x_hat, module.normalized_shape)[..., None]
+
+    def grads(self, module: nn.Module, g: Tensor, /) -> Tensor:
+        """The output gradient as `[N, T, C]`."""
+
+        assert isinstance(module, nn.RMSNorm)
+
+        return _trailing(g, module.normalized_shape)
+
+
+@dataclass(frozen=True)
+class GroupNormRule:
+    """Rule for the weight and bias of `nn.GroupNorm` on inputs `[N, C, *spatial]`.
+
+    `T` is the product of the spatial sizes (1 for `[N, C]`). Each channel is a group of its
+    own: `G = C`, `D_in = 1` and `D_out = C`. The input is the normalized input without the
+    affine map.
+    """
+
+    def check(self, module: nn.Module, x: Tensor, name: str, /) -> None:
+        """Refuse a module that isn't `nn.GroupNorm` and inputs that aren't `[N, C, ...]`."""
+
+        if not isinstance(module, nn.GroupNorm):
+            raise UnsupportedLayerError(
+                f"{name}: GroupNormRule needs an nn.GroupNorm, got {type(module).__name__}"
+            )
+
+        _check_channels(module.num_channels, x, name)
+
+    def inputs(self, module: nn.Module, x: Tensor, /) -> Tensor:
+        """The normalized input as `[N, T, C, 1]`."""
+
+        assert isinstance(module, nn.GroupNorm)
+
+        x_hat = F.group_norm(x, module.num_groups, eps=module.eps)
+
+        return _channels_last(x_hat)[..., None]
+
+    def grads(self, module: nn.Module, g: Tensor, /) -> Tensor:
+        """The output gradient `[N, C, *spatial]` as `[N, T, C]`."""
+
+        return _channels_last(g)
+
+
+@dataclass(frozen=True)
+class BatchNormRule:
+    """Rule for the weight and bias of `nn.BatchNorm1d`, `2d` and `3d` in eval mode.
+
+    Takes inputs `[N, C]` or `[N, C, *spatial]`; `T` is the product of the spatial sizes.
+    Each channel is a group of its own: `G = C`, `D_in = 1` and `D_out = C`. The input is
+    normalized with the running statistics. In training mode, or without running
+    statistics, the module normalizes with the statistics of the batch, which couple the
+    examples, and `check` refuses it.
+    """
+
+    def check(self, module: nn.Module, x: Tensor, name: str, /) -> None:
+        """Refuse a module in training mode or without running statistics."""
+
+        if not isinstance(module, nn.BatchNorm1d | nn.BatchNorm2d | nn.BatchNorm3d):
+            raise UnsupportedLayerError(
+                f"{name}: BatchNormRule needs an nn.BatchNorm1d, 2d or 3d, got "
+                f"{type(module).__name__}"
+            )
+
+        if module.training:
+            raise UnsupportedLayerError(
+                f"{name}: {type(module).__name__} is in training mode, where batch statistics "
+                f"couple the examples; call model.eval() first"
+            )
+
+        if module.running_mean is None or module.running_var is None:
+            raise UnsupportedLayerError(
+                f"{name}: {type(module).__name__} has no running statistics "
+                f"(track_running_stats=False), so it normalizes with batch statistics, which "
+                f"couple the examples; leave it out of layers="
+            )
+
+        _check_channels(module.num_features, x, name)
+
+    def inputs(self, module: nn.Module, x: Tensor, /) -> Tensor:
+        """The input normalized with the running statistics, as `[N, T, C, 1]`."""
+
+        assert isinstance(module, nn.BatchNorm1d | nn.BatchNorm2d | nn.BatchNorm3d)
+        assert module.running_mean is not None and module.running_var is not None
+
+        shape = (1, -1) + (1,) * (x.ndim - 2)
+        mean = module.running_mean.reshape(shape)
+        var = module.running_var.reshape(shape)
+        x_hat = (x - mean) / (var + module.eps).sqrt()
+
+        return _channels_last(x_hat)[..., None]
+
+    def grads(self, module: nn.Module, g: Tensor, /) -> Tensor:
+        """The output gradient `[N, C, *spatial]` as `[N, T, C]`."""
+
+        return _channels_last(g)
+
+
+def _check_trailing(shape: tuple[int, ...], x: Tensor, name: str) -> None:
+    """Refuse an input that isn't `[N, *positions, *shape]`."""
+
+    if x.ndim <= len(shape) or tuple(x.shape[x.ndim - len(shape) :]) != tuple(shape):
+        shown = ", ".join(map(str, shape))
+        raise UnsupportedLayerError(
+            f"{name}: input must be [N, *positions, {shown}]; got shape {tuple(x.shape)}"
+        )
+
+
+def _check_channels(channels: int, x: Tensor, name: str) -> None:
+    """Refuse an input that isn't `[N, C]` or `[N, C, *spatial]`."""
+
+    if x.ndim < 2 or x.shape[1] != channels:
+        raise UnsupportedLayerError(
+            f"{name}: input must be [N, {channels}] or [N, {channels}, *spatial]; "
+            f"got shape {tuple(x.shape)}"
+        )
+
+
+def _trailing(t: Tensor, shape: tuple[int, ...]) -> Tensor:
+    """`[N, *positions, *shape]` as `[N, T, C]`, the entries of `shape` row-major."""
+
+    return t.reshape(t.shape[0], -1, math.prod(shape))
+
+
+def _channels_last(t: Tensor) -> Tensor:
+    """`[N, C, *spatial]` as `[N, T, C]`, the positions row-major."""
+
+    return t.reshape(t.shape[0], t.shape[1], -1).transpose(1, 2)
+
+
 def _pad(module: nn.Conv1d | nn.Conv2d, x: Tensor) -> Tensor:
     """`x` padded as the module pads it, from its public settings."""
 
@@ -216,7 +408,17 @@ def _patches(
 
 
 DEFAULT_RULES: Mapping[type[nn.Module], LayerRule] = MappingProxyType(
-    {nn.Linear: LinearRule(), nn.Conv1d: Conv1dRule(), nn.Conv2d: Conv2dRule()}
+    {
+        nn.Linear: LinearRule(),
+        nn.Conv1d: Conv1dRule(),
+        nn.Conv2d: Conv2dRule(),
+        nn.LayerNorm: LayerNormRule(),
+        nn.RMSNorm: RMSNormRule(),
+        nn.GroupNorm: GroupNormRule(),
+        nn.BatchNorm1d: BatchNormRule(),
+        nn.BatchNorm2d: BatchNormRule(),
+        nn.BatchNorm3d: BatchNormRule(),
+    }
 )
 """The built-in rules by layer type. Read-only: to add a rule, pass a new mapping.
 

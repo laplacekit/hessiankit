@@ -235,6 +235,10 @@ quartodoc:
         - LinearRule
         - Conv1dRule
         - Conv2dRule
+        - LayerNormRule
+        - RMSNormRule
+        - GroupNormRule
+        - BatchNormRule
         - DEFAULT_RULES
     - title: Errors and warnings
       desc: What **hessiankit** raises or warns. Every error is a `HessiankitError`.

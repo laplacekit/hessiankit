@@ -810,21 +810,23 @@ def plan(
     Examples:
         >>> import torch, hessiankit as hk
         >>> from torch import nn
-        >>> model = nn.Sequential(nn.Linear(4, 8), nn.LayerNorm(8), nn.Linear(8, 3)).eval()
+        >>> model = nn.Sequential(
+        ...     nn.Linear(4, 8), nn.LayerNorm(8), nn.PReLU(8), nn.Linear(8, 3)
+        ... ).eval()
         >>> batch = (torch.randn(16, 4), torch.randint(0, 3, (16,)))
         >>> print(hk.plan(model, batch, hk.Categorical()))
         hk.plan: kfac on output [16, 3], event axes (1,), 1 position per example
-        layer  type    T  params  A  G  r     form    mask
-        0      Linear  1  40      5  8  1.00  expand  none
-        2      Linear  1  27      9  3  1.00  expand  none
+        layer  type       T  params  A     G     r     form    mask
+        0      Linear     1  40      5     8     1.00  expand  none
+        1      LayerNorm  1  16      2 x8  1 x8  1.00  expand  none
+        3      Linear     1  27      9     3     1.00  expand  none
         uncovered (trainable, not computed):
-          1.weight  no rule for LayerNorm
-          1.bias    no rule for LayerNorm
+          2.weight  no rule for PReLU
         fisher: exact (3 backward passes per batch, at most EXACT_MAX_PASSES = 64)
         form: auto (one output position: reduce where r > REDUCE_COHERENCE = 4.0, else expand)
         r: estimated from one backward pass (T when positions pool, 0 when they cancel)
         backward passes per batch: 3
-        memory: 1.4 KiB in float64
+        memory: 1.7 KiB in float64
     """
 
     del generator, create_graph

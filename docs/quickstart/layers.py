@@ -4,7 +4,7 @@
 # jupyter: python3
 # ---
 #
-# **hessiankit** knows `nn.Linear`, `nn.Conv1d` and `nn.Conv2d`.
+# **hessiankit** knows `nn.Linear`, `nn.Conv1d`, `nn.Conv2d` and the affine parameters of the torch norms (`nn.LayerNorm`, `nn.RMSNorm`, `nn.GroupNorm`, `nn.BatchNorm1d`, `2d` and `3d`).
 # Any other layer whose own parameters are a weight and an optional bias takes a rule, and we write one here for `nn.Conv3d`.
 #
 # A rule has three methods.
