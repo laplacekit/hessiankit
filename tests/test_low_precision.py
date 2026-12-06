@@ -5,6 +5,7 @@ reference is the float64 model with the low-precision model's rounded weights an
 so the error measured is the error of the low-precision passes alone.
 """
 
+import warnings
 from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass
@@ -487,31 +488,36 @@ def test_reuse_tolerance():
 # The reuse check at large batches: LayerNorm unchecked, the other norms checked ------------
 
 
-def wide(norm: nn.Module, rows: int) -> tuple[nn.Module, Tensor]:
-    """A bfloat16 model `Linear, norm, Linear` on `rows` examples of one position, one output.
+def wide(norm: nn.Module, rows: int, low: torch.dtype = torch.bfloat16) -> tuple[nn.Module, Tensor]:
+    """A model `Linear, norm, Linear` in `low` on `rows` examples of one position, one output.
 
     With a Gaussian likelihood the exact factor is the same at every example, so the norm's
-    output gradients have a nonzero mean per channel: the case where torch's bfloat16 sum
-    in the LayerNorm backward stagnates.
+    output gradients have a nonzero mean per channel: the case where torch's half-precision
+    sum in the LayerNorm backward stagnates.
     """
 
     torch.manual_seed(0)
     model = nn.Sequential(nn.Linear(4, 16), norm, nn.Linear(16, 1))
 
-    return model.to(torch.bfloat16).eval(), torch.randn(rows, 4, dtype=torch.bfloat16)
+    return model.to(low).eval(), torch.randn(rows, 4, dtype=low)
 
 
+@pytest.mark.parametrize("low", LOW, ids=str)
 @pytest.mark.parametrize("norm", [nn.LayerNorm, nn.RMSNorm], ids=["layernorm", "rmsnorm"])
-def test_a_trailing_norm_at_65536_rows_runs_and_is_right(norm):
-    model, x = wide(norm(16), 2**16)
-    y = torch.zeros(x.shape[0], 1, dtype=torch.bfloat16)
+def test_a_trailing_norm_at_65536_rows_runs_and_is_right(norm, low):
+    model, x = wide(norm(16), 2**16, low)
+    y = torch.zeros(x.shape[0], 1, dtype=low)
     reference = deepcopy(model).to(DT)
 
-    got = hk.diagonal(model, [(x, y)], hk.Gaussian(), fisher="exact")
+    # A plain nn.LayerNorm is covered without the check, and without a warning.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", hk.HessiankitWarning)
+        got = hk.diagonal(model, [(x, y)], hk.Gaussian(), fisher="exact")
+
     want = hk.diagonal(reference, [(x.to(DT), y.to(DT))], hk.Gaussian(), fisher="exact")
 
     assert set(got.diagonal) == {"0", "1", "2"}
-    compare(got, want, torch.bfloat16)
+    compare(got, want, low)
 
 
 @pytest.mark.parametrize("norm", ["groupnorm", "batchnorm"])
@@ -741,3 +747,67 @@ def test_dense_ggn_sums_in_float32():
 
     assert got.dtype == torch.float32
     assert relative(got, want) < TOLERANCE[torch.bfloat16]
+
+
+# Signs of a half-precision Hessian --------------------------------------------------------
+
+
+def indefinite(k: int, low: torch.dtype) -> Tensor:
+    """`[1, k, k]` in `low`: one eigenvalue -0.5, the others in [0.5, 1.5]."""
+
+    torch.manual_seed(0)
+    q, _ = torch.linalg.qr(torch.randn(k, k, dtype=DT))
+    lam = torch.rand(k, dtype=DT) + 0.5
+    lam[0] = -0.5
+
+    return ((q * lam) @ q.T).to(low)[None]
+
+
+@pytest.mark.parametrize(
+    ("low", "k"),
+    [(torch.bfloat16, 64), (torch.bfloat16, 1000), (torch.float16, 1000)],
+    ids=["bf16-64", "bf16-1000", "fp16-1000"],
+)
+def test_a_negative_eigenvalue_keeps_its_sign(low, k):
+    h = indefinite(k, low)
+
+    fac = hk.from_dense(h, (k,))
+
+    assert fac.signs is not None
+    assert int((fac.signs < 0).sum()) == 1
+
+    # Through FromHessian, KFAC refuses it.
+    torch.manual_seed(0)
+    model = nn.Linear(4, k).to(low).eval()
+    x = torch.randn(2, 4, dtype=low)
+    likelihood = hk.FromHessian(lambda f, y: h.expand(f.shape[0], k, k))
+
+    with pytest.raises(hk.FactorError, match="negative signs"):
+        hk.kfac(model, [(x, None)], likelihood, fisher="exact")
+
+
+@pytest.mark.parametrize("low", LOW, ids=str)
+@pytest.mark.parametrize("k", [5, 1000])
+def test_a_softmax_hessian_in_half_precision_has_no_negative_sign(k, low):
+    torch.manual_seed(0)
+    f = torch.randn(8, k).to(low)
+
+    fac = hk.from_dense(softmax_hessian(f, None), (k,))
+
+    assert fac.signs is None or bool((fac.signs > 0).all())
+
+
+def test_from_hessian_gets_the_output_in_float32():
+    lowered, reference = pair("mlp", torch.bfloat16)
+    seen = []
+
+    def hessian(f: Tensor, y: Tensor | None) -> Tensor:
+        seen.append(f.dtype)
+
+        return softmax_hessian(f, y)
+
+    got = hk.kfac(lowered.model, lowered.batches, hk.FromHessian(hessian), fisher="exact")
+    want = hk.kfac(reference.model, reference.batches, hk.FromHessian(hessian), fisher="exact")
+
+    assert set(seen) == {torch.float32, DT}
+    compare(got, want, torch.bfloat16)

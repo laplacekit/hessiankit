@@ -278,7 +278,8 @@ Curvlinops unfolds convolution inputs with zero padding whatever the padding mod
 
 A bfloat16 or float16 model works with every front door as it is, and so does a float32 model under `torch.autocast`.
 The forward and backward passes run in the model's dtype, and so do the norm rules' recomputed $\hat x$.
-The output factors are computed in at least float32 from the model's output and rounded once to its dtype; `from_dense` decomposes the Hessian in at least float32 too, and `hk.FromLoss` forms it there.
+The output factors are computed in at least float32 from the model's output and rounded once to its dtype; `from_dense` decomposes the Hessian in at least float32 too, and `hk.FromLoss` and `hk.FromHessian` form it there.
+A Hessian passed to `from_dense` in bfloat16 or float16 keeps its negative eigenvalues: one counts as zero only within $\epsilon \sqrt{K} \max|\lambda|$, the most that rounding the entries can move it.
 Each layer's inputs and output gradients are then cast to `dtype=` (float64 by default, or float32), and the products and sums run in that dtype.
 `hk.compute` without `dtype=` sums in the output's dtype promoted to at least float32, so a bfloat16 or float16 model gives float32 results there: with an 8-bit mantissa, a long bfloat16 sum of small products drops terms.
 **hessiankit** returns the sums and inverts nothing.
@@ -293,7 +294,7 @@ On an MLP whose head was scaled up, the bfloat16 error was 0.7% at a median top 
 This error comes from the model's forward pass in low precision, before **hessiankit** sees the output.
 
 The reuse check compares autograd's gradient of each weight with the one rebuilt from the layer's input and output gradient.
-The two sum the same products in another order, so in low precision they differ by rounding: about 2e-3 in bfloat16 and 3e-4 in float16 for the linear, convolution, RMSNorm, GroupNorm and BatchNorm rules, whatever the batch size.
+The two sum the same products in another order, so in low precision they differ by rounding: 2e-3 to 6e-3 in bfloat16 and 3e-4 to 6e-4 in float16 for the linear, convolution, RMSNorm, GroupNorm and BatchNorm rules, whatever the batch size.
 The check's relative tolerance follows the dtype the layer ran in: $10^{-8}$ in float64, and $\max(10^{-3}, 2\,\epsilon)$ otherwise, with $\epsilon$ the dtype's machine epsilon.
 That is $10^{-3}$ in float32, 0.00195 in float16 and 0.0156 in bfloat16.
 A reuse that changes a weight's gradient by less than that passes, and the layer's GGN block is then off by up to about twice the tolerance: 3% in bfloat16.
@@ -305,6 +306,7 @@ At 65,536 rows it was 17% off in bfloat16 with zero-mean output gradients and 93
 **hessiankit**'s result for the layer is unaffected, since it is rebuilt from $\hat x$ and the output gradients in `dtype=`.
 A plain `nn.LayerNorm` is covered without the check: its forward is torch's own, and the only thing that goes unnoticed is a weight also used outside it.
 A subclass of `nn.LayerNorm` (timm's `LayerNormAct`, say) can't be told apart from a different computation, so the front door leaves it out and lists it in `uncovered`; named in `layers=`, it is computed with a `HessiankitWarning` that the check was skipped.
+A rule of one's own for a module that calls `F.layer_norm` in half precision gets the ordinary check, and torch's coarse sum can make it raise `FunctionalReuseError` at large batches; running that model in float32 avoids it.
 A run of the model in float32, on a small batch, gives the full check on every layer.
 
 ## Per-step use

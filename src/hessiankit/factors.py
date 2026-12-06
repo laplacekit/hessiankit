@@ -457,8 +457,9 @@ def from_dense(hessian: Tensor, output_shape: tuple[int, ...]) -> OutputFactors:
 
     With `H = Q diag(lambda) Q^T`, factor `e` is `sqrt(|lambda_e|) q_e` with sign
     `sign(lambda_e)`, so indefinite Hessians work too. An eigenvalue within
-    `eps * K * max|lambda|` of zero (`eps` of the Hessian's dtype) counts as zero and gets
-    sign +1, so a PSD Hessian gives positive signs only. The decomposition runs in at least
+    `eps * K * max|lambda|` of zero (`eps` of the Hessian's dtype, and `sqrt(K)` in place of
+    `K` in bfloat16 and float16) counts as zero and gets sign +1, so a PSD Hessian gives
+    positive signs only. The decomposition runs in at least
     float32, and the factors come back in the Hessian's dtype.
 
     The factors keep the graph of `hessian`, through `torch.linalg.eigh`. Its gradient is
@@ -494,8 +495,12 @@ def from_dense(hessian: Tensor, output_shape: tuple[int, ...]) -> OutputFactors:
     v = (q * lam.abs().sqrt().unsqueeze(-2)).permute(2, 0, 1).to(h.dtype)
 
     # Rounding leaves a zero eigenvalue of a PSD Hessian at -1e-17, say: that is a zero. The
-    # rounding is the Hessian's own, so the tolerance takes its dtype's epsilon.
-    tol = torch.finfo(h.dtype).eps * k * lam.abs().amax(-1, keepdim=True)
+    # rounding is the Hessian's own, so the tolerance takes its dtype's epsilon. Rounding
+    # each entry moves the eigenvalues by at most eps * ||H||_F <= eps * sqrt(K) * max|lambda|
+    # (Weyl), which bounds the cutoff in bfloat16 and float16, where eps * K reaches 1 from
+    # K = 128. float32 and float64 keep eps * K, far below any eigenvalue that matters.
+    size = math.sqrt(k) if h.dtype in (torch.bfloat16, torch.float16) else k
+    tol = torch.finfo(h.dtype).eps * size * lam.abs().amax(-1, keepdim=True)
     signs = torch.where(lam < -tol, -1.0, 1.0).to(h.dtype).T
 
     return OutputFactors(v.reshape(k, h.shape[0], *output_shape), signs.contiguous())

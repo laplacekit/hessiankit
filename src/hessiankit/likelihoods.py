@@ -460,6 +460,7 @@ class FromHessian:
 
     Attributes:
         hessian: The per-example (per-position) Hessian, a function of `f` and the targets.
+            It gets `f` promoted to at least float32 (float32 for a bfloat16 model).
         event_dims: How many trailing axes of `f` form one event.
 
     Examples:
@@ -526,7 +527,8 @@ class FromHessian:
         k = math.prod(f.shape[axes[0] :])
         want = (*f.shape[: axes[0]], k, k)
 
-        h = self.hessian(f, targets)
+        # The Hessian from the output in at least float32, as for the other likelihoods.
+        h = self.hessian(f.to(torch.promote_types(f.dtype, torch.float32)), targets)
 
         if tuple(h.shape) != want:
             raise FactorError(
@@ -535,7 +537,10 @@ class FromHessian:
                 f"got shape {tuple(h.shape)}"
             )
 
-        return _hessian_factors(h, f, axes[0], grouping)
+        fac = _hessian_factors(h, f, axes[0], grouping)
+        signs = None if fac.signs is None else fac.signs.to(f.dtype)
+
+        return OutputFactors(fac.vectors.to(f.dtype), signs)
 
     def fishers(self) -> frozenset[Fisher]:
         """Only `"exact"`."""

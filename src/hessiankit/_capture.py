@@ -270,8 +270,9 @@ def _reuse_tolerance(dtype: torch.dtype) -> float:
     """The relative tolerance of `check_reuse` for tensors captured in `dtype`.
 
     The rebuilt gradient and autograd's sum the same products in another order, so they
-    differ by rounding in the model's dtype: about 2e-3 relative in bfloat16 and 3e-4 in
-    float16 for the linear, convolution and norm rules, flat in the batch size. Twice the
+    differ by rounding in the model's dtype: 2e-3 to 6e-3 relative in bfloat16 and 3e-4 to
+    6e-4 in float16 for the linear and convolution rules and the other norm rules, flat in
+    the batch size (LayerNorm's isn't, see `_skips_reuse_check`). Twice the
     dtype's epsilon, at least 1e-3, is above that: 0.0156 in bfloat16, 0.00195 in float16.
     A reuse that changes a weight's gradient by less passes, and the GGN block of that
     layer is then off by up to about twice the tolerance.
