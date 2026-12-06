@@ -266,6 +266,21 @@ def backward(
     raise CaptureError(f"the outputs don't depend on {', '.join(unreached)}")
 
 
+def _reuse_tolerance(dtype: torch.dtype) -> float:
+    """The relative tolerance of `check_reuse` for tensors captured in `dtype`.
+
+    The rebuilt gradient and autograd's sum the same products in another order, so they
+    differ by rounding in the model's dtype, up to about 2e-3 relative in float16 and 2e-2
+    in bfloat16. Sixteen times the dtype's epsilon, at least 1e-3, is above that and well
+    below what reuse adds: a weight used twice doubles its gradient.
+    """
+
+    if dtype == torch.float64:
+        return 1e-8
+
+    return max(1e-3, 16 * torch.finfo(dtype).eps)
+
+
 def check_reuse(
     layer: Resolved, d: Tensor, x: Tensor, grads: Mapping[str, Tensor | None], tol: float
 ) -> bool:

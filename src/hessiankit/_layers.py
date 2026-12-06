@@ -8,7 +8,7 @@ import torch
 from torch import Tensor, nn
 from torch.utils.hooks import RemovableHandle
 
-from hessiankit._capture import Resolved, check_reuse, parameters, shown
+from hessiankit._capture import Resolved, _reuse_tolerance, check_reuse, parameters, shown
 from hessiankit.errors import FunctionalReuseError, UnsupportedLayerError
 from hessiankit.rules import LayerRule, _rule_for, _rule_owner
 
@@ -105,7 +105,7 @@ def probe(
 
         for key, layer in candidates.items():
             if key in reached and key in grads and counts.get(key) == 1 and key in saved:
-                if not _reuse_holds(layer, saved[key], grads[key], by_name, output.dtype):
+                if not _reuse_holds(layer, saved[key], grads[key], by_name):
                     foreign[key] = layer.rule_of
 
     if isinstance(output, Tensor):
@@ -135,9 +135,7 @@ def inherited(model: nn.Module, rules: Mapping[type[nn.Module], LayerRule]) -> d
     return found
 
 
-def _reuse_holds(
-    layer: Resolved, x: Tensor, g: Tensor, grads: Mapping[str, Tensor | None], dtype: torch.dtype
-) -> bool:
+def _reuse_holds(layer: Resolved, x: Tensor, g: Tensor, grads: Mapping[str, Tensor | None]) -> bool:
     """Whether the reuse check passes, or says nothing, on the probe's backward pass.
 
     A layer its rule refuses is left to `why_not`, which reports the refusal.
@@ -148,7 +146,7 @@ def _reuse_holds(
     except UnsupportedLayerError:
         return True
 
-    tol = 1e-8 if dtype == torch.float64 else 1e-3
+    tol = _reuse_tolerance(g.dtype)
 
     try:
         d = layer.rule.grads(layer.module, g)

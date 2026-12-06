@@ -117,7 +117,8 @@ DESCRIPTIONS = {
     " `hk.estimate`, `hessiankit.testing.check_reduction`, unit-wise blocks,"
     " and KFOC by power iteration over several passes.",
     "conventions.qmd": "Every formula, the masks' rules, KFAC's form, EKFAC,"
-    " and the correspondence with Curvlinops and BackPACK.",
+    " bfloat16 and float16 models, and the correspondence with Curvlinops and"
+    " BackPACK.",
     "use_cases/classifier.py": "A CNN classifier: pooled convolutions take"
     " KFAC's reduce form; a closed-form check of the head's diagonal.",
     "use_cases/encoder.py": "A BERT classifier with LoRA: dict inputs,"

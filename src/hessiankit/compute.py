@@ -8,7 +8,14 @@ import torch
 from torch import Tensor, nn
 from torch.func import functional_call
 
-from hessiankit._capture import Resolved, backward, forward, parameters, resolve
+from hessiankit._capture import (
+    Resolved,
+    _reuse_tolerance,
+    backward,
+    forward,
+    parameters,
+    resolve,
+)
 from hessiankit._capture import check_reuse as reuse_check
 from hessiankit._reduce import check_output_mask, check_weights, counted, layer_masks
 from hessiankit.errors import (
@@ -365,7 +372,6 @@ def _run(
         support = {
             name: torch.zeros(m.shape, dtype=torch.bool, device=m.device) for name, m in ms.items()
         }
-        tol = 1e-8 if f.dtype == torch.float64 else 1e-3
         ones = torch.ones(n, dtype=dt, device=f.device)
 
         for e in range(fac.num):
@@ -381,7 +387,10 @@ def _run(
                 d = layer.rule.grads(layer.module, run.grads[name]).to(dt)
 
                 # The check compares with autograd's gradient, so it takes the layer's input
-                # and output gradient as they were, before any mask.
+                # and output gradient as they were, before any mask, at the tolerance of the
+                # dtype they were captured in.
+                tol = _reuse_tolerance(run.grads[name].dtype)
+
                 if name in unchecked and reuse_check(layer, d, raw[name], grads, tol):
                     unchecked.discard(name)
                     del raw[name]
