@@ -4,7 +4,7 @@
 # jupyter: python3
 # ---
 #
-# Laplace-LoRA ([Yang et al., 2024](https://arxiv.org/abs/2308.13111)) puts a Laplace approximation on the LoRA adapters of a fine-tuned language model, which calibrates its answers.
+# Laplace-LoRA ([Yang et al., 2024](https://arxiv.org/abs/2308.13111)) puts a Laplace approximation on the LoRA adapters of a fine-tuned language model, to calibrate its answers.
 # **hessiankit** gives it KFAC on the adapters.
 # We take a tiny random Llama-style causal LM with LoRA, built from a config, with the loss on the answer tokens only.
 
@@ -110,7 +110,7 @@ for samples in (4, 16):
 
 # %% [markdown]
 # On four tiny batches, four samples still leave a relative difference of 0.43 between seeds, and 16 samples halve it, as $\sqrt{16 / 4} = 2$ says.
-# The noise falls as $1 / \sqrt{\text{tokens} \times \texttt{mc\_samples}}$, so a real fine-tuning set, with many thousands of answer tokens, does fine with the default; on a small one, raise `mc_samples`.
+# The noise falls as $1 / \sqrt{\text{tokens} \times \texttt{mc\_samples}}$, so a real fine-tuning set, with many thousands of answer tokens, has little noise at the default; on a small one, raise `mc_samples`.
 #
 # ## When to override
 #

@@ -9,7 +9,7 @@
 # That is the job of a Laplace library such as [**laplacekit**](https://laplacekit.org).
 # The step from one to the other is short, though, and we take it here in plain torch.
 # We build a Laplace posterior from the diagonal and from KFAC, choose its prior precision by the marginal likelihood, and predict with the linearized network, for a classifier and for a segmentation net.
-# Along the way, we check every number against the dense matrices of a model small enough to have them.
+# Along the way, we check the results against the dense matrices of a model small enough to have them.
 #
 # ## A small classifier
 #
@@ -89,10 +89,10 @@ n_data = diag.diagonal["4"].total_weight
 print(d.shape, n_data, diag.fisher)
 
 # %% [markdown]
-# Four classes take four backward passes per batch, so both are exact.
+# Four classes take four backward passes per batch, at most `hk.EXACT_MAX_PASSES` (64), so both use exact factors.
 # The order of `by_parameter()` is the order of the model's parameters, so `d` lines up with `theta_map`.
 #
-# A check: on a model this small, we can build the GGN as a dense matrix with `torch.func`, $\sum_n J_n^\top H_n J_n$ with $H_n$ the softmax Hessian, and compare its diagonal:
+# On a model this small, we can build the GGN as a dense matrix with `torch.func`, $\sum_n J_n^\top H_n J_n$ with $H_n$ the softmax Hessian, and compare its diagonal:
 
 
 # %%
@@ -197,7 +197,7 @@ values = torch.stack([log_marglik(g, lam_kron) for g in grid])
 print(f"KFAC on the grid: tau = {grid[values.argmax()].exp():.2f}")
 
 # %% [markdown]
-# And a check of the formula itself, against the definition: the log-likelihood plus the log-prior at the MAP estimate, plus $\frac{P}{2} \log 2\pi$, minus half the log-determinant of the dense posterior precision.
+# We also check the formula itself against the definition: the log-likelihood plus the log-prior at the MAP estimate, plus $\frac{P}{2} \log 2\pi$, minus half the log-determinant of the dense posterior precision.
 # The dense KFAC precision is block-diagonal, one Kronecker product per layer:
 
 # %%
@@ -222,7 +222,7 @@ print(torch.allclose(log_marglik(tau_kron.log(), lam_kron), reference))
 
 # %% [markdown]
 # The dense precision orders the parameters as KFAC does, each layer's `[W, b]` row by row, which isn't the order of `theta_map` (each weight, then its bias).
-# Neither the prior nor the log-determinant cares about the order, but the predictive below does.
+# The prior and the log-determinant don't depend on the order, but the predictive below does.
 #
 # ::: {.callout-note collapse="true" title="The math"}
 # Laplace approximates the log posterior by a quadratic at $\theta_\text{MAP}$, so the normalizer $p(\mathcal{D} \mid \tau)$ is a Gaussian integral:
@@ -289,7 +289,7 @@ def logit_variance(xb, tau, eig=eig):
 
 
 # %% [markdown]
-# A check against the inverse of the dense precision from above, on five test points, with the Jacobian in the same `[W, b]` order:
+# We check it against the inverse of the dense precision from above, on five test points, with the Jacobian in the same `[W, b]` order:
 
 # %%
 rows = by_layer(jacobian(x_test[:5]))
@@ -392,7 +392,7 @@ report("MC far", linearized(x_far, tau_kron).softmax(-1).mean(0))
 # A ReLU network's features grow away from the data, and with them $J(x)$ and $V(x)$ ([Kristiadi et al., 2020](https://arxiv.org/abs/2002.10118)).
 # On the test points the drop costs NLL, which rises from 0.025 to 0.160: the MAP gets 99% of them right, so any doubt about those is paid for.
 # The far points have no labels to pay for it, and there the lower confidence is what we want.
-# The probit approximates the Monte Carlo average, but it is clearly more confident here, 0.924 against 0.859 on the test points, with an NLL of 0.087.
+# The probit approximates the Monte Carlo average, but it is more confident here, 0.924 against 0.859 on the test points, with an NLL of 0.087.
 #
 # ## EKFAC
 #
@@ -446,7 +446,7 @@ for scale in (10, 100):
     report(f"{scale} tau", sampled(x_test, scale * tau_kron), y_test)
 
 # %% [markdown]
-# With the tuned $\tau$, the sampled predictive is far too uncertain on the test points, the very data the network fits well.
+# With the tuned $\tau$, the sampled predictive is far too uncertain on the test points, which the network fits well.
 # The GGN posterior is a Gaussian for the linearized network, and its samples reach far enough from $\theta_\text{MAP}$ that the real network no longer behaves like its linearization: other ReLUs switch on and off, and the logits move far from the MAP's.
 # A prior ten times stronger keeps the samples close enough to give about the probit's NLL (0.101 against 0.087), and a hundred times stronger gives about the MAP's (0.028 against 0.025), at the price of a smaller variance everywhere.
 # So weight sampling needs its own $\tau$, tuned on a validation set, say, and the marginal likelihood's choice is too small for it, while the linearized predictive works with that choice as it is.
@@ -514,7 +514,7 @@ variance = {
 print(f"tau = {tau_seg:.2f}")
 
 # %% [markdown]
-# The diagonal comes in float64, **hessiankit**'s default for its sums, and this model is in float32, so we cast it.
+# The diagonal comes in float64, the default of `hk.diagonal` for its sums, and this model is in float32, so we cast it.
 #
 # We draw a new image and replace a $6 \times 6$ patch by noise with four times the standard deviation of the training images.
 # A sample of the diagonal posterior is $\sigma \odot z$, with $\sigma^2$ the posterior variances and $z$ standard normal, and the variance of the linearized logits over the samples, summed over the classes, is the map:
@@ -600,4 +600,4 @@ plt.show()
 # `torch.func.jvp` needs every op of the model to support forward-mode autograd; for a Hugging Face model, load it with `attn_implementation="eager"`.
 # :::
 #
-# [**laplacekit**](https://laplacekit.org) does all of the above for us, and more: priors per layer, other predictives, and tuning on a validation set.
+# [**laplacekit**](https://laplacekit.org) does all of the above, and also has priors per layer, other predictives, and tuning on a validation set.

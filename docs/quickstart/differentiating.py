@@ -37,8 +37,8 @@ for _ in range(1000):
 model.eval()
 
 # %% [markdown]
-# The log marginal likelihood of a diagonal Laplace posterior, with a Gaussian likelihood and the prior $\mathcal{N}(0, \delta^{-1} I)$.
-# We write the GGN diagonal and the rest apart, so the diagonal can be computed once and reused:
+# Next we write the log marginal likelihood of a diagonal Laplace posterior, with a Gaussian likelihood and the prior $\mathcal{N}(0, \delta^{-1} I)$.
+# The GGN diagonal is a separate function, so we can compute it once and reuse it:
 
 
 # %%
@@ -121,8 +121,7 @@ print(f"delta {log_delta.exp().item():.3f}")
 
 # %% [markdown]
 # In marginal-likelihood training (Immer et al., 2021), the parameters step on the usual MAP loss and the hyperparameters on the marginal likelihood, so for the prior precision alone the diagonal needs no graph.
-# The graph matters when the GGN depends on the hyperparameters through the network, as with learned invariances, where they sit inside the model, or for objectives that differentiate the GGN in the parameters themselves.
-# There, `create_graph=True` gives that gradient.
+# We need `create_graph=True` when the GGN depends on the hyperparameters through the network, as with learned invariances, where they sit inside the model, or for objectives that differentiate the GGN in the parameters themselves.
 #
 # ::: {.callout-note}
 # With `create_graph=True`, `compute` calls `factors` on the outputs with their graph.

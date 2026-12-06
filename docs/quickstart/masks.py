@@ -5,7 +5,7 @@
 # ---
 #
 # Segmentation labels have void pixels, and batches of sequences have padding; neither should count in the sums.
-# We start with a segmentation head: a 3x3 convolution and a 1x1 head, mapping images `[N, 3, H, W]` to logits `[N, C, H, W]`, with label 255 for void.
+# We start with a small segmentation model: a 3x3 convolution and a 1x1 head, mapping images `[N, 3, H, W]` to logits `[N, C, H, W]`, with label 255 for void.
 
 # %%
 import torch
@@ -40,7 +40,7 @@ print(result.kron["2"].total_weight)
 # %% [markdown]
 # `output_mask` is a boolean mask over the output's positions, here the pixels.
 # It has one axis per axis of the logits, with size 1 on the class axis: `[N, 1, H, W]` here, and `[N, T, 1]` for logits `[N, T, C]`.
-# Shapes alone can't tell which axis holds the classes when two axes have the same size, so `compute` refuses a mask without that singleton.
+# Shapes alone can't tell which axis holds the classes when two axes have the same size, so `compute` raises for a mask without that singleton.
 #
 # The mask zeroes the output factors at void pixels, so nothing is backpropagated from them.
 # Both layers here have one position per output pixel, so a void pixel also adds nothing to their $A$ and doesn't count as a position of its image.
@@ -135,7 +135,7 @@ for name in ["0", "2"]:
 #
 # ## Weights
 #
-# `weights` gives each example a weight, a tensor `[N]` that is not negative.
+# `weights` gives each example a weight, a nonnegative tensor `[N]`.
 # A weight $k$ counts as the example repeated $k$ times:
 
 # %%
@@ -156,7 +156,7 @@ print(weighted.kron["2"].total_weight, copies.kron["2"].total_weight)
 
 # %% [markdown]
 # `total_weight` is the sum of the weights of the examples that counted, so dividing by it still gives the per-example average.
-# Weights and masks go together, also with the diagonal (`diagonal=True`).
+# Weights and masks can be combined, and both work with the diagonal (`diagonal=True`).
 #
 # ::: {.callout-note collapse="true" title="The math"}
 # With mask $m_{n,t} \in \{0, 1\}$, weight $w_n$ and $T_n = \sum_t m_{n,t}$, expand is
@@ -175,7 +175,7 @@ print(weighted.kron["2"].total_weight, copies.kron["2"].total_weight)
 # ## Layers with other positions
 #
 # A layer that downsamples has fewer positions than the output.
-# The output mask can't say which of them to keep, so `compute` refuses:
+# The output mask can't say which of them to keep, so `compute` raises:
 
 
 # %%

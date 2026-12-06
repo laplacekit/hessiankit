@@ -77,20 +77,21 @@ def compute(
 
     With output factors `v_ne` and signs `s_ne`, the diagonal of a layer's parameter is
     `sum_n w_n sum_e s_ne (J_n^T v_ne)^2`, `J_n` the Jacobian of example `n`'s output in that
-    parameter. The KFAC factors are, with `T_n` the unmasked positions of
-    example `n` and `xbar_n` the mean of its unmasked inputs,
+    parameter. The KFAC factors are, with `m_nt` the count mask (`Capture.count_mask`),
+    `T_n` the counted positions of example `n`, `xbar_n` the mean of its counted inputs, and
+    `d_nte` zero at deleted positions,
 
     - expand: `A = sum_n w_n / T_n sum_t m_nt x_nt x_nt^T`,
-      `G = sum_n w_n sum_t m_nt sum_e d_nte d_nte^T`;
+      `G = sum_n w_n sum_t sum_e d_nte d_nte^T`;
     - reduce: `A = sum_n w_n xbar_n xbar_n^T`,
-      `G = sum_n w_n sum_e (sum_t m_nt d_nte)(sum_t m_nt d_nte)^T`.
+      `G = sum_n w_n sum_e (sum_t d_nte)(sum_t d_nte)^T`.
 
     Results are sums; divide by `total_weight` for the per-example average. Masks and
     weights follow two rules: a weight `k` is the example repeated `k` times, and a masked
     position contributes nothing, to the sums, to `T_n` or to `total_weight` (an example with
     no unmasked position does not count). A mask derived from `output_mask` is weaker: it
-    leaves output gradients alone (see `output_mask`). Works under `torch.no_grad()` too,
-    also with `create_graph`. The model runs in the mode it is in: call `module.eval()`
+    leaves output gradients alone (see `output_mask`). It works under `torch.no_grad()`,
+    with `create_graph` too. The model runs in the mode it is in: call `module.eval()`
     first, or batch statistics couple the examples and dropout makes the result random (a
     module in training mode gets a `HessiankitWarning`).
 
@@ -128,10 +129,10 @@ def compute(
             the examples with no unmasked position when the layer has one. It never zeroes
             a layer's output gradients: a position without a loss can still feed the kept
             outputs (attention, a 3x3 convolution), so the diagonal is exact for the masked
-            loss and `G` is its KFAC. With a position axis of size 1 shapes can't tell it
+            loss and `G` is its KFAC. With a position axis of size 1, shapes can't tell it
             from an event axis, so the mask must be 1 on every event axis.
         event_axes: The output's event axes, non-negative, as a likelihood's `event_axes`
-            gives them. Given, `output_mask` must be size 1 exactly on these axes and of the
+            gives them. When given, `output_mask` must be size 1 exactly on these axes and of the
             output's size on the others, which are its positions; `()` makes every entry a
             position (`hk.Bernoulli`). `None` takes any mask of the form above.
         dtype: The dtype the sums accumulate in. Defaults to the output's, promoted to at
@@ -158,10 +159,11 @@ def compute(
         a_positions: `"all"` counts every unmasked position in `A` and `T_n`, as Curvlinops
             does. `"support"` counts, per example, only the unmasked positions where the
             layer's output gradient is nonzero for at least one output factor: a head that
-            runs on every token of which one is kept gets the kept token's `A`. An example
+            runs on every token, of which only one reaches the output, gets that token's `A`.
+            An example
             with no such position keeps all its unmasked positions, as with `"all"`. Neither
             changes `G`, the diagonal or `total_weight`. The front door passes `"support"`.
-            For `kfac=` only: given without it, it raises `ConfigurationError` (a KFAC in
+            It applies to `kfac=` only; without `kfac=` it raises `ConfigurationError` (a KFAC in
             `reductions=` takes it as `hk.KFAC(a_positions=...)`). `None` takes `"all"`.
         conv_groups: `"separate"` gives a grouped convolution one `A` and one `G` per
             group, stacked on a leading axis (`LayerKron`); `"average"` averages its inputs
@@ -190,8 +192,8 @@ def compute(
             reduction whose `requires.signs_allowed` is `False`, got a negative sign; the
             weights are not `[N]` or are negative; a mask has the wrong shape or values, or
             names a layer not requested; or `output_mask` is given and
-            a layer with neither `T = P` nor `T = 1` has no entry in `masks`. All before any
-            backward pass.
+            a layer with neither `T = P` nor `T = 1` has no entry in `masks`. All are raised
+            before any backward pass.
         ConfigurationError: Nothing is requested; `kfac` is not `None`, `"expand"` or
             `"reduce"`; a layer is listed twice; `params` has a name the module doesn't
             have; `chunk_bytes` is below 1; `a_positions` or `conv_groups` is given without
@@ -276,7 +278,7 @@ Masks = tuple[
 """`masks`, `output_mask` and `event_axes`, as `compute` takes them, and masks that count.
 
 The last are bool `[N, T]` by layer, for KFAC's `A`, `T_n` and the example count only; they
-win over the others there and never zero output gradients.
+take precedence over the others there and never zero output gradients.
 """
 
 

@@ -4,11 +4,11 @@
 # jupyter: python3
 # ---
 #
-# **hessiankit** knows `nn.Linear`, `nn.Conv1d`, `nn.Conv2d` and the affine parameters of the torch norms (`nn.LayerNorm`, `nn.RMSNorm`, `nn.GroupNorm`, `nn.BatchNorm1d`, `2d` and `3d`).
-# Any other layer whose own parameters are a weight and an optional bias takes a rule, and we write one here for `nn.Conv3d`.
+# **hessiankit** has rules for `nn.Linear`, `nn.Conv1d`, `nn.Conv2d` and the affine parameters of the torch norms (`nn.LayerNorm`, `nn.RMSNorm`, `nn.GroupNorm`, `nn.BatchNorm1d`, `2d` and `3d`).
+# Any other layer whose own parameters are a weight and an optional bias can get a rule too, and we write one here for `nn.Conv3d`.
 #
 # A rule has three methods.
-# `check` refuses what the rule can't handle, `inputs` gives the layer's input as `[N, T, G, D_in]`, and `grads` gives the gradient at its output as `[N, T, D_out]`.
+# `check` raises `UnsupportedLayerError` for a layer or input the rule can't handle, `inputs` gives the layer's input as `[N, T, G, D_in]`, and `grads` gives the gradient at its output as `[N, T, D_out]`.
 # `T` counts the positions of an example, and `G` the groups of output channels.
 # The weight gradient of one position is then the outer product of the two, so the weight must flatten to `[D_out, D_in]` in the same order as the input.
 # For a convolution, `D_in` is a patch of the input: `C_in / G` channels times `kd * kh * kw` taps, channel-major, which is how `weight.flatten(1)` lays out a `[C_out, C_in / G, kd, kh, kw]` kernel.
@@ -94,7 +94,7 @@ result = hk.compute(
 print(result.diagonal["0"].weight.shape)
 
 # %% [markdown]
-# Without the rule, `compute` refuses the layer and says how to pass one:
+# Without the rule, `compute` raises an error that says how to pass one:
 
 # %%
 try:
@@ -103,7 +103,7 @@ except hk.UnsupportedLayerError as error:
     print(error)
 
 # %% [markdown]
-# Before trusting a new rule, we compare it with the dense GGN from `torch.func`, which needs nothing from **hessiankit**:
+# Before trusting a new rule, we compare it with the dense GGN from `torch.func`, computed without **hessiankit**:
 
 # %%
 params = {k: v.detach() for k, v in model.named_parameters()}

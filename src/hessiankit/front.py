@@ -365,7 +365,7 @@ def kfac(
     with `MC_SAMPLES["kfac"]` samples, and each layer's form. Exact and Monte Carlo
     target the same matrix: MC draws each position's label independently, and `"full"`
     is its expectation. Every batch then goes through `compute` with them, and the results
-    are added: a later batch with more positions keeps the first batch's exact or MC. The
+    are added: a later batch with more positions keeps the first batch's choice of exact or MC. The
     model is never changed, and it runs in the mode it is in: call `model.eval()` first, or
     batch statistics couple the examples and dropout makes the result random. A model with
     any module in training mode gets a `HessiankitWarning`, once per call.
@@ -380,11 +380,11 @@ def kfac(
     keys). Both forms are computed on the first batch, so picking costs no extra backward
     pass. Each `LayerKron` records its `form` and `coherence`. `A` and `T_n` count only
     the positions where the layer's output gradient is nonzero (`compute`'s
-    `a_positions="support"`): a head that runs on every token of which the last is kept
-    gets the last token's `A`. An example the output gradients don't reach at all (a head
-    it doesn't use) keeps all its positions in `A`, since it still counts in
-    `total_weight`. A grouped convolution gets one `A` and one `G` per group, stacked on a
-    leading axis (`LayerKron`).
+    `a_positions="support"`): a head that runs on every token, of which only the last
+    reaches the output, gets the last token's `A`. An example the output gradients don't
+    reach at all (a head it doesn't use) keeps all its positions in `A`, since it still
+    counts in `total_weight`. A grouped convolution gets one `A` and one `G` per group,
+    stacked on a leading axis (`LayerKron`).
 
     Void labels (the likelihood's `ignore_index`) zero the output factors at their
     positions, which then add nothing to `G` or the diagonal; they are also left out of a
@@ -393,8 +393,9 @@ def kfac(
     (attention, a 3x3 convolution), so `G` and the diagonal are those of the masked loss.
 
     `compute` with factors grouped `"columns"` gives Curvlinops' exact KFAC instead, which
-    keeps the cross terms between positions; it differs from `"full"` when positions
-    interact (attention, a convolution before an upsampling).
+    keeps the cross terms between positions. In the expand form it differs from `"full"`
+    when positions interact (attention, a convolution before an upsampling); in the reduce
+    form it differs in general.
 
     Args:
         model: The model.
@@ -407,7 +408,7 @@ def kfac(
             parent class, has a rule, whose own parameters all require grad, which ran once
             on the first batch, which the output depends on, and which shares no parameter.
             A subclass whose output isn't its parent's, found by the reuse check on the
-            first batch, is left out. Given, the list goes to `compute` as it is.
+            first batch, is left out. A given list goes to `compute` as it is.
         fisher: `"auto"`, or `"exact"`, `"mc"` or `"empirical"`.
         mc_samples: Samples per example for `"mc"`; `None` takes `MC_SAMPLES["kfac"]`.
             With `fisher="exact"` or `"empirical"` it raises `ConfigurationError`.
@@ -449,8 +450,8 @@ def kfac(
             `fisher` or `form` is not one of its values, or `form` names a layer that isn't
             computed for.
         ArgumentTypeError: `likelihood` is a class or not a `Likelihood`.
-        HessiankitError: Whatever `compute` raises, such as for an explicit layer it
-            refuses.
+        HessiankitError: Whatever `compute` raises, such as for a given layer it can't
+            compute for.
 
     Examples:
         >>> import torch, hessiankit as hk
@@ -503,9 +504,9 @@ def ekfac(
     `hk.EKFAC.from_kfac` of its factors, on the same layers, with the first pass's
     `fisher` and `mc_samples`, and the same draws: with `generator=None` each pass seeds a
     new generator with 0, and a given generator's state is restored before the second
-    pass. A `DataLoader` that shuffles gives the two passes different orders; the result is
-    still correct, and with exact factors the same, but Monte Carlo labels then differ
-    between the passes, as they would between two calls of `kfac`.
+    pass. A `DataLoader` that shuffles gives the two passes different orders. With exact
+    factors the result is the same; Monte Carlo labels then differ between the passes, as
+    they would between two calls of `kfac`.
 
     `batches` must be iterable twice: a list, or a `DataLoader`, not an iterator or a
     generator. There is no `create_graph`; `hk.EKFAC` under `compute(create_graph=True)`
@@ -629,7 +630,7 @@ def diagonal(
     `model.eval()` first: a model in training mode gets a `HessiankitWarning`. With exact
     factors the result is the exact diagonal of the GGN of the loss summed over the kept
     positions: void labels drop out of the loss, and `position_mask` deletes the padded
-    positions from every layer with as many.
+    positions from every layer with as many positions as the mask.
 
     Args:
         model: The model.
@@ -641,7 +642,7 @@ def diagonal(
             With `fisher="exact"` or `"empirical"` it raises `ConfigurationError`.
         forward: `forward(model, inputs)` returns the output tensor.
         position_mask: `position_mask(inputs)` returns a mask `[N, T]` of positions to
-            delete. See `kfac`.
+            keep. See `kfac`.
         dtype: The dtype the sums accumulate in.
         generator: Random generator for `"mc"`; `None` seeds a new one with 0.
         create_graph: Make the results differentiable in the model's parameters.
@@ -702,11 +703,12 @@ def estimate(
 ) -> Result:
     """Any reductions of the model's layers, summed over the batches, with the defaults.
 
-    The front door for a reduction of one's own (see `Reduction`): `kfac` and `diagonal`'s
-    defaults, from the first batch, for whatever `reductions` computes. The layers, the
+    The front door for a reduction of one's own (see `Reduction`). It applies the defaults
+    of `kfac` and `diagonal`, chosen on the first batch, to whatever `reductions` computes.
+    The layers, the
     Fisher (exact or Monte Carlo with `MC_SAMPLES["estimate"]` samples, by the number of
     backward passes), the factors' grouping (`"full"`, unless the reductions ask for
-    `"columns"` in `requires`), the masks (void labels count, `position_mask` deletes), the
+    `"columns"` in `requires`), the masks, the
     example weights and the seeded generator are those of `kfac`. Every batch goes through
     `compute` with the reductions, and the results are added with their `merge`. Call
     `model.eval()` first (training mode warns, as in `kfac`); `plan(..., reductions=...)`
@@ -797,7 +799,8 @@ def plan(
     Hessian of the model is computed. For KFAC with the exact Fisher, the plan notes output
     factors with negative signs, which `kfac` and `ekfac` refuse. The options are those
     of `kfac` (`form` only with `method="kfac"` or `"ekfac"`); `generator` and
-    `create_graph` don't change the plan and are taken so the same keywords work for all.
+    `create_graph` don't change the plan and are accepted so the same keywords work for
+    every call.
     `method` is `"kfac"`, `"ekfac"` (KFAC's choices with `MC_SAMPLES["ekfac"]`, for its two
     passes, and the memory of the factors, bases and scale) or `"diagonal"`; `None` takes
     `"kfac"`, or `"estimate"` when `reductions` (those of `estimate`, by name) is given: the

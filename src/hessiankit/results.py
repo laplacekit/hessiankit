@@ -93,7 +93,7 @@ class LayerKron:
             grouped Conv2d with separate groups.
         total_weight: `W`, the summed weight of the examples that counted.
         form: The KFAC form, `"expand"` or `"reduce"`, or `None` when not recorded.
-        coherence: `r`, which the front door's `form="auto"` picks the form by: on the
+        coherence: `r`, by which the front door's `form="auto"` picks the form: on the
             first batch, `sum_n w_n sum_e ||sum_t d_nte||^2` over
             `sum_n w_n sum_e sum_t ||d_nte||^2`, the trace of reduce's `G` over expand's.
             `None` unless the front door computed it.
@@ -170,7 +170,7 @@ class LayerEKFAC:
 
 @dataclass(frozen=True)
 class Result:
-    """What `compute` returns: per layer, the states of the reductions it ran.
+    """What `compute` and the front door return: per layer, the states of the reductions.
 
     `+` adds two results layer by layer: the diagonal, the KFAC factors and EKFAC with
     their own `+`, the states in `extra` with their reduction's `merge`. A layer or
@@ -201,8 +201,8 @@ class Result:
     when they differ: the sum of an exact and a Monte Carlo result, say, is neither. A
     `compute` result records no Fisher, so adding it to a front-door result raises too;
     only an empty result (`Result()`, no diagonal, KFAC, EKFAC or other states) takes the other
-    side's. `form` is kept when equal or when one side has none (a diagonal), and raises
-    when the two forms differ.
+    side's. `form` is kept when equal or when one side has none (a diagonal), and `+`
+    raises when the two forms differ.
     """
 
     diagonal: Mapping[str, LayerDiagonal] = field(default_factory=dict)

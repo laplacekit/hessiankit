@@ -5,17 +5,17 @@ Kronecker factors of KFAC, in its expand and reduce forms, and EKFAC, for the la
 model.
 It takes the model, a batch, and output factors of the loss Hessian, and returns per-batch
 sums together with the total weight of the examples that counted. Masks and per-example
-weights are supported. The model runs once through forward hooks; the gradients come from
-plain autograd.
+weights are supported. The model runs forward once per batch, with hooks on the layers; the
+gradients come from autograd.
 
-The front door is `kfac`, `ekfac` and `diagonal`: the model, an iterable of batches and a
-likelihood (`Categorical`, `Bernoulli`, `Gaussian`, `FromHessian`, `FromLoss`), with the
-layers, the Fisher and the KFAC form picked from the likelihood and the output's shape.
-`plan` states those choices without computing. Underneath is `compute`, one batch with
-every choice made by hand; its output factors come from `categorical`, `bernoulli`,
-`gaussian` or `from_dense`.
+The front door is `kfac`, `ekfac` and `diagonal`. Each takes the model, an iterable of batches
+and a likelihood (`Categorical`, `Bernoulli`, `Gaussian`, `FromHessian`, `FromLoss`), and picks
+the layers, the Fisher and the KFAC form from the likelihood, the output's shape and, for the
+form, the first batch's output gradients. `plan` states those choices without computing.
+Underneath is `compute`, one batch with every choice made by hand; its output factors come
+from `categorical`, `bernoulli`, `gaussian` or `from_dense`.
 
-Three seams take new code, each a protocol passed as an argument: a `LayerRule` for a layer
+Three protocols take new code, each passed as an argument: a `LayerRule` for a layer
 type without a built-in rule, a `Likelihood` for another loss, and a `Reduction` for
 another approximation, which `compute(reductions=...)` and `estimate` run like the built-in
 `Diagonal`, `KFAC` and `EKFAC`. `hessiankit.testing` checks a reduction against the dense GGN.

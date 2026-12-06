@@ -39,7 +39,7 @@ print(hk.plan(model, batches[0], likelihood))
 # With three classes, the exact Fisher takes three backward passes per batch, which is cheap, so we get it exactly.
 # With a vocabulary of 50,000 tokens it wouldn't be, and the plan would switch to Monte Carlo.
 # The `r` and `form` columns are KFAC's form, picked per layer: here each layer sees one position per example, so `r` is 1, and expand and reduce agree. [Expand or reduce](kfac.py#expand-or-reduce) shows where they don't.
-# `plan` runs the model forward once, and backward twice: once to see which layers the output depends on, and once to estimate `r`. It computes no Hessian, so we can call it before an expensive run.
+# `plan` runs the model forward and backward twice: once to see which layers the output depends on, and once to estimate `r`. It computes no Hessian, so we can call it before an expensive run.
 # It also adds a note when the model is in training mode.
 #
 # Every choice can be overridden:
@@ -55,12 +55,12 @@ print(result.fisher, result.mc_samples, result.form)
 # %% [markdown]
 # `uncovered` names each parameter we left out, with the reason.
 # The result also records what it ran with: the Fisher, its samples, and the KFAC form.
-# The defaults leave parameters out too, and list them the same way: an `nn.Embedding` has no rule, say, and the base layer under a LoRA adapter is frozen.
+# The defaults leave out some trainable parameters too, and list them the same way: an `nn.Embedding`'s, since it has no rule, or the trainable bias of a frozen layer.
 #
 # ## A diagonal Laplace posterior
 #
-# `hk.diagonal` takes the same arguments and gives the exact diagonal of the GGN.
-# With a Gaussian prior of precision $\tau$, the diagonal posterior precision is that sum plus $\tau$, and the posterior variance is one over it:
+# `hk.diagonal` takes the same arguments, except `form`, and gives the exact diagonal of the GGN, summed over the batches.
+# With a Gaussian prior of precision $\tau$, the diagonal of the posterior precision is that sum plus $\tau$, and the posterior variance is one over it:
 
 # %%
 diag = hk.diagonal(model, batches, likelihood)
@@ -76,7 +76,7 @@ print(variance["2.weight"][0])
 # For example $n$ with output $f_n$, let $J_n = \partial f_n / \partial \theta$ and $H_n$ the Hessian of the loss in $f_n$.
 # The GGN of the loss summed over the data is $G = \sum_n J_n^\top H_n J_n$.
 # **hessiankit** writes $H_n = \sum_e v_{n,e} v_{n,e}^\top$ with output factors $v_{n,e}$ and runs one backward pass per factor.
-# There are as many factors as entries of $f_n$ that interact, the classes here, so the exact $H_n$ gets expensive for large outputs.
+# There is one factor per entry of $f_n$, per class here, so the exact $H_n$ gets expensive for large outputs.
 # Monte Carlo replaces it by $g_n g_n^\top$ with $g_n$ the gradient of the loss at a label sampled from the model, which takes one backward pass per sample and has expectation $H_n$.
 #
 # KFAC approximates the block of $G$ of one layer by $G_\ell \otimes A_\ell$, from the layer's inputs and output gradients.
@@ -86,4 +86,4 @@ print(variance["2.weight"][0])
 # :::
 #
 # The defaults look at the likelihood, the shape of the output and, for KFAC's form, the output gradients on the first batch.
-# Layers with several positions per example (tokens) take `position_mask=`, and models that don't return their output as a tensor take `forward=`; [By hand](by_hand.py) shows the layer underneath, where we make every choice ourselves.
+# Padding in models with several positions per example (tokens) goes in `position_mask=`, and models that don't return their output as a tensor take `forward=`; [By hand](by_hand.py) shows the layer underneath, where we make every choice ourselves.

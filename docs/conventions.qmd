@@ -16,7 +16,7 @@ For a requested layer and example $n$ of a batch of $N$:
 | $d_{n,t,e}$ | The gradient at the layer's output at $t$, after backpropagating output factor $e$. |
 | $v_{n,e}$, $s_{n,e}$ | Output factors and their signs: $\sum_e s_{n,e} v_{n,e} v_{n,e}^\top = H_n$, the output Hessian of the loss. |
 | $m_{n,t}$ | The layer's position mask, 1 to keep and 0 to drop. All ones without masks. In $G$ and the diagonal, a mask derived from `output_mask` is all ones (see [Masks and weights](#masks-and-weights)). |
-| $w_n$ | The example weight, not negative. All ones without weights. |
+| $w_n$ | The example weight, nonnegative. All ones without weights. |
 | $T_n$ | $\sum_t m_{n,t}$, the unmasked positions of example $n$. |
 
 An example with $T_n = 0$ is counted with $w_n = 0$.
@@ -202,10 +202,11 @@ With exact factors grouped `"full"`, the diagonal is then the exact GGN diagonal
 An entry in `masks` always wins over rules 2 to 4, and it deletes positions: they leave $A$, $G$, the diagonal, $T_n$ and $W$, as padding should.
 
 The front door (`hk.kfac`, `hk.diagonal`) builds `masks` itself, so it never hits rule 4.
-`position_mask=` deletes the masked positions of each layer with as many positions as it has, and when the output has that many positions too, it masks the output as well.
+`position_mask=` deletes the masked positions of each layer with as many positions as the mask, and when the output has that many positions too, it masks the output as well.
 Void labels (`ignore_index`) go through the output mask, so they follow rules 1 to 3.
-A layer left for rule 4, such as a downsampled convolution in a segmentation net with void pixels, counts all its positions of every example with an unmasked output in $A$ and $T_n$.
-`hk.plan` shows the mask of each layer ("examples with a kept output" for this case), and `compute` with `masks={...}` takes a finer one.
+For a layer that would fall to rule 4, such as a downsampled convolution in a segmentation net with void pixels, the front door's mask keeps all its positions of every example with an unmasked output.
+Its $A$ and $T_n$ then leave out the positions whose output gradients are zero, as described under [The front door's form](#the-front-doors-form), and so the positions that feed void pixels alone.
+`hk.plan` shows the mask of each layer ("examples with a kept output" for this case), and `compute` takes a mask per layer with `masks={...}`.
 
 ## Grouping of exact factors
 
@@ -318,18 +319,18 @@ A run of the model in float32, on a small batch, gives the full check on every l
 `hk.compute` is the better fit there, and three things help:
 
 - Monte Carlo labels: create one `torch.Generator` and pass it on every step, to `hk.kfac(generator=...)` in the front door, or to the factor helpers (`hk.categorical(f, kind="mc", generator=...)`) under `hk.compute`. Without one, the front door seeds a new generator with 0 on each call, so every step draws the same labels.
-- The reuse check: `hk.compute(check_reuse=False)` skips it after the first step on a fixed architecture. It makes each call about 20% slower, and its answer doesn't change between steps. `hk.kfac` and `hk.diagonal` always run it.
+- The reuse check makes each call about 20% slower, and on a fixed architecture its answer doesn't change between steps: `hk.compute(check_reuse=False)` skips it after the first step. `hk.kfac` and `hk.diagonal` always run it.
 - Precision: `hk.compute` accumulates in the output's dtype (at least float32) unless given `dtype=`, while the front door accumulates in float64. On a float32 model, that makes the front door's exact diagonal about 1.7 times slower; pass `dtype=torch.float32` to it.
 
 ## What isn't covered or is refused
 
 Left out of the front door's defaults and listed in `result.uncovered` with the reason:
 
-- Layers without a rule: everything but `nn.Linear`, `nn.Conv1d`, `nn.Conv2d`, the norms of [Norm layers](#norm-layers) and their subclasses, so `nn.Embedding`, `nn.MultiheadAttention`, `nn.Conv3d`, `nn.ConvTranspose2d`, GPT-2's `Conv1D` and a model's own norm class, such as Llama's `LlamaRMSNorm`. A `LayerRule` in `rules=` covers any of them ([Your own layers](quickstart/layers.py)). A subclass takes its parent's rule.
+- Layers without a rule: everything but `nn.Linear`, `nn.Conv1d`, `nn.Conv2d`, the norms of [Norm layers](#norm-layers) and their subclasses. That leaves out `nn.Embedding`, `nn.MultiheadAttention`, `nn.Conv3d`, `nn.ConvTranspose2d`, GPT-2's `Conv1D` and a model's own norm class, like Llama's `LlamaRMSNorm`. A subclass takes its parent's rule. A `LayerRule` in `rules=` covers any of them ([Your own layers](quickstart/layers.py)).
 - Subclasses whose output isn't their parent's, such as a norm with a fused activation (timm's `BatchNormAct2d`): the reuse check finds them on the first batch. Named in `layers=`, they raise `FunctionalReuseError`.
 - A subclass of `nn.LayerNorm` in bfloat16 or float16, which the reuse check can't run on (see [Low precision](#low-precision)). Named in `layers=`, it is computed with a `HessiankitWarning`.
 - A BatchNorm in training mode or without running statistics, which its rule refuses.
-- Frozen layers, and a layer whose bias alone is frozen (the whole layer).
+- Frozen layers, and the whole of a layer whose bias alone is frozen.
 - Tied weights, and layers that run more than once in the forward pass.
 - Layers the output doesn't depend on, such as an auxiliary head.
 
@@ -348,4 +349,4 @@ Refused with an error that says what to pass instead:
 - An option where it has no effect, such as `compute(a_positions=...)` or `conv_groups=` without `kfac=`, or `mc_samples=` with `fisher="exact"` or `"empirical"` (`ConfigurationError`).
 
 A model in training mode runs, with a `hk.HessiankitWarning` from `hk.kfac`, `hk.diagonal`, `hk.estimate` and `hk.compute`, and a note in `hk.plan`.
-So does a first batch on which a layer's output gradients are all zero, or whose weights are: `hk.kfac` has no $r$ for that layer, takes expand and warns; pass `form=` to choose.
+So does a first batch whose example weights are all zero, or on which a layer's output gradients are: `hk.kfac` has no $r$ for that layer, takes expand and warns; pass `form=` to choose.

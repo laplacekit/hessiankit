@@ -1,7 +1,7 @@
 [project]
 name = "hessiankit"
 version = "0.1.0"
-description = "Exact GGN diagonal and KFAC for PyTorch models, from module hooks and plain autograd."
+description = "The exact GGN diagonal, KFAC and EKFAC of PyTorch models, for the Laplace approximation."
 readme = "README.md"
 authors = [{ name = "Agustinus Kristiadi", email = "agustinus@kristia.de" }]
 license = "MIT"

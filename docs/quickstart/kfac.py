@@ -108,7 +108,7 @@ print(total.kron["2"].total_weight)
 # ## A Kronecker Laplace posterior
 #
 # The posterior precision of a layer is the Kronecker product of the two averaged factors, times the number of data points, plus the prior precision.
-# Eigendecomposing each factor diagonalizes it, so we never form the full matrix (see the math below).
+# Eigendecomposing the two factors diagonalizes the precision, so we never form the full matrix (see the math below).
 # We take the last layer, with the weight and bias side by side as one `[D_out, D_in + 1]` matrix:
 
 # %%
@@ -125,7 +125,7 @@ variance = (q_g**2) @ precision.reciprocal() @ (q_a**2).T
 print(variance.shape)
 
 # %% [markdown]
-# A small check against the dense matrix, which is cheap for this layer:
+# We check it against the dense matrix, which is cheap for this layer:
 
 # %%
 dense = n_data * torch.kron(kron.g, kron.a) / kron.total_weight**2
@@ -160,7 +160,7 @@ print(samples.shape)  # 4 samples of [W, b]
 # ## Grouped convolutions
 #
 # A grouped convolution gives each group of channels its own weights, so **hessiankit** gives each group its own `a` and `g`, stacked on a leading axis.
-# Here a depthwise convolution, 4 groups of one input channel and two output channels each:
+# We take a depthwise convolution, with 4 groups of one input channel and two output channels each:
 
 # %%
 cnn = nn.Sequential(
@@ -199,7 +199,7 @@ print(torch.allclose(variance.flatten(), torch.linalg.inv(dense).diagonal()))
 # ## EKFAC
 #
 # KFAC's eigenvalues are products $\lambda^G_i \lambda^A_j$, which is all a Kronecker product can give.
-# EKFAC ([George et al., 2018](https://arxiv.org/abs/1806.03884)) keeps KFAC's eigenbases and replaces those products by the GGN's own diagonal in them.
+# EKFAC ([George et al., 2018](https://arxiv.org/abs/1806.03884)) keeps KFAC's eigenbases and replaces those products by the diagonal of the GGN in that basis.
 # That takes a second pass over the data, and `hk.ekfac` runs both:
 
 # %%
@@ -220,7 +220,7 @@ print(f"KFAC {k.g.trace() * k.a.trace() / k.total_weight:.2f}")
 
 # %% [markdown]
 # The second pass needs the same output Hessian as the first: the same Fisher, and with Monte Carlo the same samples and draws.
-# `hk.ekfac` takes care of that, with 32 samples per example in both passes when it goes Monte Carlo (`hk.MC_SAMPLES["ekfac"]`), and so `batches` must be something we can go through twice, a list or a `DataLoader`.
+# `hk.ekfac` uses the same in both passes, with 32 samples per example when it goes Monte Carlo (`hk.MC_SAMPLES["ekfac"]`), and `batches` must be something we can go through twice, a list or a `DataLoader`.
 #
 # The posterior is KFAC's with `scale` in place of the products of the eigenvalues:
 

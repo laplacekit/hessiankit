@@ -39,12 +39,12 @@ class DenseBlock:
 
 
 # %% [markdown]
-# `init` gives the zero of a layer, `update` adds one capture `c` to it, and `merge` adds the sums of two batches.
+# `init` gives a layer's zero state, `update` adds one capture `c` to it, and `merge` adds the sums of two batches.
 # The capture holds the layer's inputs `c.x` as `[N, T, G, D_in + 1]`, the bias column of ones last, and the output gradients `c.d` for one output factor as `[N, T, D_out]`.
 # `N` counts the examples, `T` their positions (tokens, pixels), `G` the groups of a grouped convolution.
 # The einsum is then each example's gradient of the layer's weight and bias, summed over the positions.
 # Masks and weights are already applied where they belong: a deleted position is zero in `c.x` and `c.d`, and `c.weight` is 0 for an example that doesn't count.
-# `requires` says what the reduction needs; ours takes every output factor, as the diagonal does.
+# `requires` says what the reduction needs from the output factors; with the defaults, ours accepts negative signs, as the diagonal does.
 #
 # ::: {.callout-note}
 # A state is a value. `update` and `merge` return a new one and never change their arguments: `block + ...`, not `block += ...`.
@@ -53,11 +53,11 @@ class DenseBlock:
 # :::
 #
 # Before we trust it, we check it.
-# `check_reduction` runs it on one batch and tests the laws every reduction must keep: `init` is the zero of `merge`, the batch split in two or three parts and merged in either order gives the whole, a weight 2 counts the example twice, and float32 agrees with float64.
-# Our reduction takes negative signs, so the laws are checked again with the factors of an indefinite Hessian.
+# `check_reduction` runs it on one batch and tests the laws every reduction must keep: `init` is the zero of `merge`, the batch split in two or three parts and merged gives the whole (three parts grouped either way), a weight 2 counts the example twice, and float32 agrees with float64.
+# Our reduction takes negative signs, so the laws are checked again with the factors of an indefinite output Hessian.
 # With `reference=`, it also compares each layer's result with a function of the dense GGN block that `torch.func` computes, without any hooks.
 # `reference(block, layer)` gets the block and the layer's `hk.Layer`, with its sizes.
-# Our reduction *is* the block:
+# Our reduction computes the block itself, so the reference returns the block unchanged:
 
 # %%
 from hessiankit.testing import check_reduction

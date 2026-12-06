@@ -4,9 +4,9 @@
 # jupyter: python3
 # ---
 #
-# **hessiankit** never sees the loss.
+# **hessiankit** doesn't take the loss.
 # It takes output factors instead: vectors at the model's output whose outer products sum to the Hessian of the loss in the output.
-# Later, each factor is pushed backward through the model, and that gives the GGN.
+# Backpropagating each factor through the model then gives the GGN.
 #
 # Let's take a 3-class classifier with four examples.
 
@@ -76,7 +76,7 @@ print(torch.linalg.norm(mc.dense() - H) / torch.linalg.norm(H))
 # %% [markdown]
 # The MC estimate is unbiased, so with more samples it gets closer to the exact Hessian.
 # Pass a generator to get the same draws every time.
-# `hk.bernoulli` and `hk.gaussian` take the same arguments.
+# `hk.bernoulli` and `hk.gaussian` take the same `kind`, `targets`, `generator` and `mc_samples`.
 # `hk.gaussian` also takes `sigma`, a number or a tensor with one value per output:
 
 # %%
@@ -92,7 +92,7 @@ print(gauss.dense()[0])
 # `class_dim` says where the classes are.
 # With `grouping="full"` (the default) every token and class gets its own factor, so there are $T \times C$ of them, each nonzero at one token only.
 # `grouping="columns"` sums each class's factor over the tokens, which leaves $C$ factors.
-# That is cheaper, and it is what Curvlinops does for KFAC, but it is exact only when the tokens don't interact in the model.
+# That is cheaper, and it is what Curvlinops does for KFAC. It is exact for KFAC's expand form when the tokens don't interact in the model, and an approximation otherwise.
 # The reductions handle padding tokens and void pixels; [Masks and weights](masks.py) shows how.
 
 # %%
@@ -133,7 +133,7 @@ print(torch.allclose(own.dense(), H_t))
 #
 # The helpers above take the output and the targets as they are.
 # A segmentation target, though, often marks void pixels with the label 255, and a language model's targets mark padding with -100.
-# `hk.Categorical`, `hk.Bernoulli`, `hk.Gaussian` and `hk.FromHessian` wrap the helpers and know which axes of the output form one event.
+# `hk.Categorical`, `hk.Bernoulli`, `hk.Gaussian` and `hk.FromHessian` wrap the helpers and say which axes of the output form one event.
 # Give `Categorical` the void label as `ignore_index`, and it builds the output mask that `compute` takes and zeroes the factors at void pixels:
 
 # %%
@@ -151,7 +151,7 @@ print(bool((emp.vectors[:, 0, :, :2] == 0).all()))
 # %% [markdown]
 # The factors are zero on the void rows.
 # The label 255 never reaches the helper, so `fisher="empirical"` doesn't raise on a label out of range.
-# For a likelihood of your own, `hk.FromHessian` takes a function that returns its Hessian, as we passed to `hk.from_dense` above, and gives the exact factors.
+# For a likelihood of your own, `hk.FromHessian` takes a function of the output and the targets that returns its Hessian, like the `H_t` we passed to `hk.from_dense` above, and gives the exact factors.
 #
 # ## Any loss
 #

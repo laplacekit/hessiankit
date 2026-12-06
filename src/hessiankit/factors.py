@@ -16,7 +16,9 @@ are grouped:
 - `"full"`: one factor per position and column of the square root of `H`, nonzero at that
   position only. Exact for every reduction.
 - `"columns"`: column `c` of every position's square root in one factor. Fewer factors; the
-  grouping Curvlinops 3.0.1 uses for KFAC, exact only when positions don't interact.
+  grouping Curvlinops 3.0.1 uses for KFAC. Exact for KFAC's expand form when positions
+  don't interact, and an approximation otherwise (the diagonal and reduce's `G` pick up
+  cross terms between positions).
 """
 
 import math
@@ -39,8 +41,9 @@ Grouping = Literal["full", "columns"]
 
 `"full"` gives one factor per position and column, nonzero at that position only; it is
 exact for every reduction. `"columns"` puts column `c` of every position in one factor, as
-Curvlinops 3.0.1 does for KFAC; it gives fewer factors and is exact only when positions
-don't interact in the model.
+Curvlinops 3.0.1 does for KFAC; it gives fewer factors. It is exact for KFAC's expand form
+when positions don't interact in the model, and an approximation otherwise, including for
+the diagonal and KFAC's reduce form.
 """
 
 

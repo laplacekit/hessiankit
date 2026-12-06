@@ -42,13 +42,15 @@ class Requirements:
 
     Attributes:
         signs_allowed: Whether the reduction takes output factors with negative signs (an
-            indefinite output Hessian, from `hk.from_dense`). `False` makes `compute` refuse
-            such factors, naming the reduction, before any backward pass. KFAC's factors
-            must be positive semidefinite, so it sets `False`; the diagonal sets `True`.
+            indefinite output Hessian, from `hk.from_dense`). With `False`, `compute` raises
+            `FactorError` for such factors, naming the reduction, before any backward pass.
+            KFAC needs a positive semidefinite output Hessian, so it sets `False`; the
+            diagonal sets `True`.
         grouping: How the front door (`hk.estimate`) groups exact output factors of several
             positions for this reduction: `"full"` (one factor per position and column,
-            exact for any reduction) or `"columns"` (fewer factors, exact only when positions
-            don't interact). `None` takes `"full"`. `compute` takes the factors as given.
+            exact for any reduction) or `"columns"` (fewer factors, exact for KFAC's expand
+            form when positions don't interact, an approximation otherwise). `None` takes
+            `"full"`. `compute` takes the factors as given.
     """
 
     signs_allowed: bool = True
@@ -133,7 +135,8 @@ class Capture:
             of the sums.
         positions: `[N]`, `T_n = count_mask.sum(1)`, the counted positions per example.
         support: `[N, T]` bool, the positions where `d` was nonzero for this output factor
-            or an earlier one of the batch. On the last factor (`last`), for every factor.
+            or an earlier one of the batch. On the last factor (`last`), this covers every
+            factor.
         factor: The index `e` of this output factor, from 0.
         num_factors: `E`, the output factors of the batch. Every layer gets one capture
             per factor, in order: for factor 0 every layer, then for factor 1, and so on.
@@ -173,7 +176,7 @@ class Reduction(Protocol[S]):
     - the state of a batch equals `merge` of the states of its two halves;
     - `merge` is associative.
 
-    In practice: `update` adds to the state what one capture contributes, and `merge` adds
+    In practice, `update` adds to the state what one capture contributes, and `merge` adds
     two states. A state can be any value: a tensor, a dataclass of tensors, a tuple. It is
     a value: `update` and `merge` return a new state and never change their arguments
     (`s = s + ...`, not `s += ...`), since the same state can be merged more than once.
@@ -193,7 +196,7 @@ class Reduction(Protocol[S]):
     `check_reduction`'s float32 run), so cast such fields to `layer.dtype` and
     `layer.device` in `init` or `update`.
 
-    `requires` is read only: a class attribute (`requires = hk.Requirements()`) does.
+    `requires` is only read, so a class attribute (`requires = hk.Requirements()`) is enough.
     """
 
     @property
@@ -220,7 +223,7 @@ class Diagonal:
 
     For each parameter, `sum_n w_n sum_e s_ne (J_n^T v_ne)^2`, `J_n` the Jacobian of example
     `n`'s output in that parameter: the square of the per-example gradient, summed over the
-    output factors. Takes negative signs. With several positions per example, the
+    output factors. It takes negative signs. With several positions per example, the
     per-example gradient sums over the positions before squaring, so the reduction forms it
     `[N, D_out, D_in]` a chunk of examples at a time.
 
@@ -301,15 +304,16 @@ class KFAC:
     so that with `a_positions="support"` it counts the positions any factor reached.
     A grouped convolution (`G > 1` groups) gets one `A` and one `G` per group by default,
     from that group's inputs and output gradients, stacked on a leading axis (see
-    `LayerKron`). Refuses negative signs (`requires.signs_allowed` is `False`): KFAC's factors are
-    those of a positive semidefinite GGN or Fisher.
+    `LayerKron`). Negative signs raise `FactorError` (`requires.signs_allowed` is `False`),
+    since KFAC approximates a positive semidefinite GGN or Fisher.
 
     Attributes:
         form: `"expand"` or `"reduce"` for every layer, or a form by layer path.
         a_positions: `"all"` counts every counted position in `A` and `T_n`, as Curvlinops
             does. `"support"` counts only those where the layer's output gradient is nonzero
             for some output factor (`Capture.support` on the last factor): a head that runs
-            on every token of which one is kept gets the kept token's `A`. An example with
+            on every token, of which only one reaches the output, gets that token's `A`. An
+            example with
             no such position (a head it doesn't use, a ReLU layer with every unit off) keeps
             all its counted positions, as with `"all"`, since it still counts in
             `total_weight`. Neither changes `G` or `total_weight`. The front door uses

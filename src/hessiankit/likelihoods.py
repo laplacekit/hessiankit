@@ -1,6 +1,6 @@
 """Likelihoods: output factors together with the output's event axes and void labels.
 
-A likelihood knows which axes of the model output form one event (the classes of a
+A likelihood says which axes of the model output form one event (the classes of a
 pixel, the channels of a Gaussian image) and which are positions. It builds the output
 mask from void labels (`ignore_index`), in the form `compute(output_mask=...)` takes, and
 gives factors in which void positions are zero. The factors come from the helpers

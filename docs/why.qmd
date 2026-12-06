@@ -41,7 +41,7 @@ That gives **hessiankit**'s design:
 2. One capture, many reductions: the diagonal and the KFAC factors come from the same inputs and output gradients.
 3. Output factors go in, not losses (see [Output factors](quickstart/factors.py)). Masks and weights are arguments, not loss reductions.
 4. Per-batch sums, and no data loop.
-5. Public torch API only, a short list of supported layers, and an error for everything else.
+5. Public torch API only, and a short list of supported layers: the parameters of other layers go to `result.uncovered`, and naming such a layer in `layers=` raises an error.
 
 ## What the others have
 

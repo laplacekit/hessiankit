@@ -10,7 +10,7 @@
 # ## Several positions
 #
 # A token model maps `[N, T, D]` to logits `[N, T, C]`.
-# Every token gets its own class, so `categorical` with `grouping="full"` gives $T \times C$ factors per example.
+# Every token has its own logits, so `categorical` with `grouping="full"` gives $T \times C$ factors per example.
 
 # %%
 import torch
@@ -98,8 +98,7 @@ print((signed.diagonal["2"].weight < 0).sum().item(), "negative entries")
 #
 # ## Models that return more than a tensor
 #
-# `compute` needs one tensor with the batch on dim 0.
-# A model that returns a dict or a tuple is refused:
+# `compute` needs one tensor with the batch on dim 0, and raises for a model that returns a dict or a tuple:
 
 
 # %%

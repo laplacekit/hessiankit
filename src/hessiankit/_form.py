@@ -20,8 +20,8 @@ from hessiankit.reductions import Capture, KFACType, Layer, Requirements
 REDUCE_COHERENCE = 4.0
 """With one output position per example, `form="auto"` takes reduce for a layer whose
 coherence `r` on the first batch is above this, else expand. `r` is the trace of reduce's
-`G` over expand's: `T` when the output gradients agree at all `T` positions, 1 when one
-position has them, near 0 when they cancel.
+`G` over expand's: `T` when the output gradients agree at all `T` positions, 1 when only
+one position has them, near 0 when they cancel.
 
 Measured against the trace of the exact GGN block (dense `torch.func`), KFAC's trace over
 the exact one: a convolution before a global average pool, expand 0.06, reduce 0.96 to

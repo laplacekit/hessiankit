@@ -6,8 +6,8 @@
 </p>
 
 <p align="center">
-The <b>exact GGN diagonal</b> and <b>KFAC</b> of PyTorch models, built for the <b>Laplace approximation</b>.
-It needs nothing but <code>torch</code>.
+The exact GGN diagonal, KFAC and EKFAC of PyTorch models, for the Laplace approximation.
+Its only dependency is PyTorch.
 </p>
 
 <p align="center">
@@ -61,9 +61,9 @@ Call `model.eval()` first: in training mode, batch norm couples the examples and
 
 - **Approximations:** the exact GGN diagonal, KFAC (expand and reduce) and EKFAC, from the exact, Monte Carlo or empirical Fisher. See the [Quickstart](https://hessiankit.laplacekit.org/quickstart/basics.html).
 - **Likelihoods:** `hk.Categorical`, `hk.Bernoulli` and `hk.Gaussian`. For any other loss, `hk.FromLoss` takes the loss of one example (a torch loss with `reduction="sum"` works), and `hk.FromHessian` takes its Hessian.
-- **Layers:** `nn.Linear`, `nn.Conv1d` and `nn.Conv2d` (any stride, dilation, groups and padding), and the weight and bias of `nn.LayerNorm`, `nn.RMSNorm`, `nn.GroupNorm` and `nn.BatchNorm1d`, `2d` and `3d` (in eval mode). Activations, pooling and attention between them need nothing.
+- **Layers:** the weights and biases of `nn.Linear`, `nn.Conv1d` and `nn.Conv2d` (any stride, dilation, groups and padding), and of `nn.LayerNorm`, `nn.RMSNorm`, `nn.GroupNorm` and `nn.BatchNorm1d`, `2d` and `3d` (in eval mode). Autograd carries the gradients through any module between them; the parameters of other modules, such as `nn.Embedding`, go to `result.uncovered`.
 - **Models:** classifiers, Hugging Face models with LoRA, LLMs, segmentation, diffusion and reward models. See the [Use cases](https://hessiankit.laplacekit.org/use_cases/classifier.html).
-- **Masks and per-example weights**, for padding and void labels.
+- **Masks and weights:** position masks for padding and void labels, and per-example weights.
 
 The [Conventions](https://hessiankit.laplacekit.org/conventions.html) page has the formulas and maps them to Curvlinops and BackPACK.
 [What isn't covered or is refused](https://hessiankit.laplacekit.org/conventions.html#what-isnt-covered-or-is-refused) lists the limits, and [Why](https://hessiankit.laplacekit.org/why.html) explains the design.

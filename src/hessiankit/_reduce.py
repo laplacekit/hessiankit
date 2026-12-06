@@ -50,7 +50,7 @@ def check_output_mask(
     Args:
         mask: The output mask.
         f: The output.
-        event_axes: The output's event axes, non-negative. Given, the mask must be size 1
+        event_axes: The output's event axes, non-negative. When given, the mask must be size 1
             exactly on them and full size on every other axis; `()` means every entry is a
             position. `None` takes any mask of that form with at least one size-1 axis.
 

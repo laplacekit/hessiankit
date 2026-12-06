@@ -6,7 +6,7 @@
 #
 # `hk.kfac` and `hk.diagonal` make every choice for us (see [Basics](basics.py)).
 # Underneath them is `hk.compute`, which makes none: we name the layers, build the output factors ourselves, and loop over the batches.
-# Here we take a small classifier and a batch, and ask it for the exact diagonal of the GGN of its layers.
+# Here we take a small classifier and a batch, and compute the exact diagonal of the GGN for both of its linear layers.
 
 # %%
 import torch
@@ -45,7 +45,7 @@ mean_ggn = diag.weight / diag.total_weight
 print(mean_ggn[0])
 
 # %% [markdown]
-# Results add, so going over a dataset in batches is just a sum.
+# Results add, so the result for a dataset is the sum of the results for its batches.
 # `hk.Result()` is the zero result:
 
 # %%
@@ -148,6 +148,6 @@ print(
 )
 
 # %% [markdown]
-# The two agree up to float32 rounding, and **hessiankit** takes a fraction of the time.
-# The Jacobian route builds a full `[10, P]` Jacobian for every example.
-# **hessiankit** runs one backward pass per factor for the whole batch, then one einsum per layer.
+# The two agree up to float32 rounding, and **hessiankit** is many times faster.
+# The Jacobian route builds a full `[10, P]` Jacobian for every example, `P` the number of parameters.
+# **hessiankit** runs one backward pass per factor for the whole batch, then one einsum per layer and factor.

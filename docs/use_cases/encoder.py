@@ -6,7 +6,7 @@
 #
 # A Laplace approximation on the LoRA adapters of a fine-tuned encoder, a BERT sequence classifier say, leaves the frozen weights alone.
 # **hessiankit** gives it KFAC on the adapters and the head.
-# Here we build a tiny random BERT from a config, so nothing downloads, and ask for KFAC on its adapters and head.
+# We build a tiny random BERT from a config, so nothing downloads.
 
 # %%
 import torch
@@ -60,14 +60,14 @@ print(hk.plan(model, batches[0], likelihood, **options))
 # A Hugging Face model takes a dict and returns an object, so `forward` picks the logits out.
 # `position_mask` returns the attention mask, so padded tokens add nothing to any factor.
 #
-# The layers are the `nn.Linear` inside each adapter and the head that peft trains; the frozen BERT weights aren't trainable, so they aren't listed at all.
+# The layers are the `nn.Linear` inside each adapter and the head that peft trains; the frozen BERT weights don't require grad, so `plan` doesn't list them, not even as uncovered.
 # The adapters see 12 tokens per sequence while the output has one position, so KFAC picks its form per adapter by `r`.
 # The value adapters get reduce: attention averages the values, so their tokens add up in the output.
-# Their `r` of about 7 is close to where the two forms cross over, so `plan` marks them with `*` and prints the `form` mapping that would give just those adapters expand.
+# Their `r` of about 7 lies between 2 and 8, where the better form is unclear, so `plan` marks them with `*` and prints the `form` mapping that would give just those adapters expand.
 # The query adapters get expand, since their tokens' gradients don't add up ($r \approx 1$). In the last layer only the `[CLS]` token's query reaches the head, so its $A$ counts that token alone.
-# Three classes keep the Fisher exact.
+# Three classes take three backward passes per batch, so the Fisher is exact.
 #
-# The call itself:
+# Then we compute KFAC:
 
 # %%
 result = hk.kfac(model, batches, likelihood, **options)
@@ -76,7 +76,7 @@ head = "base_model.model.classifier.modules_to_save.default"
 print(len(result.kron), result.kron[head].total_weight, result.uncovered)
 
 # %% [markdown]
-# A check that the padding stays out: we change the token ids at every padded position and compute again.
+# We check that the padding stays out: we change the token ids at every padded position and compute again.
 # The attention mask hides them from the real tokens and `position_mask` hides them from the factors, so nothing changes:
 
 # %%

@@ -7,7 +7,7 @@ gradients on the first batch, never at what the model is for:
   batch, else Monte Carlo with `MC_SAMPLES[method]` samples. Exact factors are grouped
   `"full"`, one pass per output position and entry of an event, for KFAC and the diagonal
   alike: that is the matrix MC estimates, so the result doesn't change its target at the
-  threshold. `"empirical"` only when asked.
+  threshold. `"empirical"` is used only when given.
 - KFAC form: `"expand"` on every layer when the output has several positions per example
   (tokens, pixels). With one, per layer, from the coherence `r` of its output gradients on
   the first batch, `sum_n w_n sum_e ||sum_t d_nte||^2` over
@@ -144,7 +144,7 @@ class LayerInfo:
         coherence: KFAC's `r`, estimated from one backward pass of a random combination of
             the first batch's output factors; `None` for the diagonal, for an output with
             several positions per example, or when the factors have negative signs (KFAC
-            refuses those).
+            doesn't take those).
         form: The KFAC form `r` implies under `form="auto"`, or the given form; `None` for
             the diagonal. `kfac` decides on the first batch's exact `r`, which can differ
             from this estimate near `REDUCE_COHERENCE`.
@@ -368,11 +368,11 @@ def build_masks(
     The position mask `[N, T]` deletes the masked positions of every layer with `T`
     positions (padding is as if never there); when the output has `T` positions too, it
     masks the output as well, together with the likelihood's output mask. Void labels only
-    count: a layer with the output's positions leaves its void positions out of KFAC's `A`
-    and `T_n`, and every layer leaves out the examples without an unmasked output; output
-    gradients stay, since a void position can feed the kept outputs. A layer with neither
-    the output's positions, nor one, counts all its positions of the examples with an
-    unmasked output.
+    change the counts: a layer with the output's positions leaves its void positions out
+    of KFAC's `A` and `T_n`, and every layer leaves out the examples without an unmasked
+    output; output gradients stay, since a void position can feed the kept outputs. A layer
+    with neither the output's positions, nor one, counts all its positions of the examples
+    with an unmasked output.
     """
 
     axes, shape, p = output_layout(f, likelihood)

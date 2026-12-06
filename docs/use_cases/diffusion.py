@@ -95,8 +95,8 @@ print(f"exact KFAC vs exact diagonal: {corr(exact, ggn):.3f}")
 # %% [markdown]
 # With four samples per pixel, the default matches the exact KFAC on this layer (a correlation of 1.000 to three digits).
 # The exact KFAC and the exact diagonal correlate at 0.73 on this layer, and that gap is KFAC's own approximation.
-# It is one measurement on one small model: on denoisers with strides, depthwise convolutions and upsampling, correlations from -0.09 to 0.9 per layer have been seen ([Conventions](../conventions.qmd#kfac-on-convolutional-nets)).
-# So for a diagonal posterior, take `hk.diagonal`; with 32 Monte Carlo samples per pixel, it is cheap.
+# It is one measurement on one small model: on conv nets with strides, depthwise convolutions and upsampling, a denoiser among them, we measured correlations from -0.09 to 0.9 per layer ([Conventions](../conventions.qmd#kfac-on-convolutional-nets)).
+# So for a diagonal posterior, take `hk.diagonal`; with 32 Monte Carlo samples per pixel, it takes 32 backward passes per batch.
 #
 # ::: {.callout-note collapse="true" title="The math"}
 # With the loss $\frac{1}{2 \sigma^2} \lVert \epsilon - \hat\epsilon_\theta(x_t, t) \rVert^2$ per image, the Hessian in the output is $I / \sigma^2$, so the GGN is $\sigma^{-2} \sum_n J_n^\top J_n$.
