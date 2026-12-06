@@ -306,8 +306,9 @@ def check_reuse(
     when the layer's rule is wrong.
 
     Returns:
-        Whether either gradient was nonzero. When both are zero (an output factor that
-        doesn't reach the layer) the check says nothing, and the caller tries the next factor.
+        Whether the check said something. When both gradients are zero (an output factor
+        that doesn't reach the layer), or so small that they are mostly subnormal numbers of
+        the model's dtype, the check says nothing, and the caller tries the next factor.
     """
 
     d, x = d.detach(), x.detach()
@@ -320,6 +321,7 @@ def check_reuse(
         parts.append((layer.bias, d.sum((0, 1))))
 
     pairs = []
+    tiny = 0.0
 
     for full, mine in parts:
         theirs = grads[full]
@@ -327,13 +329,20 @@ def check_reuse(
         if theirs is None:
             raise FunctionalReuseError(f"{full} has no gradient though {layer.name} ran")
 
+        tiny = max(tiny, torch.finfo(theirs.dtype).tiny)
         pairs.append((full, mine, theirs.detach().reshape(mine.shape).to(mine.dtype)))
 
     # One scale for the whole layer: a bias whose gradient is zero up to rounding (the key
     # bias of attention, which softmax ignores) is compared against the weight's too.
     norms = [torch.maximum(mine.norm(), theirs.norm()) for _, mine, theirs in pairs]
     scale = torch.stack(norms).max()
-    seen = bool(scale > 0)
+
+    # Autograd's gradient is stored in the model's dtype. Below its smallest normal number
+    # the spacing is fixed at `tiny * eps`, so a gradient whose norm is under
+    # `tiny * sqrt(numel)` is mostly rounding: a float16 output factor scaled by the square
+    # root of a zero eigenvalue, say. Such a factor says nothing, like a zero one.
+    size = sum(mine.numel() for _, mine, _ in pairs)
+    seen = bool(scale > tiny * size**0.5)
 
     for full, mine, theirs in pairs:
         if seen and (mine - theirs).norm() > tol * scale:

@@ -811,3 +811,35 @@ def test_from_hessian_gets_the_output_in_float32():
 
     assert set(seen) == {torch.float32, DT}
     compare(got, want, torch.bfloat16)
+
+
+@pytest.mark.parametrize("k", [14, 16])
+def test_a_subnormal_factor_is_not_used_for_the_check(k):
+    # A float16 factor scaled into the subnormal range, as from_dense gives for the zero
+    # eigenvalue of a softmax Hessian: autograd's gradient is then mostly rounding, and the
+    # check moves on to the next factor.
+    lowered, _ = pair("mlp", torch.float16)
+    layers = ["0", "2", "4"]
+
+    def factors(f: Tensor) -> hk.OutputFactors:
+        v = hk.categorical(f, kind="exact").vectors.clone()
+        v[0] = v[0] * 2.0**-k
+
+        return hk.OutputFactors(v)
+
+    for x, _ in lowered.batches:
+        got = hk.compute(lowered.model, None, x, factors, layers=layers, diagonal=True)
+        want = hk.compute(
+            lowered.model, None, x, factors, layers=layers, diagonal=True, check_reuse=False
+        )
+
+        for name in layers:
+            torch.testing.assert_close(got.diagonal[name].weight, want.diagonal[name].weight)
+
+    # Reuse is still caught, on the next factor.
+    torch.manual_seed(0)
+    model = Reuse().to(torch.float16).eval()
+    x = torch.randn(6, 4, dtype=torch.float16)
+
+    with pytest.raises(hk.FunctionalReuseError, match=r"^fc\.weight"):
+        hk.compute(model, None, x, factors, layers=["fc"], diagonal=True)
