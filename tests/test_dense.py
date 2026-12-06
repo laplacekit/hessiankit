@@ -448,6 +448,47 @@ def test_the_guard_counts_given_layers_only(monkeypatch):
     assert set(result.dense) == {"0", "2", "4"}
 
 
+def test_the_guard_names_the_total_and_the_largest_layers_only(monkeypatch):
+    # Seven layers of 4 to 36 parameters; the message shows the three largest.
+    widths = [1, 2, 3, 4, 5, 6, 5, 4]
+    model = (
+        nn.Sequential(*[nn.Linear(a, b) for a, b in zip(widths, widths[1:], strict=False)])
+        .to(DT)
+        .eval()
+    )
+    batches = [(torch.randn(4, 1, dtype=DT), torch.randn(4, 4, dtype=DT))]
+    sizes = {str(i): m.weight.numel() + m.bias.numel() for i, m in enumerate(model)}
+    monkeypatch.setattr(hessiankit.defaults, "DENSE_MAX_ENTRIES", 10)
+
+    for layers in (None, list(sizes)):
+        with pytest.raises(hk.ConfigurationError) as info:
+            hk.dense(model, batches, hk.Gaussian(), layers=layers)
+
+        message = str(info.value)
+        largest = sorted(sizes.items(), key=lambda kv: -kv[1])
+        shown = ", ".join(f"{name!r}: {p}" for name, p in largest[:3])
+
+        assert f"{sum(p**2 for p in sizes.values()):,} entries" in message
+        assert shown in message
+        assert f"and {len(sizes) - 3} more" in message
+        assert all(f"{name!r}: {p}" not in message for name, p in largest[3:])
+
+    assert "the default's layers" not in message
+
+
+def test_the_guard_says_the_default_may_take_fewer_layers():
+    model = big()
+    batches = [(torch.randn(4, 10, dtype=DT), torch.randint(0, 4, (4,)))]
+
+    with pytest.raises(hk.ConfigurationError) as info:
+        hk.dense(model, batches, hk.Categorical())
+
+    message = str(info.value)
+
+    assert "the default's layers" not in message
+    assert "without a forward pass" in message
+
+
 def test_the_guard_leaves_out_frozen_layers(monkeypatch):
     case = mlp()
     monkeypatch.setattr(hessiankit.defaults, "DENSE_MAX_ENTRIES", 1000)

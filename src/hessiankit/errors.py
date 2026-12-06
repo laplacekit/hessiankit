@@ -42,7 +42,10 @@ class FunctionalReuseError(CaptureError):
 
 
 class FactorError(HessiankitError):
-    """Factor, mask or weight shapes are inconsistent, or KFAC got negative signs."""
+    """Factor, mask or weight shapes are inconsistent, or the values can't be used.
+
+    KFAC got negative signs, or a block given to `low_rank` holds NaN or inf.
+    """
 
 
 class HessiankitWarning(UserWarning):

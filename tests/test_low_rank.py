@@ -335,6 +335,113 @@ def test_ekfac_from_float32_and_bfloat16_works_in_float32():
             check_pairs(lr, blocks[name], want[name], rtol=1e-5 if dtype == torch.float32 else 3e-2)
 
 
+def norms() -> tuple[nn.Module, list[tuple], hk.Likelihood]:
+    """A grouped conv net with GroupNorm, BatchNorm and LayerNorm, in eval mode."""
+
+    torch.manual_seed(4)
+    model = nn.Sequential(
+        nn.Conv2d(2, 4, 3, padding=1),
+        nn.GroupNorm(2, 4),
+        nn.ReLU(),
+        nn.Conv2d(4, 6, 3, padding=1, groups=2),
+        nn.BatchNorm2d(6),
+        nn.Tanh(),
+        nn.AdaptiveAvgPool2d(1),
+        nn.Flatten(),
+        nn.LayerNorm(6),
+        nn.Linear(6, 3),
+    )
+    batches = [(torch.randn(6, 2, 5, 5, dtype=DT), torch.randint(0, 3, (6,))) for _ in range(2)]
+
+    return model.to(DT).eval(), batches, hk.Categorical()
+
+
+@pytest.mark.parametrize(
+    "case,conv_groups", [*EKFAC_CASES, (norms, "separate"), (norms, "average")]
+)
+def test_ekfac_vectors_are_in_the_order_of_the_dense_blocks(case, conv_groups):
+    """`scale` is the diagonal of the block in EKFAC's basis, so `V^T B V` has it on its diagonal.
+
+    `B` comes from `hk.dense`, not from EKFAC's own layout, so a transposed or permuted
+    vector would fail here.
+    """
+
+    ekfac = ekfac_of(case, conv_groups)
+    model, batches, lik = case()
+    dense = hk.dense(model, batches, lik, fisher="exact", layers=list(ekfac)).dense
+
+    low = hk.low_rank(ekfac, 10**6)
+
+    assert len(ekfac) >= 3
+
+    for name, lr in low.items():
+        b = dense[name].matrix
+        projected = (lr.vectors.T @ b @ lr.vectors).diagonal()
+        torch.testing.assert_close(projected, lr.values, rtol=0, atol=1e-12 * b.abs().max())
+
+
+def test_ties_within_a_layer_go_to_the_earlier_entry():
+    eye = torch.eye(2, dtype=DT)
+    w = torch.tensor(1.0, dtype=DT)
+    block = hk.LayerEKFAC(eye, eye, torch.ones(2, 2, dtype=DT), w)
+
+    low = hk.low_rank({"a": block}, 3)["a"]
+
+    torch.testing.assert_close(low.vectors, torch.eye(4, 3, dtype=DT), rtol=0, atol=0)
+
+
+def test_selection_sorts_only_each_layers_candidates_in_the_blocks_dtype(monkeypatch):
+    """The pool is at most `k` values per layer, not every parameter, and stays float32."""
+
+    ekfac = ekfac_of(conv)
+    cast = {
+        name: hk.LayerEKFAC(e.qa.float(), e.qg.float(), e.scale.float(), e.total_weight.float())
+        for name, e in ekfac.items()
+    }
+    k = 5
+    want = hk.low_rank(cast, k)
+    sorted_sizes, sorted_dtypes = [], []
+    sort = torch.sort
+
+    def spy(input, *args, **kwargs):
+        sorted_sizes.append(input.numel())
+        sorted_dtypes.append(input.dtype)
+        return sort(input, *args, **kwargs)
+
+    monkeypatch.setattr(torch, "sort", spy)
+    low = hk.low_rank(cast, k)
+
+    assert sorted_sizes and max(sorted_sizes) <= len(cast) * k
+    assert set(sorted_dtypes) <= {torch.float32, torch.int64}
+
+    for name, lr in low.items():
+        assert torch.equal(lr.values, want[name].values)
+        assert torch.equal(lr.vectors, want[name].vectors)
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -float("inf")])
+@pytest.mark.parametrize("kind", ["dense", "ekfac"])
+def test_values_that_are_not_finite_raise_naming_the_layer(kind, bad):
+    w = torch.tensor(1.0, dtype=DT)
+
+    if kind == "dense":
+        broken = torch.diag(torch.tensor([bad, 1.0], dtype=DT))
+        healthy = torch.diag(torch.tensor([5.0, 1.0], dtype=DT))
+        blocks = {"a": hk.LayerDense(healthy, w), "b": hk.LayerDense(broken, w)}
+    else:
+        eye = torch.eye(2, dtype=DT)
+        scale = torch.ones(2, 2, dtype=DT)
+        blocks = {
+            "a": hk.LayerEKFAC(eye, eye, scale, w),
+            "b": hk.LayerEKFAC(
+                eye, eye, scale.index_put((torch.tensor([0]),), torch.tensor(bad, dtype=DT)), w
+            ),
+        }
+
+    with pytest.raises(hk.FactorError, match="'b'"):
+        hk.low_rank(blocks, 2)
+
+
 # Arguments ---------------------------------------------------------------------------------
 
 

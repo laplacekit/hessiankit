@@ -5,7 +5,7 @@ from collections.abc import Mapping
 import torch
 from torch import Tensor
 
-from hessiankit.errors import ArgumentTypeError, ConfigurationError
+from hessiankit.errors import ArgumentTypeError, ConfigurationError, FactorError
 from hessiankit.results import LayerDense, LayerEKFAC, LayerLowRank
 
 
@@ -19,13 +19,16 @@ def low_rank(
     result, in the same order; a layer that got no pair has `k_l = 0`, a `[P, 0]`
     `vectors`, and keeps its `total_weight`. When some eigenvalues are negative (signed
     blocks from a loss that isn't convex), the pairs are ranked by `|value|` and keep their
-    signs. Ties go to the earlier layer in `blocks`, then to the earlier pair.
+    signs. Ties go to the earlier layer in `blocks`, then to the earlier pair. The ranking
+    compares sums across layers, so `blocks` should be the blocks of one result, not
+    layers gathered from several runs.
 
     From EKFAC, the eigenvalues are the entries of `scale` and the eigenvector of entry
     `[i, j]` is `qg[:, i] ⊗ qa[:, j]`; only the chosen ones are built. Stacked bases (a
     grouped convolution with `conv_groups="separate"`) give vectors that are zero outside
     their group's rows of `D_out`. From dense blocks, `torch.linalg.eigh` runs on each
-    block. Either way the work and the result are in the blocks' dtype, at least float32.
+    block. Either way `vectors` and `values` are in the blocks' dtype, at least float32;
+    `total_weight` is the block's own.
 
     Args:
         blocks: `result.ekfac` (`LayerEKFAC` by layer path) or `result.dense`
@@ -41,6 +44,7 @@ def low_rank(
         ArgumentTypeError: `blocks` isn't a mapping of `LayerEKFAC` or `LayerDense`, or `k`
             isn't an int.
         ConfigurationError: `blocks` is empty or mixes the two, or `k` is below 1.
+        FactorError: A block holds NaN or inf.
 
     Examples:
         >>> import torch, hessiankit as hk
@@ -57,6 +61,8 @@ def low_rank(
     vectors: dict[str, Tensor] = {}
 
     for name, block in blocks.items():
+        _check_finite(name, block)
+
         if isinstance(block, LayerDense):
             matrix = block.matrix.to(_at_least_float32(block.matrix.dtype))
             values[name], vectors[name] = torch.linalg.eigh(matrix)
@@ -124,6 +130,18 @@ def _check_k(k: object) -> None:
         raise ConfigurationError(f"k must be at least 1; got {k}")
 
 
+def _check_finite(name: str, block: LayerEKFAC | LayerDense) -> None:
+    """Raise when the block has NaN or inf: they would rank first and take other layers' pairs."""
+
+    parts = (block.matrix,) if isinstance(block, LayerDense) else (block.qa, block.qg, block.scale)
+
+    if not all(bool(torch.isfinite(p).all()) for p in parts):
+        raise FactorError(
+            f"blocks[{name!r}] holds NaN or inf, so its eigenvalues can't be ranked; check "
+            f"the model's outputs and the likelihood on the data that went into it"
+        )
+
+
 def _at_least_float32(dtype: torch.dtype) -> torch.dtype:
     return torch.promote_types(dtype, torch.float32)
 
@@ -131,24 +149,48 @@ def _at_least_float32(dtype: torch.dtype) -> torch.dtype:
 def _top(values: Mapping[str, Tensor], k: int) -> dict[str, Tensor]:
     """The indices of each layer's values among the `k` largest `|value|` of all layers.
 
-    Each layer's indices are in descending `|value|`. The sort is stable, so ties go to
-    the earlier layer, then the earlier index.
+    Each layer's indices are in descending `|value|`. Ties go to the earlier layer, then
+    the earlier index. Each layer gives at most `k` candidates first, on its own device
+    and in its own dtype, so only those are pooled and sorted.
     """
 
     names = list(values)
-    pooled = torch.cat([values[n].detach().abs().to("cpu", torch.float64) for n in names])
-    sizes = torch.tensor([values[n].numel() for n in names])
-    owner = torch.repeat_interleave(torch.arange(len(names)), sizes)
-    start = torch.cumsum(sizes, 0) - sizes
+    found = [_candidates(values[n].detach().abs(), k) for n in names]
 
+    device = found[0][0].device
+    pooled = torch.cat([v.to(device) for v, _ in found])
+    owner = torch.cat([torch.full((len(v),), i, device=device) for i, (v, _) in enumerate(found)])
+    index = torch.cat([j.to(device) for _, j in found])
+
+    # Each layer's candidates are already in rule order, so a stable sort keeps the rule.
     order = torch.sort(pooled, descending=True, stable=True).indices[:k]
     out: dict[str, Tensor] = {}
 
     for i, name in enumerate(names):
         mine = order[owner[order] == i]
-        out[name] = mine - start[i]
+        out[name] = index[mine]
 
     return out
+
+
+def _candidates(scores: Tensor, k: int) -> tuple[Tensor, Tensor]:
+    """The `k` largest of the 1-D `scores` and their indices, largest first, ties by index.
+
+    `torch.topk` makes no promise on ties, so it only gives the threshold: everything
+    above it is taken, then the earliest entries equal to it.
+    """
+
+    m = min(k, scores.numel())
+    threshold = torch.topk(scores, m).values[-1]
+
+    above = torch.nonzero(scores > threshold).flatten()
+    tied = torch.nonzero(scores == threshold).flatten()[: m - above.numel()]
+    index = torch.cat([above, tied]).sort().values
+
+    kept = scores[index]
+    order = torch.sort(kept, descending=True, stable=True).indices
+
+    return kept[order], index[order]
 
 
 def _ekfac_vectors(block: LayerEKFAC, index: Tensor, dtype: torch.dtype) -> Tensor:

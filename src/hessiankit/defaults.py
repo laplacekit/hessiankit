@@ -720,13 +720,22 @@ def check_dense_size(
     if entries <= DENSE_MAX_ENTRIES:
         return
 
-    which = "the default's layers" if layers is None else "the given layers"
+    shown = 3
+    largest = sorted(sizes.items(), key=lambda item: -item[1])
+    listed = ", ".join(f"{name!r}: {p}" for name, p in largest[:shown])
+    more = f", and {len(largest) - shown} more" if len(largest) > shown else ""
+
+    if layers is None:
+        which = "the modules the default may take (judged without a forward pass)"
+    else:
+        which = "the given layers"
+
     raise ConfigurationError(
         f"hk.dense would hold {entries:,} entries ({_bytes(entries * dtype.itemsize)} in "
         f"{str(dtype).removeprefix('torch.')}), more than DENSE_MAX_ENTRIES = "
-        f"{DENSE_MAX_ENTRIES:,}. Each layer's block is P x P; P for {which}: {sizes}. Pass "
-        f"layers= with fewer or smaller layers (the last layer, say), or call hk.estimate "
-        f'with {{"dense": hk.Dense()}} to go past the limit'
+        f"{DENSE_MAX_ENTRIES:,}. Each layer's block is P x P; the largest P of "
+        f"{which}: {listed}{more}. Pass layers= with fewer or smaller layers (the last "
+        f'layer, say), or call hk.estimate with {{"dense": hk.Dense()}} to go past the limit'
     )
 
 
