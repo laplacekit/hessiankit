@@ -6,8 +6,8 @@ and output gradients `d`, with the masks, weights and signs that go with them) t
 reduction, which folds it into its state. States are per-batch sums: two states merge
 into the state of both batches, and `init` gives the zero.
 
-`Diagonal`, `KFAC` and `EKFAC` are the built-in reductions, written against the same
-protocol.
+`Diagonal`, `KFAC`, `EKFAC` and `Dense` are the built-in reductions, written against the
+same protocol.
 A new approximation is a class with `requires`, `init`, `update` and `merge`, passed to
 `compute(reductions=...)` or `hk.estimate`; `hessiankit.testing.check_reduction` tests it.
 """
@@ -19,10 +19,10 @@ from typing import ClassVar, Literal, Protocol, TypeVar, get_args, runtime_check
 import torch
 from torch import Tensor, nn
 
-from hessiankit._reduce import diagonal_sum, ekfac_sum, kfac_a, kfac_g
+from hessiankit._reduce import dense_sum, diagonal_sum, ekfac_sum, kfac_a, kfac_g
 from hessiankit.errors import ConfigurationError
 from hessiankit.factors import Grouping
-from hessiankit.results import LayerDiagonal, LayerEKFAC, LayerKron
+from hessiankit.results import LayerDense, LayerDiagonal, LayerEKFAC, LayerKron
 
 KFACType = Literal["expand", "reduce"]
 """How KFAC treats several positions per example: expand them as examples, or sum them."""
@@ -556,3 +556,66 @@ class EKFAC:
             qa.to(device=layer.device, dtype=layer.dtype),
             qg.to(device=layer.device, dtype=layer.dtype),
         )
+
+
+@dataclass(frozen=True)
+class Dense:
+    """The dense GGN block of each layer, as a `LayerDense`.
+
+    `B = sum_n w_n sum_e s_ne g_ne g_ne^T`, `g_ne` the per-example gradient matrix
+    `[D_out, D_in (+1)]` of output factor `e` (see `Capture`), flattened row by row. A
+    grouped convolution gets the whole matrix, group `g`'s rows from its own inputs
+    `x[:, :, g]`, so the entries between groups are kept. It takes negative signs. The sums
+    run in `layer.dtype`, as the diagonal's.
+
+    A block holds `P^2` entries, `P` the layer's parameter count. `hk.dense` refuses blocks
+    of more than `DENSE_MAX_ENTRIES` entries in all; this reduction, through `hk.estimate`
+    or `compute`, has no such limit.
+
+    Attributes:
+        chunk_bytes: Upper bound on the bytes of per-example gradients held at once. At
+            least one example is always taken.
+
+    Examples:
+        >>> import torch, hessiankit as hk
+        >>> from torch import nn
+        >>> model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 3)).eval()
+        >>> x = torch.randn(16, 4)
+        >>> r = hk.compute(
+        ...     model, None, x, lambda f: hk.categorical(f, kind="exact"),
+        ...     layers=["2"], reductions={"dense": hk.Dense()},
+        ... )
+        >>> r.dense["2"].matrix.shape
+        torch.Size([27, 27])
+    """
+
+    chunk_bytes: int = 2**28
+    requires: ClassVar[Requirements] = Requirements(signs_allowed=True)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.chunk_bytes, bool) or self.chunk_bytes < 1:
+            raise ConfigurationError(f"chunk_bytes must be at least 1; got {self.chunk_bytes}")
+
+    def init(self, layer: Layer, /) -> LayerDense:
+        """A zero `[P, P]` block, `P` the layer's parameter count."""
+
+        p = layer.num_parameters
+        zeros = torch.zeros(p, p, dtype=layer.dtype, device=layer.device)
+
+        return LayerDense(zeros, torch.zeros((), dtype=layer.dtype, device=layer.device))
+
+    def update(self, state: LayerDense, capture: Capture, /) -> LayerDense:
+        """Add the outer products of one output factor's per-example gradients."""
+
+        c = capture
+        matrix = state.matrix + dense_sum(c.d, c.x, c.weight * c.sign, self.chunk_bytes)
+
+        # The examples count once per batch, not once per output factor.
+        total = state.total_weight + c.weight.sum() if c.last else state.total_weight
+
+        return LayerDense(matrix, total)
+
+    def merge(self, a: LayerDense, b: LayerDense, /) -> LayerDense:
+        """`a + b`."""
+
+        return a + b

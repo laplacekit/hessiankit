@@ -141,16 +141,16 @@ print("passed")
 # %%
 print(
     hk.plan(
-        model, batches[0], hk.Categorical(), reductions={"dense": DenseBlock()}
+        model, batches[0], hk.Categorical(), reductions={"block": DenseBlock()}
     )
 )
 
-result = hk.estimate(model, batches, hk.Categorical(), {"dense": DenseBlock()})
-block = result.extra["dense"]["3"]
+result = hk.estimate(model, batches, hk.Categorical(), {"block": DenseBlock()})
+block = result.extra["block"]["3"]
 print(block.shape)
 
 # %% [markdown]
-# The states of a reduction we name go to `result.extra[name]`, one per layer; the names `"diagonal"`, `"kron"` and `"ekfac"` are kept for `hk.Diagonal`, `hk.KFAC` and `hk.EKFAC`, whose states fill `result.diagonal`, `result.kron` and `result.ekfac`.
+# The states of a reduction we name go to `result.extra[name]`, one per layer; the names `"diagonal"`, `"kron"`, `"ekfac"` and `"dense"` are kept for `hk.Diagonal`, `hk.KFAC`, `hk.EKFAC` and `hk.Dense`, whose states fill `result.diagonal`, `result.kron`, `result.ekfac` and `result.dense`.
 # Both can run in the same pass, and the diagonal of our block is the diagonal:
 
 # %%
@@ -158,9 +158,9 @@ both = hk.estimate(
     model,
     batches,
     hk.Categorical(),
-    {"dense": DenseBlock(), "diagonal": hk.Diagonal()},
+    {"block": DenseBlock(), "diagonal": hk.Diagonal()},
 )
-for name, block in both.extra["dense"].items():
+for name, block in both.extra["block"].items():
     print(name, torch.allclose(block.diagonal(), both.diagonal[name].flat()))
 
 # %% [markdown]

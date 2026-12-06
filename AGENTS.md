@@ -152,9 +152,9 @@ There is no registry and no entry point.
   (`hk.Requirements`: `signs_allowed`, `grouping`), `init(layer)` (the zero
   for an `hk.Layer`), `update(state, capture)` (one `hk.Capture`: one layer,
   one output factor, one batch) and `merge(a, b)`. States are per-batch sums
-  that form a monoid; `Result.__add__` merges them. `"diagonal"`, `"kron"`
-  and `"ekfac"` are kept for `hk.Diagonal`, `hk.KFAC` and `hk.EKFAC`; other
-  names land in `Result.extra`. A multi-pass method takes the previous result
+  that form a monoid; `Result.__add__` merges them. `"diagonal"`, `"kron"`,
+  `"ekfac"` and `"dense"` are kept for `hk.Diagonal`, `hk.KFAC`, `hk.EKFAC`
+  and `hk.Dense`; other names land in `Result.extra`. A multi-pass method takes the previous result
   as a field, and the caller loops. Test it with
   `hessiankit.testing.check_reduction(r, model, batch, likelihood,
   reference=...)`: identity, monoid over two halves, associativity over three
@@ -180,13 +180,13 @@ There is no registry and no entry point.
   (output factors), `rules.py` (layer rules and `DEFAULT_RULES`), `results.py`
   (result types), `likelihoods.py` (likelihood objects), `reductions.py` (the
   `Reduction` protocol, `Capture`, `Layer`, `Requirements`, and the built-in
-  `Diagonal`, `KFAC` and `EKFAC`), `compute.py` (`compute`, one batch by hand,
+  `Diagonal`, `KFAC`, `EKFAC` and `Dense`), `compute.py` (`compute`, one batch by hand,
   and the engine that feeds the reductions), `defaults.py` (the default rule
-  and `Plan`), `front.py` (`kfac`, `ekfac`, `diagonal`, `estimate`, `plan`,
+  and `Plan`), `front.py` (`kfac`, `ekfac`, `diagonal`, `dense`, `estimate`, `plan`,
   the front door), `testing.py` (`check_reduction`, `dense_ggn`,
   `matrix_order`). Modules with a leading `_` hold internals: `_capture.py`
   (forward with hooks, backward per factor), `_reduce.py` (the diagonal's,
-  KFAC's and EKFAC's math, masks and weights), `_layers.py` (the front door's
+  KFAC's, EKFAC's and the dense blocks' math, masks and weights), `_layers.py` (the front door's
   default layers), `_form.py` (KFAC's form under `form="auto"`).
   `__init__.py` holds the docstring, the re-exports and `__all__`.
 - `tests/`: one file per topic. `tests/reference.py` builds dense references

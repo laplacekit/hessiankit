@@ -33,6 +33,7 @@ from hessiankit.reductions import (
     APositions,
     Capture,
     ConvGroups,
+    Dense,
     Diagonal,
     KFACType,
     Layer,
@@ -171,14 +172,16 @@ def compute(
             one group are the same either way. For `kfac=` only, as `a_positions`. `None`
             takes `"separate"`.
         reductions: Reductions by name, each run on every layer in the same pass. The name
-            `"diagonal"` takes an `hk.Diagonal`, `"kron"` an `hk.KFAC` and `"ekfac"` an
-            `hk.EKFAC`, whose states go to `Result.diagonal`, `Result.kron` and
-            `Result.ekfac`; any other name's states go to `Result.extra[name]`.
+            `"diagonal"` takes an `hk.Diagonal`, `"kron"` an `hk.KFAC`, `"ekfac"` an
+            `hk.EKFAC` and `"dense"` an `hk.Dense`, whose states go to `Result.diagonal`,
+            `Result.kron`, `Result.ekfac` and `Result.dense`; any other name's states go to
+            `Result.extra[name]`.
 
     Returns:
-        A `Result` with a `LayerDiagonal` (if `diagonal`), a `LayerKron` (if `kfac`) and a
-        `LayerEKFAC` (for an `hk.EKFAC` named `"ekfac"`) for each requested layer, and the
-        states of the other reductions in `extra`.
+        A `Result` with a `LayerDiagonal` (if `diagonal`), a `LayerKron` (if `kfac`), a
+        `LayerEKFAC` (for an `hk.EKFAC` named `"ekfac"`) and a `LayerDense` (for an
+        `hk.Dense` named `"dense"`) for each requested layer, and the states of the other
+        reductions in `extra`.
 
     Raises:
         UnsupportedLayerError: A path names no module, a layer has no rule, or its rule
@@ -198,7 +201,8 @@ def compute(
             `"reduce"`; a layer is listed twice; `params` has a name the module doesn't
             have; `chunk_bytes` is below 1; `a_positions` or `conv_groups` is given without
             `kfac=` or is not one of its values; a shorthand is also in `reductions`; or
-            `"diagonal"`, `"kron"` or `"ekfac"` names a reduction of another type.
+            `"diagonal"`, `"kron"`, `"ekfac"` or `"dense"` names a reduction of another
+            type.
         ArgumentTypeError: `reductions` is not a mapping, or a value of it is not a
             `Reduction`.
     """
@@ -432,12 +436,13 @@ def _run(
                 for r, red in reductions.items():
                     states[r][name] = red.update(states[r][name], capture)
 
-    builtin = {name: states.pop(name, {}) for name in ("diagonal", "kron", "ekfac")}
+    builtin = {name: states.pop(name, {}) for name in ("diagonal", "kron", "ekfac", "dense")}
 
     return Result(
         diagonal=builtin["diagonal"],
         kron=builtin["kron"],
         ekfac=builtin["ekfac"],
+        dense=builtin["dense"],
         extra=states,
         reductions={r: reductions[r] for r in states},
     )
@@ -465,8 +470,9 @@ def _check_reductions(reductions: Mapping[str, Reduction]) -> None:
 
     Raises:
         ArgumentTypeError: `reductions` is not a mapping, or a value lacks part of the protocol.
-        ConfigurationError: Nothing is requested, or `"diagonal"`, `"kron"` or `"ekfac"` names
-            a reduction of another type than `Diagonal`, `KFAC` or `EKFAC`.
+        ConfigurationError: Nothing is requested, or `"diagonal"`, `"kron"`, `"ekfac"` or
+            `"dense"` names a reduction of another type than `Diagonal`, `KFAC`, `EKFAC` or
+            `Dense`.
     """
 
     _check_mapping(reductions)
@@ -479,7 +485,9 @@ def _check_reductions(reductions: Mapping[str, Reduction]) -> None:
     for name, red in reductions.items():
         _check_reduction_type(red, f"reductions[{name!r}]")
 
-    for name, kind in (("diagonal", Diagonal), ("kron", KFAC), ("ekfac", EKFAC)):
+    builtins = (("diagonal", Diagonal), ("kron", KFAC), ("ekfac", EKFAC), ("dense", Dense))
+
+    for name, kind in builtins:
         if name in reductions and not isinstance(reductions[name], kind):
             raise ConfigurationError(
                 f"reductions[{name!r}] must be hk.{kind.__name__}(): Result.{name} holds its "
@@ -517,7 +525,7 @@ def _check_mapping(reductions: object) -> None:
     if not isinstance(reductions, Mapping):
         raise ArgumentTypeError(
             f"reductions must be a mapping from a name to a reduction, such as "
-            f"{{'dense': DenseBlock()}}; got {type(reductions).__name__}"
+            f"{{'block': MyReduction()}}; got {type(reductions).__name__}"
         )
 
 

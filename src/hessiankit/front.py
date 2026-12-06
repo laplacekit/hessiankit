@@ -1,4 +1,4 @@
-"""The front door: `kfac`, `ekfac`, `diagonal`, `estimate` and `plan`, with defaults.
+"""The front door: `kfac`, `ekfac`, `diagonal`, `dense`, `estimate` and `plan`, with defaults.
 
 Each call takes the model, an iterable of batches and a likelihood, picks the layers, the
 Fisher and the KFAC form by the rule in `hessiankit.defaults` on the first batch, runs
@@ -24,12 +24,13 @@ from hessiankit.defaults import (
     Method,
     Plan,
     build_masks,
+    check_dense_size,
     make_plan,
 )
 from hessiankit.errors import ArgumentTypeError, ConfigurationError, FactorError
 from hessiankit.factors import OutputFactors
 from hessiankit.likelihoods import Likelihood
-from hessiankit.reductions import EKFAC, KFAC, Diagonal, KFACType, Reduction
+from hessiankit.reductions import EKFAC, KFAC, Dense, Diagonal, KFACType, Reduction
 from hessiankit.results import Result
 from hessiankit.rules import DEFAULT_RULES, LayerRule
 
@@ -279,6 +280,7 @@ def _front(
         diagonal=total.diagonal,
         kron=krons,
         ekfac=total.ekfac,
+        dense=total.dense,
         uncovered=dict(plan.uncovered),
         extra=total.extra,
         reductions=total.reductions,
@@ -300,6 +302,9 @@ def _first_reductions(
 
     if method == "diagonal":
         return {"diagonal": Diagonal()}
+
+    if method == "dense":
+        return {"dense": Dense()}
 
     if method == "estimate":
         return dict(reductions or {})
@@ -685,6 +690,92 @@ def diagonal(
     )
 
 
+def dense(
+    model: nn.Module,
+    batches: Iterable[Batch],
+    likelihood: Likelihood,
+    *,
+    layers: Sequence[str] | None = None,
+    fisher: FisherOption = "auto",
+    mc_samples: int | None = None,
+    forward: Forward | None = None,
+    position_mask: Callable[[Any], Tensor] | None = None,
+    dtype: torch.dtype = torch.float64,
+    generator: torch.Generator | None = None,
+    create_graph: bool = False,
+    rules: Mapping[type[nn.Module], LayerRule] = DEFAULT_RULES,
+) -> Result:
+    """The dense GGN block of each layer, summed over the batches, with defaults.
+
+    As `diagonal`, with the whole block of each layer (`hk.Dense`): exact factors when they
+    take at most `EXACT_MAX_PASSES` backward passes per batch on the first batch, else Monte
+    Carlo with `MC_SAMPLES["dense"]` samples, the diagonal's count, so the block's diagonal
+    is `diagonal`'s with the same draws. Call `model.eval()` first: a model in training mode
+    gets a `HessiankitWarning`. Each block is `[P, P]`, `P` the layer's parameter count, in
+    the order of the gradient matrices (`LayerDense`). A grouped convolution's block keeps
+    the entries between groups. With the exact Fisher of a loss that isn't convex
+    (`hk.FromLoss`), the blocks can be indefinite.
+
+    Before any forward pass, it raises `ConfigurationError` when the blocks need more than
+    `DENSE_MAX_ENTRIES` entries in all. With `layers=None` it counts every module that has
+    a rule and whose parameters all train and are tied to no other module.
+    `plan(method="dense")` prints the memory.
+
+    Args:
+        model: The model.
+        batches: An iterable of `(inputs, targets)` or `(inputs, targets, weights)`.
+        likelihood: The likelihood.
+        layers: Module paths, or `None` for the default (see `kfac`).
+        fisher: `"auto"`, or `"exact"`, `"mc"` or `"empirical"`.
+        mc_samples: Samples per example for `"mc"`; `None` takes `MC_SAMPLES["dense"]`.
+            With `fisher="exact"` or `"empirical"` it raises `ConfigurationError`.
+        forward: `forward(model, inputs)` returns the output tensor.
+        position_mask: `position_mask(inputs)` returns a mask `[N, T]` of positions to
+            keep. See `kfac`.
+        dtype: The dtype the sums accumulate in.
+        generator: Random generator for `"mc"`; `None` seeds a new one with 0.
+        create_graph: Make the results differentiable in the model's parameters.
+        rules: Layer rules by module type.
+
+    Returns:
+        A `Result` with a `LayerDense` per layer, `uncovered`, `fisher` and `mc_samples`.
+
+    Raises:
+        ConfigurationError: The blocks need more than `DENSE_MAX_ENTRIES` entries; and as
+            for `kfac`.
+        FactorError: As for `kfac`.
+        ArgumentTypeError: As for `kfac`.
+
+    Examples:
+        >>> import torch, hessiankit as hk
+        >>> from torch import nn
+        >>> model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 3)).eval()
+        >>> batches = [(torch.randn(16, 4), torch.randint(0, 3, (16,))) for _ in range(2)]
+        >>> result = hk.dense(model, batches, hk.Categorical())
+        >>> {k: tuple(d.matrix.shape) for k, d in result.dense.items()}
+        {'0': (40, 40), '2': (27, 27)}
+    """
+
+    check_dense_size(model, layers, rules, dtype)
+
+    return _front(
+        "dense",
+        model,
+        batches,
+        likelihood,
+        layers=layers,
+        fisher=fisher,
+        mc_samples=mc_samples,
+        form="auto",
+        forward=forward,
+        position_mask=position_mask,
+        dtype=dtype,
+        generator=generator,
+        create_graph=create_graph,
+        rules=rules,
+    )
+
+
 def estimate(
     model: nn.Module,
     batches: Iterable[Batch],
@@ -719,8 +810,9 @@ def estimate(
         batches: An iterable of `(inputs, targets)` or `(inputs, targets, weights)`.
         likelihood: The likelihood.
         reductions: Reductions by name, run in one pass per batch. `"diagonal"` takes an
-            `hk.Diagonal` and `"kron"` an `hk.KFAC`; any other name's states go to
-            `Result.extra[name]`. KFAC's front door with its form rule is `kfac`.
+            `hk.Diagonal`, `"kron"` an `hk.KFAC`, `"ekfac"` an `hk.EKFAC` and `"dense"` an
+            `hk.Dense`; any other name's states go to `Result.extra[name]`. KFAC's front
+            door with its form rule is `kfac`.
         layers: Module paths, or `None` for the default (see `kfac`).
         fisher: `"auto"`, or `"exact"`, `"mc"` or `"empirical"`.
         mc_samples: Samples per example for `"mc"`; `None` takes `MC_SAMPLES["estimate"]`.
@@ -789,7 +881,7 @@ def plan(
     create_graph: bool = False,
     rules: Mapping[type[nn.Module], LayerRule] = DEFAULT_RULES,
 ) -> Plan:
-    """What `kfac`, `ekfac`, `diagonal` or `estimate` would do on this batch, without computing.
+    """What `kfac`, `ekfac`, `diagonal`, `dense` or `estimate` would do, without computing.
 
     The model runs forward once, with its buffers cloned, to find the layers and the
     output's shape, and one backward pass finds the layers it depends on and runs the reuse
@@ -802,7 +894,9 @@ def plan(
     `create_graph` don't change the plan and are accepted so the same keywords work for
     every call.
     `method` is `"kfac"`, `"ekfac"` (KFAC's choices with `MC_SAMPLES["ekfac"]`, for its two
-    passes, and the memory of the factors, bases and scale) or `"diagonal"`; `None` takes
+    passes, and the memory of the factors, bases and scale), `"diagonal"` or `"dense"` (the
+    diagonal's choices, the memory of the blocks, and a note when `dense` would refuse
+    them); `None` takes
     `"kfac"`, or `"estimate"` when `reductions` (those of `estimate`, by name) is given: the
     plan is then `estimate`'s, with the Fisher and the grouping they ask for and the memory
     of their states.

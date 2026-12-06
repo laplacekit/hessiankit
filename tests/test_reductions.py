@@ -340,18 +340,18 @@ def test_a_reduction_that_refuses_signs_raises_before_any_backward():
 
 def test_results_with_extra_add_through_merge():
     net = make("cnn", n=6)
-    kw = {"layers": net.layers, "reductions": {"dense": DenseBlock()}}
+    kw = {"layers": net.layers, "reductions": {"block": DenseBlock()}}
     whole = hk.compute(net.model, None, net.x, exact, **kw)
     a = hk.compute(net.model, None, net.x[:2], exact, **kw)
     b = hk.compute(net.model, None, net.x[2:], exact, **kw)
     total = a + b
 
     for name in net.layers:
-        torch.testing.assert_close(total.extra["dense"][name], whole.extra["dense"][name])
+        torch.testing.assert_close(total.extra["block"][name], whole.extra["block"][name])
 
-    assert (hk.Result() + a).extra["dense"] is not None
-    assert list((hk.Result() + a).extra["dense"]) == net.layers
-    assert set((a + hk.Result()).reductions) == {"dense"}
+    assert (hk.Result() + a).extra["block"] is not None
+    assert list((hk.Result() + a).extra["block"]) == net.layers
+    assert set((a + hk.Result()).reductions) == {"block"}
 
 
 def test_results_refuse_to_merge_different_reductions():
@@ -380,7 +380,7 @@ def test_estimate_with_the_diagonal_equals_hk_diagonal(name):
         case.model,
         case.batches,
         case.likelihood,
-        {"diagonal": hk.Diagonal(), "dense": DenseBlock()},
+        {"diagonal": hk.Diagonal(), "block": DenseBlock()},
         **kw,
     )
 
@@ -388,7 +388,7 @@ def test_estimate_with_the_diagonal_equals_hk_diagonal(name):
     assert got.uncovered == want.uncovered
 
     # The dense block's diagonal is the diagonal, masks and all.
-    for layer, block in got.extra["dense"].items():
+    for layer, block in got.extra["block"].items():
         torch.testing.assert_close(block.diagonal(), got.diagonal[layer].flat())
 
 
@@ -400,7 +400,7 @@ def test_estimate_equals_compute_with_the_front_doors_choices(name):
     kw = case.kwargs()
     lik = case.likelihood
     plan = hk.plan(case.model, case.batches[0], lik, method="diagonal", **kw)
-    got = hk.estimate(case.model, case.batches, lik, {"dense": DenseBlock()}, fisher="exact", **kw)
+    got = hk.estimate(case.model, case.batches, lik, {"block": DenseBlock()}, fisher="exact", **kw)
     want = hk.Result()
 
     def call(p, x):
@@ -428,13 +428,13 @@ def test_estimate_equals_compute_with_the_front_doors_choices(name):
             masks=masks,
             output_mask=om,
             event_axes=lik.event_axes(f),
-            reductions={"dense": DenseBlock()},
+            reductions={"block": DenseBlock()},
         )
 
-    assert list(got.extra["dense"]) == list(plan.layers)
+    assert list(got.extra["block"]) == list(plan.layers)
 
-    for layer, block in want.extra["dense"].items():
-        torch.testing.assert_close(got.extra["dense"][layer], block)
+    for layer, block in want.extra["block"].items():
+        torch.testing.assert_close(got.extra["block"][layer], block)
 
 
 def test_estimate_refuses_what_compute_refuses():
@@ -481,18 +481,18 @@ def test_estimate_takes_the_grouping_a_reduction_asks_for():
 
 def test_plan_reports_for_reductions():
     case = use_cases.mlp()
-    p = hk.plan(case.model, case.batches[0], case.likelihood, reductions={"dense": DenseBlock()})
+    p = hk.plan(case.model, case.batches[0], case.likelihood, reductions={"block": DenseBlock()})
     sizes = {"0": 6 * 16 + 16, "2": 16 * 10 + 10}
 
     assert p.method == "estimate"
-    assert p.reductions == ("dense",)
+    assert p.reductions == ("block",)
     assert p.form is None
     assert p.mc_samples is None and p.fisher == "exact"
     assert p.memory == sum(s * s for s in sizes.values()) * 8
 
     text = str(p)
 
-    assert text.startswith("hk.plan: estimate (dense)")
+    assert text.startswith("hk.plan: estimate (block)")
 
     with pytest.raises(ValueError, match="method"):
         hk.plan(
@@ -500,7 +500,7 @@ def test_plan_reports_for_reductions():
             case.batches[0],
             case.likelihood,
             method="kfac",
-            reductions={"dense": DenseBlock()},
+            reductions={"block": DenseBlock()},
         )
 
 
@@ -525,7 +525,7 @@ def test_estimate_records_nothing_on_the_model():
     before = {k: v.clone() for k, v in case.model.state_dict().items()}
     hooks = [len(m._forward_hooks) for m in case.model.modules()]
 
-    hk.estimate(case.model, case.batches, case.likelihood, {"dense": DenseBlock()})
+    hk.estimate(case.model, case.batches, case.likelihood, {"block": DenseBlock()})
 
     assert all(torch.equal(before[k], v) for k, v in case.model.state_dict().items())
     assert hooks == [len(m._forward_hooks) for m in case.model.modules()]

@@ -254,24 +254,13 @@ def why_not(
 ) -> str | None:
     """Why the default leaves module `path` out, or `None` when it takes it."""
 
-    own = dict(sub.named_parameters(recurse=False))
+    reason = static_reason(path, sub, rules, names_of)
+
+    if reason is not None:
+        return reason
+
     rule = _rule_for(sub, rules)
-
-    if rule is None:
-        return f"no rule for {type(sub).__name__}"
-
-    if "weight" not in own or set(own) - {"weight", "bias"}:
-        return f"a layer needs a weight and at most a bias; {path or 'the model'} has {sorted(own)}"
-
-    if not all(p.requires_grad for p in own.values()):
-        return "frozen"
-
-    for p in own.values():
-        others = [n for n in names_of[id(p)] if n.rpartition(".")[0] != path]
-
-        if others:
-            return f"tied: {sorted(names_of[id(p)])}"
-
+    assert rule is not None  # static_reason() refused a module without one
     count = run.counts.get(id(sub), 0)
 
     if count != 1:
@@ -305,6 +294,59 @@ def why_not(
         )
 
     return None
+
+
+def static_reason(
+    path: str,
+    sub: nn.Module,
+    rules: Mapping[type[nn.Module], LayerRule],
+    names_of: Mapping[int, list[str]],
+) -> str | None:
+    """Why the default leaves module `path` out, from the model alone, or `None`.
+
+    These reasons need no forward pass: no rule, other parameters than a weight and a bias,
+    a frozen parameter, a tied one.
+    """
+
+    own = dict(sub.named_parameters(recurse=False))
+
+    if _rule_for(sub, rules) is None:
+        return f"no rule for {type(sub).__name__}"
+
+    if "weight" not in own or set(own) - {"weight", "bias"}:
+        return f"a layer needs a weight and at most a bias; {path or 'the model'} has {sorted(own)}"
+
+    if not all(p.requires_grad for p in own.values()):
+        return "frozen"
+
+    for p in own.values():
+        others = [n for n in names_of[id(p)] if n.rpartition(".")[0] != path]
+
+        if others:
+            return f"tied: {sorted(names_of[id(p)])}"
+
+    return None
+
+
+def candidates(
+    model: nn.Module, rules: Mapping[type[nn.Module], LayerRule]
+) -> dict[str, nn.Module]:
+    """The modules the default can take, by path, judged without a forward pass.
+
+    A superset of the default's layers: the probe can still leave one out (it ran other
+    than once, the output doesn't depend on it, its rule refuses its input).
+    """
+
+    names_of: dict[int, list[str]] = {}
+
+    for pname, param in model.named_parameters(remove_duplicate=False):
+        names_of.setdefault(id(param), []).append(pname)
+
+    return {
+        path: sub
+        for path, sub in model.named_modules(remove_duplicate=False)
+        if static_reason(path, sub, rules, names_of) is None
+    }
 
 
 def _has_rule_and_weight(module: nn.Module, rules: Mapping[type[nn.Module], LayerRule]) -> bool:

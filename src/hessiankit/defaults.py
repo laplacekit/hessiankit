@@ -50,7 +50,7 @@ from hessiankit._form import (
     given_forms,
     ratio,
 )
-from hessiankit._layers import Call, check_names, choose, probe
+from hessiankit._layers import Call, candidates, check_names, choose, probe
 from hessiankit.compute import Masks, _check_reductions, _run
 from hessiankit.errors import CaptureError, ConfigurationError, FactorError
 from hessiankit.factors import Fisher, Grouping, OutputFactors
@@ -58,9 +58,9 @@ from hessiankit.likelihoods import Likelihood
 from hessiankit.reductions import KFACType, Layer, Reduction
 from hessiankit.rules import LayerRule, _rule_for
 
-Method = Literal["kfac", "ekfac", "diagonal", "estimate"]
+Method = Literal["kfac", "ekfac", "diagonal", "dense", "estimate"]
 """What the front door computes: KFAC factors, EKFAC (two passes), the exact GGN diagonal,
-or the reductions given to `hk.estimate`."""
+a dense GGN block per layer, or the reductions given to `hk.estimate`."""
 
 KFAC_METHODS = ("kfac", "ekfac")
 """The methods that compute KFAC factors, with its form rule: EKFAC's first pass is KFAC."""
@@ -69,19 +69,27 @@ EXACT_MAX_PASSES = 64
 """Exact factors when they take at most this many backward passes per batch, else MC."""
 
 MC_SAMPLES: Mapping[str, int] = MappingProxyType(
-    {"kfac": 4, "ekfac": 32, "diagonal": 32, "estimate": 32}
+    {"kfac": 4, "ekfac": 32, "diagonal": 32, "dense": 32, "estimate": 32}
 )
 """Monte Carlo samples per example by method, unless `mc_samples` is given.
 
 `hk.estimate` takes the diagonal's count: it can't know what a reduction needs, and a
 per-parameter quantity needs the most. `hk.ekfac` takes it too, for both passes: its scale
-is a per-parameter quantity, the diagonal in another basis.
+is a per-parameter quantity, the diagonal in another basis. `hk.dense` takes it as well,
+so its diagonal is `hk.diagonal`'s with the same draws.
 
 Measured against the exact factors on small stand-ins (a conv denoiser, a segmentation
 net), over 5 seeds: KFAC's diagonal correlates 0.99 with the exact one at 4 samples, and
 0.93 to 0.95 at 1 (0.85 on a bad seed). The diagonal correlates at least 0.95 at 32
 samples on these and a small causal LM (without its output layer), against 0.79 to 0.95
 at 8.
+"""
+
+DENSE_MAX_ENTRIES = 2**27
+"""`hk.dense` refuses blocks of more than this many entries in all: 1 GiB in float64.
+
+A layer's block holds `P^2` entries, `P` its parameter count. `hk.estimate` with
+`hk.Dense()` has no such limit.
 """
 
 FisherOption = Literal["auto", "exact", "mc", "empirical"]
@@ -168,13 +176,15 @@ class LayerInfo:
 
 @dataclass(frozen=True)
 class Plan:
-    """What `hk.kfac`, `hk.ekfac`, `hk.diagonal` or `hk.estimate` would compute on a batch, and why.
+    """What a front-door call would compute on a batch, and why.
 
+    The calls are `hk.kfac`, `hk.ekfac`, `hk.diagonal`, `hk.dense` and `hk.estimate`.
     `str(plan)` gives a short table.
 
     Attributes:
-        method: `"kfac"`, `"ekfac"` (KFAC's choices, for two passes), `"diagonal"`, or
-            `"estimate"` for the reductions of `hk.estimate` (`plan(reductions=...)`).
+        method: `"kfac"`, `"ekfac"` (KFAC's choices, for two passes), `"diagonal"`,
+            `"dense"`, or `"estimate"` for the reductions of `hk.estimate`
+            (`plan(reductions=...)`).
         layers: The layers, by path, in the model's order.
         uncovered: Trainable parameters no layer covers, by name, each with the reason.
         output_shape: The output's shape on the batch.
@@ -307,6 +317,14 @@ class Plan:
                 "the same Fisher, samples and draws"
             )
 
+        entries = sum(i.num_parameters**2 for i in self.layers.values())
+
+        if self.method == "dense":
+            lines.append(
+                f"dense: {entries:,} entries in all, at most DENSE_MAX_ENTRIES = "
+                f"{DENSE_MAX_ENTRIES:,}"
+            )
+
         dtype = str(self.dtype).removeprefix("torch.")
         size = f"unknown ({self.memory_note or META_REASON})"
 
@@ -319,6 +337,12 @@ class Plan:
             lines.append(
                 "note: the model is in training mode, so batch statistics couple the examples "
                 "and dropout is random; call model.eval() first"
+            )
+
+        if self.method == "dense" and entries > DENSE_MAX_ENTRIES:
+            lines.append(
+                "note: the blocks have more than DENSE_MAX_ENTRIES entries, which hk.dense "
+                "refuses; pass layers= with fewer layers, or hk.estimate with hk.Dense()"
             )
 
         if self.signed:
@@ -635,6 +659,8 @@ def make_plan(
         memory = sum(sizes) * dtype.itemsize
     elif method == "diagonal":
         memory = sum(i.num_parameters for i in infos.values()) * dtype.itemsize
+    elif method == "dense":
+        memory = sum(i.num_parameters**2 for i in infos.values()) * dtype.itemsize
     elif reductions is not None:
         memory, memory_note = _memory(reductions, specs.values())
 
@@ -658,6 +684,49 @@ def make_plan(
         reductions=tuple(reductions or ()),
         grouping=grouping,
         signed=signed,
+    )
+
+
+def check_dense_size(
+    model: nn.Module,
+    layers: Sequence[str] | None,
+    rules: Mapping[type[nn.Module], LayerRule],
+    dtype: torch.dtype,
+) -> None:
+    """Refuse dense blocks of more than `DENSE_MAX_ENTRIES` entries, before any forward pass.
+
+    The sizes come from the parameters alone. With `layers=None` they are those of every
+    module the default can take without a forward pass (`candidates`), a superset of the
+    default's layers. A given path that names no module is left to the front door.
+
+    Raises:
+        ConfigurationError: The blocks need more than `DENSE_MAX_ENTRIES` entries in all.
+    """
+
+    modules = dict(model.named_modules(remove_duplicate=False))
+    chosen = candidates(model, rules) if layers is None else {}
+
+    if layers is not None:
+        chosen = {name: modules[name] for name in layers if name in modules}
+
+    sizes: dict[str, int] = {}
+
+    for name, module in chosen.items():
+        own = dict(module.named_parameters(recurse=False))
+        sizes[name] = sum(own[p].numel() for p in ("weight", "bias") if p in own)
+
+    entries = sum(p**2 for p in sizes.values())
+
+    if entries <= DENSE_MAX_ENTRIES:
+        return
+
+    which = "the default's layers" if layers is None else "the given layers"
+    raise ConfigurationError(
+        f"hk.dense would hold {entries:,} entries ({_bytes(entries * dtype.itemsize)} in "
+        f"{str(dtype).removeprefix('torch.')}), more than DENSE_MAX_ENTRIES = "
+        f"{DENSE_MAX_ENTRIES:,}. Each layer's block is P x P; P for {which}: {sizes}. Pass "
+        f"layers= with fewer or smaller layers (the last layer, say), or call hk.estimate "
+        f'with {{"dense": hk.Dense()}} to go past the limit'
     )
 
 

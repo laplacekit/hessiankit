@@ -169,18 +169,47 @@ class LayerEKFAC:
 
 
 @dataclass(frozen=True)
+class LayerDense:
+    """The dense GGN block of one layer, summed over a batch: exact with exact factors.
+
+    `matrix` is `B = sum_n w_n sum_e s_ne g_ne g_ne^T`, `g_ne` the per-example gradient
+    matrix of output factor `e` (see `Capture`), `[D_out, D_in (+1)]`, flattened row by row:
+    each row's weights, then its bias entry. `hessiankit.testing.matrix_order` maps the
+    parameters' flat order (`LayerDiagonal.flat()`) to this one. A grouped convolution gets
+    one block with the entries between its groups, which KFAC drops. With negative signs
+    (the Hessian of a loss that isn't convex) the block can be indefinite. The per-example
+    average is `matrix / W` with `W` the `total_weight`.
+
+    Attributes:
+        matrix: `[P, P]`, `P = D_out * (D_in (+1))`, the layer's parameter count. A sum,
+            never divided.
+        total_weight: `W`, the summed weight of the examples that counted.
+    """
+
+    matrix: Tensor
+    total_weight: Tensor
+
+    def __add__(self, other: "LayerDense") -> "LayerDense":
+        _same("matrix", self.matrix, other.matrix)
+
+        return LayerDense(self.matrix + other.matrix, self.total_weight + other.total_weight)
+
+
+@dataclass(frozen=True)
 class Result:
     """What `compute` and the front door return: per layer, the states of the reductions.
 
-    `+` adds two results layer by layer: the diagonal, the KFAC factors and EKFAC with
-    their own `+`, the states in `extra` with their reduction's `merge`. A layer or
-    reduction in only one of them is kept as is, so `Result()` is the identity.
+    `+` adds two results layer by layer: the diagonal, the KFAC factors, EKFAC and the
+    dense blocks with their own `+`, the states in `extra` with their reduction's `merge`.
+    A layer or reduction in only one of them is kept as is, so `Result()` is the identity.
 
     Attributes:
         diagonal: `LayerDiagonal` by layer path.
         kron: `LayerKron` by layer path.
         ekfac: `LayerEKFAC` by layer path (`hk.ekfac`, or `hk.EKFAC` under the name
             `"ekfac"`).
+        dense: `LayerDense` by layer path (`hk.dense`, or `hk.Dense` under the name
+            `"dense"`).
         uncovered: Trainable parameters no layer covers, by name, each with the reason.
             `compute` leaves it empty; `+` takes the union.
         extra: The states of the other reductions, by reduction name, then by layer path
@@ -200,14 +229,15 @@ class Result:
     `+` keeps `fisher` and `mc_samples` when both sides agree, and raises `FactorError`
     when they differ: the sum of an exact and a Monte Carlo result, say, is neither. A
     `compute` result records no Fisher, so adding it to a front-door result raises too;
-    only an empty result (`Result()`, no diagonal, KFAC, EKFAC or other states) takes the other
-    side's. `form` is kept when equal or when one side has none (a diagonal), and `+`
+    only an empty result (`Result()`, no diagonal, KFAC, EKFAC, dense or other states) takes
+    the other side's. `form` is kept when equal or when one side has none (a diagonal), and `+`
     raises when the two forms differ.
     """
 
     diagonal: Mapping[str, LayerDiagonal] = field(default_factory=dict)
     kron: Mapping[str, LayerKron] = field(default_factory=dict)
     ekfac: Mapping[str, LayerEKFAC] = field(default_factory=dict)
+    dense: Mapping[str, LayerDense] = field(default_factory=dict)
     uncovered: Mapping[str, str] = field(default_factory=dict)
     extra: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
     reductions: Mapping[str, "Reduction[Any]"] = field(default_factory=dict)
@@ -259,6 +289,7 @@ class Result:
             diagonal=_merge(self.diagonal, other.diagonal),
             kron=_merge(self.kron, other.kron),
             ekfac=_merge(self.ekfac, other.ekfac),
+            dense=_merge(self.dense, other.dense),
             uncovered=uncovered,
             extra=extra,
             reductions=reductions,
@@ -291,7 +322,7 @@ class Result:
         return out
 
 
-T = TypeVar("T", LayerDiagonal, LayerKron, LayerEKFAC)
+T = TypeVar("T", LayerDiagonal, LayerKron, LayerEKFAC, LayerDense)
 
 
 def _merge(left: Mapping[str, T], right: Mapping[str, T]) -> dict[str, T]:
@@ -315,7 +346,7 @@ def _merge(left: Mapping[str, T], right: Mapping[str, T]) -> dict[str, T]:
 def _empty(r: Result) -> bool:
     """Whether `r` holds no states: `Result()`, the zero of `+`."""
 
-    return not (r.diagonal or r.kron or r.ekfac or r.extra)
+    return not (r.diagonal or r.kron or r.ekfac or r.dense or r.extra)
 
 
 def _fisher(a: Result, b: Result) -> tuple[Fisher | None, int | None]:

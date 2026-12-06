@@ -428,3 +428,33 @@ def ekfac_sum(
             out = out + torch.einsum("n,ngpq->gpq", ws[i : i + chunk], p**2)
 
     return out if stacked else out[0]
+
+
+def dense_sum(d: Tensor, x: Tensor, ws: Tensor, chunk_bytes: int = 2**28) -> Tensor:
+    """`sum_n ws_n g_n g_n^T` for one output factor, `g_n` the flattened gradient matrix.
+
+    Args:
+        d: Output gradients `[N, T, D_out]`, zero at deleted positions.
+        x: Inputs `[N, T, G, K]`, the bias column included.
+        ws: Weight times sign per example, `[N]`.
+        chunk_bytes: Upper bound on the bytes of per-example gradients held at once. At
+            least one example is always taken.
+
+    Returns:
+        `[P, P]`, `P = D_out * K`, in the order of the gradient matrices `[D_out, K]`: group
+        `g`'s rows from its own inputs `x[:, :, g]`, so the entries between groups are kept.
+    """
+
+    n, _, d_out = d.shape
+    groups, k = x.shape[2], x.shape[3]
+    size = d_out * k
+    dg = d.unflatten(-1, (groups, -1))  # [N, T, G, D_out / G]
+    chunk = max(1, chunk_bytes // (size * d.element_size()))
+    out = d.new_zeros(size, size)
+
+    for i in range(0, n, chunk):
+        grad = torch.einsum("ntgo,ntgi->ngoi", dg[i : i + chunk], x[i : i + chunk])
+        flat = grad.reshape(grad.shape[0], size)
+        out = out + (flat * ws[i : i + chunk, None]).T @ flat
+
+    return out

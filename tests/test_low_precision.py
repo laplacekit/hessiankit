@@ -173,6 +173,9 @@ def tensors(result: hk.Result) -> dict[str, Tensor]:
     for name, e in result.ekfac.items():
         out[f"ekfac {name} scale"] = e.scale
 
+    for name, b in result.dense.items():
+        out[f"dense {name}"] = b.matrix
+
     return out
 
 
@@ -199,7 +202,7 @@ def run(method: str, case: Case, **options) -> hk.Result:
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=str)
 @pytest.mark.parametrize("low", LOW, ids=str)
 @pytest.mark.parametrize("name", list(CASES))
-@pytest.mark.parametrize("method", ["diagonal", "kfac"])
+@pytest.mark.parametrize("method", ["diagonal", "kfac", "dense"])
 def test_matches_float64_with_the_same_weights(method, name, low, dtype):
     lowered, reference = pair(name, low)
 
