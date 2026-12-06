@@ -159,8 +159,9 @@ def compute(
             `Result.ekfac`; any other name's states go to `Result.extra[name]`.
 
     Returns:
-        A `Result` with a `LayerDiagonal` (if `diagonal`) and a `LayerKron` (if `kfac`) for
-        each requested layer, and the states of the other reductions in `extra`.
+        A `Result` with a `LayerDiagonal` (if `diagonal`), a `LayerKron` (if `kfac`) and a
+        `LayerEKFAC` (for an `hk.EKFAC` named `"ekfac"`) for each requested layer, and the
+        states of the other reductions in `extra`.
 
     Raises:
         UnsupportedLayerError: A path names no module, a layer has no rule, or its rule

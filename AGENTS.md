@@ -48,8 +48,9 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   call must return one tensor, batch first), and padded batches take
   `position_mask=lambda x: x["attention_mask"]`, which deletes the padded
   positions. For a causal LM, shift the labels (label `t` is token `t + 1`;
-  Hugging Face collators give them unshifted), not the logits, so the output keeps one position per token and the `-100`
-  labels leave the prompt out of each layer's `A`. Void labels never zero a
+  Hugging Face collators give them unshifted), not the logits, so the output
+  keeps one position per token and the `-100` labels leave the prompt out of
+  each layer's `A`. Void labels never zero a
   hidden layer's output gradients: a prompt token feeds the answer through
   attention, so `G` and the diagonal keep its terms.
 - **KFAC form.** With several output positions per example (tokens,
@@ -62,8 +63,8 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   gradients sum to zero over the positions. `result.kron[name]` records
   `form` and `coherence`. Between `r` = 2 and 8 the better form is unclear;
   `hk.plan` marks those layers with `*` and prints the `form={path: form}`
-  mapping that flips only them. `A` counts only the positions with a nonzero output
-  gradient, so a last-token head gets its last token's `A`.
+  mapping that flips only them. `A` counts only the positions with a nonzero
+  output gradient, so a last-token head gets its last token's `A`.
 - **Overrides:** `layers=`, `fisher=` (`"exact"`, `"mc"`, `"empirical"`),
   `mc_samples=`, `form=` (`"expand"` or `"reduce"` for every layer, or a
   mapping by layer path whose unlisted layers keep `"auto"`'s choice; a given
@@ -123,8 +124,8 @@ There is no registry and no entry point.
   one output factor, one batch) and `merge(a, b)`. States are per-batch sums
   that form a monoid; `Result.__add__` merges them. `"diagonal"`, `"kron"`
   and `"ekfac"` are kept for `hk.Diagonal`, `hk.KFAC` and `hk.EKFAC`; other
-  names land in `Result.extra`. A multi-pass method takes the previous result as a field,
-  and the caller loops. Test it with
+  names land in `Result.extra`. A multi-pass method takes the previous result
+  as a field, and the caller loops. Test it with
   `hessiankit.testing.check_reduction(r, model, batch, likelihood,
   reference=...)`: identity, monoid over two halves, associativity over three
   parts, a weight `k` equal to `k` copies, float32 against float64, the same
@@ -136,8 +137,8 @@ There is no registry and no entry point.
   reference. States are values (no in-place updates); `init` runs on the
   `meta` device in `hk.plan` and `hk.estimate`; fields from an earlier pass
   are cast to `layer.dtype` and `layer.device`. The built-ins are written
-  against the same protocol, so new behaviour of the diagonal or KFAC goes into their
-  reduction, not into the engine.
+  against the same protocol, so new behaviour of the diagonal or KFAC goes into
+  their reduction, not into the engine.
 
 ## Where things are
 
@@ -145,19 +146,19 @@ There is no registry and no entry point.
   author's private planning directory. Read the design and the current plan
   before changing behaviour. Never put design notes, plans or local paths in
   the repo.
-- `src/hessiankit/`: `errors.py` (exception and warning types), `factors.py` (output
-  factors), `rules.py` (layer rules and `DEFAULT_RULES`), `results.py`
+- `src/hessiankit/`: `errors.py` (exception and warning types), `factors.py`
+  (output factors), `rules.py` (layer rules and `DEFAULT_RULES`), `results.py`
   (result types), `likelihoods.py` (likelihood objects), `reductions.py` (the
   `Reduction` protocol, `Capture`, `Layer`, `Requirements`, and the built-in
-  `Diagonal`, `KFAC` and `EKFAC`), `compute.py` (`compute`, one batch by hand, and the
-  engine that feeds the reductions), `defaults.py` (the default rule and
-  `Plan`), `front.py` (`kfac`, `ekfac`, `diagonal`, `estimate`, `plan`, the
-  front door), `testing.py` (`check_reduction`, `dense_ggn`, `matrix_order`).
-  Modules with a leading `_` hold internals: `_capture.py` (forward with hooks, backward per factor),
-  `_reduce.py` (the diagonal's, KFAC's and EKFAC's math, masks and weights),
-  `_layers.py` (the front door's default layers), `_form.py` (KFAC's form
-  under `form="auto"`). `__init__.py` holds the docstring, the re-exports and
-  `__all__`.
+  `Diagonal`, `KFAC` and `EKFAC`), `compute.py` (`compute`, one batch by hand,
+  and the engine that feeds the reductions), `defaults.py` (the default rule
+  and `Plan`), `front.py` (`kfac`, `ekfac`, `diagonal`, `estimate`, `plan`,
+  the front door), `testing.py` (`check_reduction`, `dense_ggn`,
+  `matrix_order`). Modules with a leading `_` hold internals: `_capture.py`
+  (forward with hooks, backward per factor), `_reduce.py` (the diagonal's,
+  KFAC's and EKFAC's math, masks and weights), `_layers.py` (the front door's
+  default layers), `_form.py` (KFAC's form under `form="auto"`).
+  `__init__.py` holds the docstring, the re-exports and `__all__`.
 - `tests/`: one file per topic. `tests/reference.py` builds dense references
   with `torch.func`, independent of the package. `tests/use_cases.py` holds
   pure-torch stand-ins for the use cases (classifiers, LoRA, encoder, LM,

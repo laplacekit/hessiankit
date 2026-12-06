@@ -18,8 +18,9 @@ gradients on the first batch, never at what the model is for:
   positions cancel (a pair `r(a) - r(b)`, attention keys, whose gradients sum to zero over
   the positions). `A` counts only the positions where a
   layer's output gradient is nonzero, so a last-token head gets its last token's `A`.
-  A given form applies to every layer; a given `"reduce"` warns for a layer whose `r` is
-  below `REDUCE_CANCEL_RATIO`.
+  A given `"expand"` or `"reduce"` applies to every layer, and a mapping by layer path to
+  the layers it lists; a given `"reduce"` warns for a layer whose `r` is below
+  `REDUCE_CANCEL_RATIO`.
 - Layers: every module whose type has a rule, whose own parameters all require grad, which
   ran exactly once in a forward on the first batch, which the output depends on, and none
   of whose parameters is shared with another module. Every other trainable parameter is
@@ -85,7 +86,7 @@ FisherOption = Literal["auto", "exact", "mc", "empirical"]
 """The front door's `fisher`: `"auto"` picks exact or MC by the passes it takes."""
 
 FormOption = Literal["auto", "expand", "reduce"]
-"""The front door's `form`: `"auto"` picks expand or reduce per layer by its coherence."""
+"""One KFAC form for every layer: `"auto"` picks expand or reduce per layer by its coherence."""
 
 
 def _close_call_line(close: Mapping[str, "LayerInfo"]) -> str:
@@ -165,7 +166,7 @@ class LayerInfo:
 
 @dataclass(frozen=True)
 class Plan:
-    """What `hk.kfac` or `hk.diagonal` would compute on a batch, and why, without computing.
+    """What `hk.kfac`, `hk.ekfac`, `hk.diagonal` or `hk.estimate` would compute on a batch, and why.
 
     `str(plan)` gives a short table.
 
@@ -299,6 +300,7 @@ class Plan:
                 "two passes over the batches: KFAC, then the scale in its eigenbases, with "
                 "the same Fisher, samples and draws"
             )
+
         dtype = str(self.dtype).removeprefix("torch.")
         size = f"unknown ({self.memory_note or META_REASON})"
 

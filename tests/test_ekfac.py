@@ -524,6 +524,24 @@ def test_iterator_batches_raise_before_any_forward():
     assert calls == []
 
 
+def test_a_reiterable_is_iterated_once_per_pass():
+    case = mlp()
+
+    class Counting:
+        def __init__(self, batches):
+            self.batches = batches
+            self.calls = 0
+
+        def __iter__(self):
+            self.calls += 1
+            return iter(self.batches)
+
+    batches = Counting(case.batches)
+    hk.ekfac(case.model, batches, case.likelihood)
+
+    assert batches.calls == 2
+
+
 def test_ekfac_takes_no_create_graph():
     case = mlp()
 
@@ -681,6 +699,52 @@ def test_create_graph_differentiates_the_scale_in_fixed_bases():
             fd.reshape(-1)[i] = (up - down) / (2 * eps)
 
         torch.testing.assert_close(g, fd, rtol=1e-6, atol=1e-7, msg=n)
+
+
+def test_from_kfac_bases_carry_no_graph_under_create_graph():
+    case = mlp()
+    x, _, w = case.batches[0]
+    params = {k: v.detach().clone().requires_grad_(True) for k, v in case.model.named_parameters()}
+
+    def run(p, reductions, create_graph):
+        return hk.compute(
+            case.model,
+            p,
+            x,
+            lambda f: hk.categorical(f, kind="exact"),
+            layers=["0", "2", "4"],
+            weights=w,
+            reductions=reductions,
+            create_graph=create_graph,
+        )
+
+    kron = run(params, {"kron": hk.KFAC()}, True).kron
+    assert kron["4"].g.requires_grad
+
+    reduction = hk.EKFAC.from_kfac(kron)
+
+    for name in kron:
+        assert not reduction.qa[name].requires_grad
+        assert not reduction.qg[name].requires_grad
+
+    # The bases, built from detached factors, as fixed tensors.
+    fixed = hk.EKFAC(
+        {n: torch.linalg.eigh(k.a.detach()).eigenvectors for n, k in kron.items()},
+        {n: torch.linalg.eigh(k.g.detach()).eigenvectors for n, k in kron.items()},
+    )
+
+    def grads(ekfac):
+        result = run(params, {"ekfac": ekfac}, True)
+        total = 0.0
+
+        for e in result.ekfac.values():
+            probe = torch.linspace(0.5, 1.5, e.scale.numel(), dtype=DT).reshape(e.scale.shape)
+            total = total + (e.scale * probe).sum()
+
+        return torch.autograd.grad(total, list(params.values()))
+
+    for got, want in zip(grads(reduction), grads(fixed), strict=True):
+        torch.testing.assert_close(got, want, rtol=1e-12, atol=1e-12)
 
 
 # Plan --------------------------------------------------------------------------------------

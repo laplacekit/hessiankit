@@ -7,7 +7,7 @@ for any reductions, and `ekfac` runs `kfac` and then `estimate` with `EKFAC`. `p
 states the choices without computing.
 """
 
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import replace
 from itertools import chain
 from typing import Any, Literal
@@ -162,6 +162,7 @@ def _front(
 
     if warn_training:
         _warn_if_training(model, stacklevel=4)
+
     it = iter(batches)
     first = next(it, None)
 
@@ -542,7 +543,7 @@ def ekfac(
         (torch.Size([9, 9]), torch.Size([3, 3]), torch.Size([3, 9]), 32.0)
     """
 
-    if iter(batches) is batches:
+    if isinstance(batches, Iterator):
         raise ConfigurationError(
             f"batches is an iterator ({type(batches).__name__}), which runs out after one "
             f"pass, and EKFAC takes two passes; pass a list or a DataLoader"

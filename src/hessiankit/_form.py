@@ -29,7 +29,7 @@ the exact one: a convolution before a global average pool, expand 0.06, reduce 0
 to 0.93, reduce 0 (their gradients sum to zero over the positions). Between these, on conv
 layers before pooling: at r = 2.1 expand keeps 0.79 and reduce 0.18; at r = 6.4 the two
 about tie; from r = 7.4 reduce wins (0.95 against expand's 0.23 at r = 7.4). The crossover
-lies somewhere in between, so `hk.plan` flags the layers whose `r` falls in `CLOSE_CALL`.
+lies somewhere in between, so `hk.plan` flags the layers with 2 <= r <= 8.
 With several output positions the form is expand whatever `r` is: each position has its own
 output, and reduce, which sums over them, keeps 0.20 of the trace of a SegFormer head's
 projection upsampled to the labels, against expand's 0.93.

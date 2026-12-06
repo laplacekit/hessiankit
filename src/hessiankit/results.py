@@ -193,8 +193,9 @@ class Result:
         mc_samples: The Monte Carlo samples per example when `fisher` is `"mc"`, else
             `None`.
         form: KFAC's form from `hk.kfac` or `hk.ekfac`: `"expand"` or `"reduce"` when every
-            layer has it, `"per layer"` when `form="auto"` picked different forms (each
-            `LayerKron.form` says which). `None` for the other calls and from `compute`.
+            layer has it, `"per layer"` when the layers have different forms, from
+            `form="auto"` or a mapping (each `LayerKron.form` says which). `None` for the
+            other calls and from `compute`.
 
     `+` keeps `fisher` and `mc_samples` when both sides agree, and raises `FactorError`
     when they differ: the sum of an exact and a Monte Carlo result, say, is neither. A

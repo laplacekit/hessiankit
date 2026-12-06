@@ -209,7 +209,7 @@ e, k = both.ekfac["2"], both.kron["2"]
 print(e.qa.shape, e.qg.shape, e.scale.shape)
 
 # %% [markdown]
-# `both.kron` is the first pass, what `hk.kfac` gives, and `both.ekfac` the second: the eigenbases `qa` and `qg`, and `scale`, the GGN's diagonal in them, laid out like `[W, b]` and summed over the batches like everything else.
+# `both.kron` is the first pass, what `hk.kfac` gives (with 32 samples when it goes Monte Carlo), and `both.ekfac` the second: the eigenbases `qa` and `qg`, and `scale`, the GGN's diagonal in them, laid out like `[W, b]` and summed over the batches like everything else.
 # A change of basis keeps the trace, so the scale sums to the trace of the GGN block, which the diagonal gives us.
 # KFAC's eigenvalues don't:
 
@@ -241,12 +241,12 @@ print(torch.allclose(variance.flatten(), torch.linalg.inv(dense).diagonal()))
 # With $g_{n,e} = \sum_t d_{n,t,e}\, x_{n,t}^\top$ the gradient matrix of example $n$ along output factor $e$,
 #
 # $$
-# s = \operatorname{diag}(Q^\top B Q) = \sum_n w_n \sum_e \big(Q_G^\top g_{n,e} Q_A\big)^{\odot 2} ,
+# \lambda^* = \operatorname{diag}(Q^\top B Q) = \sum_n w_n \sum_e \big(Q_G^\top g_{n,e} Q_A\big)^{\odot 2} ,
 # $$
 #
 # squared entry by entry.
-# EKFAC approximates $B / W$ by $Q \operatorname{diag}(s / W)\, Q^\top$.
+# EKFAC approximates $B / W$ by $Q \operatorname{diag}(\lambda^* / W)\, Q^\top$.
 # Of all matrices diagonal in $Q$, it is the closest to $B / W$ in Frobenius norm, and KFAC's $(G/W) \otimes (A/W) = Q (\Lambda_G \otimes \Lambda_A) Q^\top / W^2$ is one of them.
 # Its trace is $\operatorname{tr}(B) / W$, since $Q$ is orthogonal.
-# The posterior precision is $Q \operatorname{diag}(N s / W + \tau)\, Q^\top$, so its variances and samples are KFAC's with $N s / W$ for $N \lambda^G_i \lambda^A_j$.
+# The posterior precision is $Q \operatorname{diag}(N \lambda^* / W + \tau)\, Q^\top$, so its variances and samples are KFAC's with $N \lambda^*_{ij} / W$ for $N \lambda^G_i \lambda^A_j$.
 # :::

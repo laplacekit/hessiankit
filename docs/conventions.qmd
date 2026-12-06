@@ -147,19 +147,19 @@ EKFAC keeps KFAC's eigenbases, $A = Q_A \Lambda_A Q_A^\top$ and $G = Q_G \Lambda
 With $g_{n,e} = \sum_t d_{n,t,e}\, x_{n,t}^\top$ the gradient matrix `[D_out, D_in + 1]` of example $n$ along output factor $e$,
 
 $$
-s = \sum_n w_n \sum_e s_{n,e} \big(Q_G^\top g_{n,e} Q_A\big)^{\odot 2} = \operatorname{diag}(Q^\top B Q) ,
+\lambda^* = \sum_n w_n \sum_e s_{n,e} \big(Q_G^\top g_{n,e} Q_A\big)^{\odot 2} = \operatorname{diag}(Q^\top B Q) ,
 $$
 
 with $B$ the layer's GGN block summed over the data, in the order of the gradient matrices (`hessiankit.testing.matrix_order`).
-`LayerEKFAC.scale` is $s$, a sum, and the per-example average is approximated by $Q \operatorname{diag}(s / W)\, Q^\top$.
+`LayerEKFAC.scale` is $\lambda^*$, a sum, and the per-example average is approximated by $Q \operatorname{diag}(\lambda^* / W)\, Q^\top$.
 Its trace is exact.
 The scale is linear in the output Hessian, so `hk.EKFAC` takes negative signs, as the diagonal does.
 
-With separate groups, $Q_G$ and $Q_A$ are per group and $s$ is `[G, C_out / G, ...]`, each group's diagonal in its own basis, with the blocks between groups zero as in KFAC.
+With separate groups, $Q_G$ and $Q_A$ are per group and $\lambda^*$ is `[G, C_out / G, ...]`, each group's diagonal in its own basis, with the blocks between groups zero as in KFAC.
 With `conv_groups="average"`, the bases are one pair for the layer and $g_{n,e}$ is the full `[C_out, ...]` gradient matrix, group $i$'s rows from its own patches $x_{n,t,i}$, not the average.
 
 `hk.ekfac` runs `hk.kfac` and then `hk.estimate` with `hk.EKFAC.from_kfac`, on the same layers, with the same Fisher, the same Monte Carlo samples (`MC_SAMPLES["ekfac"]`, 32) and the same draws.
-The form changes the bases only: $s$ is the exact diagonal in whatever basis it is given.
+The form changes the bases only: $\lambda^*$ is the exact diagonal in whatever basis it is given.
 
 ## Masks and weights
 

@@ -46,9 +46,9 @@ That gives **hessiankit**'s design:
 ## What the others have
 
 **hessiankit** returns raw sums and stops there.
-Curvlinops has matrix-free GGN, Hessian and Fisher operators, EKFAC, inverses of KFAC with damping, and trace and diagonal estimators.
+Curvlinops has matrix-free GGN, Hessian and Fisher operators, inverses of KFAC with damping, and trace and diagonal estimators.
 ASDL and BackPACK have per-example gradients and other quantities that come out of the same backward pass.
-If we need those, they are the better tools; [Your own approximation](quickstart/extending.py) shows how EKFAC would sit on top of **hessiankit**.
+If we need those, they are the better tools; [Your own approximation](quickstart/extending.py) shows how other approximations, KFOC and unit-wise blocks, sit on top of **hessiankit**.
 
 ## How fast
 

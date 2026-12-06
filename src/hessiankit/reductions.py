@@ -477,12 +477,15 @@ class EKFAC:
     def from_kfac(cls, kron: Mapping[str, LayerKron]) -> "EKFAC":
         """The eigenbases of KFAC's factors, by `torch.linalg.eigh` (per group when stacked).
 
+        The factors are detached first, so the bases carry no graph, also when the factors
+        come from a `create_graph=True` call.
+
         Args:
             kron: `LayerKron` by layer path, as in `Result.kron`.
         """
 
-        qa = {name: torch.linalg.eigh(k.a).eigenvectors for name, k in kron.items()}
-        qg = {name: torch.linalg.eigh(k.g).eigenvectors for name, k in kron.items()}
+        qa = {name: torch.linalg.eigh(k.a.detach()).eigenvectors for name, k in kron.items()}
+        qg = {name: torch.linalg.eigh(k.g.detach()).eigenvectors for name, k in kron.items()}
 
         return cls(qa, qg)
 
