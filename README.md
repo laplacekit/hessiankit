@@ -66,7 +66,7 @@ Call `model.eval()` first: in training mode, batch norm couples the examples and
 - **Masks and per-example weights**, for padding and void labels.
 
 The [Conventions](https://hessiankit.laplacekit.org/conventions.html) page has the formulas and maps them to Curvlinops and BackPACK.
-[Why](https://hessiankit.laplacekit.org/why.html) explains the design.
+[What isn't covered or is refused](https://hessiankit.laplacekit.org/conventions.html#what-isnt-covered-or-is-refused) lists the limits, and [Why](https://hessiankit.laplacekit.org/why.html) explains the design.
 
 ## Extending
 

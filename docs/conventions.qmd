@@ -209,14 +209,17 @@ Over a data loader of several batches, with $N$ the size of the whole dataset, t
 
 BackPACK 1.7, as laplace-torch 0.5 uses it: `DiagGGNExact` and **hessiankit**'s diagonal are the same numbers.
 For linear layers, laplace-torch's Kronecker posterior is the same from BackPACK's factors and from **hessiankit**'s, to machine precision.
-For convolutions it isn't: BackPACK's KFAC/KFLR factors of a `Conv2d` follow another convention for the positions, and on a small conv net their traces differed from **hessiankit**'s by factors of 115 and 6 for the two weights and about 1.1 for the biases, while the linear head agreed to $10^{-6}$.
-**hessiankit**'s convolution factors are Curvlinops' (with `conv_groups="average"` for grouped ones).
-Switching a laplace-torch conv model from BackPACK's KFAC to **hessiankit**'s changes its posterior.
+For convolutions it isn't, since BackPACK mixes the two forms.
+Its `G` of a `Conv2d` is reduce's, the output gradients summed over the positions before the outer product, and its `A` is $\frac{1}{N} \sum_n \sum_t x_{n,t} x_{n,t}^\top$, the inputs summed, not averaged, over the positions.
+Without masks, that is $T / N$ times expand's `a`.
+So BackPACK's block of a conv layer is about $T$ times the coherence $r$ times **hessiankit**'s expand block, which explains the factors of 115 and 6 between the traces that a laplace-torch user measured on a small conv net.
+To reproduce BackPACK with **hessiankit**, take `g` from `hk.compute(..., kfac="reduce")` and $T$ times `a` from `kfac="expand"`, plus the factor 2 of `MSELoss` for regression.
+**hessiankit**'s convolution factors are Curvlinops' (with `conv_groups="average"` for grouped ones), so switching a laplace-torch conv model from BackPACK's KFAC to **hessiankit**'s changes its posterior.
 
 | **hessiankit** | Curvlinops 3.0.1 | BackPACK 1.7 |
 |---|---|---|
-| `a` | $N \times$ `_input_covariances[name]` | linear: the same posterior; conv: differs |
-| `g` | `_gradient_covariances[name]` | linear: the same posterior; conv: differs |
+| `a` | $N \times$ `_input_covariances[name]` | linear: $N \times$ `A`; conv: expand's `a` is $N / T \times$ `A` |
+| `g` | `_gradient_covariances[name]` | `G`, with reduce's `g` for a conv layer; half of `G` with `MSELoss` |
 | `diagonal` | | `DiagGGNExact` |
 | `categorical`, `bernoulli` | `CrossEntropyLoss`, `BCEWithLogitsLoss` | the same |
 | `gaussian(sigma=1)`, exact | `MSELoss`, with `g` half of Curvlinops' | `MSELoss`, the same factor 2 |
@@ -231,9 +234,33 @@ Curvlinops unfolds convolution inputs with zero padding whatever the padding mod
 
 ## Per-step use
 
-**hessiankit** is built for one approximation at the MAP estimate, but `hk.compute` works inside a training loop too, say for a KFAC optimizer.
-Three things help there:
+**hessiankit** is built for one approximation at the MAP estimate, but it works inside a training loop too, say for a KFAC optimizer.
+`hk.compute` is the better fit there, and three things help:
 
-- Pass one `torch.Generator` to every call. Without one, the front door seeds a new generator with 0 on each call, so every step draws the same Monte Carlo labels.
-- Call `hk.compute` with `check_reuse=False` after the first step on a fixed architecture. The check makes each call about 20% slower, and its answer doesn't change between steps.
-- Pass `dtype=torch.float32`. The float64 default makes the exact diagonal about 1.8 times slower on a float32 model.
+- Monte Carlo labels: create one `torch.Generator` and pass it on every step, to `hk.kfac(generator=...)` in the front door, or to the factor helpers (`hk.categorical(f, kind="mc", generator=...)`) under `hk.compute`. Without one, the front door seeds a new generator with 0 on each call, so every step draws the same labels.
+- The reuse check: `hk.compute(check_reuse=False)` skips it after the first step on a fixed architecture. It makes each call about 20% slower, and its answer doesn't change between steps. `hk.kfac` and `hk.diagonal` always run it.
+- Precision: `hk.compute` accumulates in the output's dtype unless given `dtype=`, while the front door accumulates in float64. On a float32 model, that makes the front door's exact diagonal about 1.8 times slower; pass `dtype=torch.float32` to it.
+
+## What isn't covered or is refused
+
+Left out of the front door's defaults and listed in `result.uncovered` with the reason:
+
+- Layers without a rule: everything but `nn.Linear` and `nn.Conv2d`, so `nn.Embedding`, norms, `nn.MultiheadAttention`, `nn.ConvTranspose2d` and GPT-2's `Conv1D`. Rules are looked up by exact type, so a subclass of `nn.Linear` needs a rule too. A `LayerRule` in `rules=` covers any of them ([Your own layers](quickstart/layers.py)).
+- Frozen layers, and a layer whose bias alone is frozen (the whole layer).
+- Tied weights, and layers that run more than once in the forward pass.
+- Layers the output doesn't depend on, such as an auxiliary head.
+
+Never reached, since there is no module to hook: functional calls such as `F.linear` inside attention.
+
+Refused with an error that says what to pass instead:
+
+- A layer named in `layers=` that has no rule (`UnsupportedLayerError`), runs twice or shares a parameter (`CaptureError`).
+- A model output that is not one tensor with the batch on dim 0 (`CaptureError`): pass `forward=` (`call=` in `compute`).
+- A parameter that is also used outside its layer's call (`FunctionalReuseError`): the layer's formulas would miss that use.
+- Negative signs in KFAC (`FactorError`): KFAC needs a GGN or a Fisher.
+- Targets out of range for the likelihood, also with the exact Fisher (`FactorError`): a void label such as 255 or -100 needs `ignore_index=`.
+- A Fisher the likelihood can't give, such as `fisher="mc"` with `hk.FromHessian`, or `"empirical"` without targets (`FactorError`).
+- Results computed with different choices, added with `+` (`FactorError`).
+- An option where it has no effect, such as `compute(a_positions=...)` or `conv_groups=` without `kfac=` (`ConfigurationError`).
+
+A model in training mode runs, with a `hk.HessiankitWarning` from `hk.kfac`, `hk.diagonal`, `hk.estimate` and `hk.compute`, and a note in `hk.plan`.
