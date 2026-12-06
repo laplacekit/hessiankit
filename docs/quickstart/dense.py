@@ -32,7 +32,7 @@ print(block.matrix.shape, block.total_weight)
 # %% [markdown]
 # The layer has $3 \times (16 + 1) = 51$ parameters, so the block is `[51, 51]`, a sum over the batches with the total weight of the examples, like every other result.
 # Its parameters come in the order of the gradient matrix `[D_out, D_in + 1]`, row by row: the weights of an output unit, then its bias.
-# That is the order of KFAC's `[W, b]`, so we compare the two directly.
+# That is the order of KFAC's `[W, b]`, so we can compare the two entry by entry.
 # The diagonal of the block is what `hk.diagonal` gives, and we can see how far KFAC's $G \otimes A$ is from the block:
 
 # %%
@@ -45,7 +45,8 @@ kfac = torch.kron(k.g, k.a) / k.total_weight
 print(torch.linalg.norm(kfac - block.matrix) / torch.linalg.norm(block.matrix))
 
 # %% [markdown]
-# With a prior $\mathcal{N}(0, \tau^{-1} I)$, the posterior precision of the layer is the block scaled to the data, plus $\tau$, and we invert it as it is:
+# With a prior $\mathcal{N}(0, \tau^{-1} I)$, the posterior precision of the layer is the block divided by its total weight, times the number of data points, plus $\tau$.
+# We invert it directly:
 
 # %%
 tau = 1.0
@@ -77,7 +78,7 @@ print(variance.shape)
 print(hk.plan(model, batches[0], likelihood, method="dense"))
 
 # %% [markdown]
-# Before any data, `hk.dense` refuses blocks of more than `hk.DENSE_MAX_ENTRIES` entries in all, $2^{27}$ (1 GiB in float64).
+# Before it reads any data, `hk.dense` raises an error when the blocks have more than `hk.DENSE_MAX_ENTRIES` entries in all, $2^{27}$ (1 GiB in float64).
 # With 2000 hidden units, the first layer alone has 14,000 parameters, and its block 196 million entries:
 
 # %%
@@ -91,4 +92,4 @@ except hk.ConfigurationError as error:
 # %% [markdown]
 # `layers=` picks the layers we can afford, the last one say, and the [Low-rank](low_rank.py) page keeps only the largest eigenvalues of each block.
 # Like the diagonal, `hk.dense` takes the signed factors of a loss that isn't convex ([Any loss](any_loss.py)), and gives an indefinite block.
-# For a grouped convolution, the block keeps the entries between the groups, which KFAC drops.
+# For a grouped convolution, the block keeps the entries between the groups, which KFAC sets to zero.

@@ -1,7 +1,8 @@
-"""The default rule of the front door, and `Plan`, which states every choice and why.
+"""The defaults of the one-call functions, and `Plan`, which records every choice and why.
 
-The rule looks at the likelihood, the output's shape and, for KFAC's form, the output
-gradients on the first batch, never at what the model is for:
+The defaults apply to `kfac`, `ekfac`, `diagonal`, `dense` and `estimate`. They depend on
+the likelihood, the output's shape and, for KFAC's form, the output gradients on the first
+batch, never on what the model is for:
 
 - Fisher: exact factors when they take at most `EXACT_MAX_PASSES` backward passes per
   batch, else Monte Carlo with `MC_SAMPLES[method]` samples. Exact factors are grouped
@@ -10,23 +11,25 @@ gradients on the first batch, never at what the model is for:
   threshold. `"empirical"` is used only when given.
 - KFAC form: `"expand"` on every layer when the output has several positions per example
   (tokens, pixels). With one, per layer, from the coherence `r` of its output gradients on
-  the first batch, `sum_n w_n sum_e ||sum_t d_nte||^2` over
+  the first batch, which measures how much they agree across the layer's positions:
+  `sum_n w_n sum_e ||sum_t d_nte||^2` over
   `sum_n w_n sum_e sum_t ||d_nte||^2` (the trace of reduce's `G` over expand's):
   `"reduce"` when `r > REDUCE_COHERENCE`, as when positions are pooled into the output (a
   pooled CNN, a head averaged over tokens), where expand would shrink `G` by up to `T`.
   Else `"expand"`: only one position reaches the output (a last-token head), or the
   positions cancel (a pair `r(a) - r(b)`, attention keys, whose gradients sum to zero over
-  the positions). `A` counts only the positions where a
-  layer's output gradient is nonzero, so a last-token head gets its last token's `A`.
+  the positions). `A` includes only the positions where a layer's output gradient is
+  nonzero, so a last-token head gets its last token's `A`.
   A given `"expand"` or `"reduce"` applies to every layer, and a mapping by layer path to
   the layers it lists; a given `"reduce"` warns for a layer whose `r` is below
   `REDUCE_CANCEL_RATIO`.
 - Layers: every module whose class, or a parent class, has a rule, whose own parameters all
   require grad, which ran exactly once in a forward on the first batch, which the output
-  depends on, and none of whose parameters is shared with another module. A module whose
-  rule came from a parent class must also pass the reuse check on that forward: a subclass
-  whose output isn't its parent's (a norm with a fused activation) is left out. Every other
-  trainable parameter is reported with the reason.
+  depends on, and none of whose parameters is shared with another module. For a module
+  whose rule came from a parent class, autograd's weight gradient on that forward must
+  match the one the rule builds from the layer's input and output gradient; a subclass
+  whose output isn't its parent's (a norm with a fused activation) fails this and is left
+  out. Every other trainable parameter is reported with the reason.
 """
 
 import math
@@ -59,7 +62,7 @@ from hessiankit.reductions import KFACType, Layer, Reduction
 from hessiankit.rules import LayerRule, _rule_for
 
 Method = Literal["kfac", "ekfac", "diagonal", "dense", "estimate"]
-"""What the front door computes: KFAC factors, EKFAC (two passes), the exact GGN diagonal,
+"""What to compute: KFAC factors, EKFAC (two passes), the exact GGN diagonal,
 a dense GGN block per layer, or the reductions given to `hk.estimate`."""
 
 KFAC_METHODS = ("kfac", "ekfac")
@@ -78,7 +81,7 @@ per-parameter quantity needs the most. `hk.ekfac` takes it too, for both passes:
 is a per-parameter quantity, the diagonal in another basis. `hk.dense` takes it as well,
 so its diagonal is `hk.diagonal`'s with the same draws.
 
-Measured against the exact factors on small stand-ins (a conv denoiser, a segmentation
+Measured against the exact factors on small test models (a conv denoiser, a segmentation
 net), over 5 seeds: KFAC's diagonal correlates 0.99 with the exact one at 4 samples, and
 0.93 to 0.95 at 1 (0.85 on a bad seed). The diagonal correlates at least 0.95 at 32
 samples on these and a small causal LM (without its output layer), against 0.79 to 0.95
@@ -93,14 +96,16 @@ A layer's block holds `P^2` entries, `P` its parameter count. `hk.estimate` with
 """
 
 FisherOption = Literal["auto", "exact", "mc", "empirical"]
-"""The front door's `fisher`: `"auto"` picks exact or MC by the passes it takes."""
+"""The `fisher` argument of `kfac` and the other one-call functions.
+
+`"auto"` picks exact or MC by the number of backward passes exact factors take."""
 
 FormOption = Literal["auto", "expand", "reduce"]
 """One KFAC form for every layer: `"auto"` picks expand or reduce per layer by its coherence."""
 
 
 def _close_call_line(close: Mapping[str, "LayerInfo"]) -> str:
-    """The plan's note on the layers marked as close calls.
+    """The plan's note on the layers where the better form is unclear.
 
     It gives the `form` mapping that flips each of them to the other form, one entry per
     line when one line would be long.
@@ -133,7 +138,7 @@ def _one_of(name: str, value: object, options: Any) -> None:
 
 @dataclass(frozen=True)
 class LayerInfo:
-    """One layer the front door computes for.
+    """One layer that `kfac`, `diagonal` or another one-call function computes for.
 
     Attributes:
         type: The module's type name, `"Linear"` say.
@@ -144,11 +149,11 @@ class LayerInfo:
             grouped convolution.
         g: The size of KFAC's output-gradient factor `G`; per group (`D_out / G`) when
             `groups > 1`.
-        mask: Which mask applies to its positions: `"position_mask"` (deletes them,
-            output gradients included), `"output"` (the likelihood's output mask, which
-            leaves void positions out of `A` and `T_n` but keeps their output gradients),
-            `"position_mask and output"` (both), `"examples with a kept output"` (all its
-            positions, of the examples with an unmasked output), or `"none"`.
+        mask: Which mask applies to its positions: `"position_mask"` (removes them, output
+            gradients included), `"output"` (the likelihood's output mask, which leaves
+            positions with void labels out of `A` and `T_n` but keeps their output
+            gradients), `"position_mask and output"` (both), `"examples with a kept output"`
+            (all its positions, of the examples with an unmasked output), or `"none"`.
         coherence: KFAC's `r`, estimated from one backward pass of a random combination of
             the first batch's output factors; `None` for the diagonal, for an output with
             several positions per example, or when the factors have negative signs (KFAC
@@ -176,9 +181,10 @@ class LayerInfo:
 
 @dataclass(frozen=True)
 class Plan:
-    """What a front-door call would compute on a batch, and why.
+    """What a one-call function would compute on a batch, and why.
 
-    The calls are `hk.kfac`, `hk.ekfac`, `hk.diagonal`, `hk.dense` and `hk.estimate`.
+    The one-call functions are `hk.kfac`, `hk.ekfac`, `hk.diagonal`, `hk.dense` and
+    `hk.estimate`.
     `str(plan)` gives a short table.
 
     Attributes:
@@ -206,9 +212,10 @@ class Plan:
         memory_note: Why `memory` is `None`: an `init` that needs data, which a meta
             tensor doesn't have, or the exception an `init` raised, with the reduction's
             name. `None` when `memory` is known.
-        dtype: The dtype the sums accumulate in.
-        training: Whether some module of the model is in training mode. The front door
-            runs the model as it is; `str(plan)` then adds a note to call `model.eval()`.
+        dtype: The dtype the results are summed in.
+        training: Whether some module of the model is in training mode. The one-call
+            functions run the model as it is; `str(plan)` then
+            adds a note to call `model.eval()`.
         reductions: The names of the reductions, for `"estimate"`; else empty.
         grouping: How exact factors of several positions are grouped: `"full"`, or
             `"columns"` when the reductions ask for it (`Requirements.grouping`).
@@ -387,16 +394,16 @@ def build_masks(
     targets: Tensor | None,
     position_mask: Tensor | None,
 ) -> tuple[dict[str, Tensor], Tensor | None, tuple[int, ...], dict[str, Tensor]]:
-    """`masks`, `output_mask` and `event_axes` for `compute`, and the masks that only count.
+    """`masks`, `output_mask` and `event_axes` for `compute`, and masks for counting only.
 
-    The position mask `[N, T]` deletes the masked positions of every layer with `T`
+    The position mask `[N, T]` removes the masked positions of every layer with `T`
     positions (padding is as if never there); when the output has `T` positions too, it
     masks the output as well, together with the likelihood's output mask. Void labels only
-    change the counts: a layer with the output's positions leaves its void positions out
-    of KFAC's `A` and `T_n`, and every layer leaves out the examples without an unmasked
-    output; output gradients stay, since a void position can feed the kept outputs. A layer
-    with neither the output's positions, nor one, counts all its positions of the examples
-    with an unmasked output.
+    change what is counted: a layer with the output's positions leaves the positions with
+    void labels out of KFAC's `A` and `T_n`, and every layer leaves out the examples without
+    an unmasked output. Output gradients stay, since a position with a void label can feed
+    the kept outputs. A layer with neither the output's positions, nor one, counts all its
+    positions of the examples with an unmasked output.
     """
 
     axes, shape, p = output_layout(f, likelihood)
@@ -475,8 +482,8 @@ def make_plan(
     """The plan for `model` on one batch; see the module docstring for the rule.
 
     `reductions` are those of `hk.estimate`, with `method="estimate"`. `coherence=False`
-    skips the backward pass that estimates KFAC's `r`: the front door measures it on the
-    first batch anyway.
+    skips the backward pass that estimates KFAC's `r`: `kfac` measures it on the first batch
+    anyway.
     """
 
     _one_of("method", method, Method)
@@ -638,7 +645,7 @@ def make_plan(
                 rules,
             )
 
-        # Only hk.plan looks: the front door's first batch raises on negative signs.
+        # Only hk.plan looks: kfac and ekfac raise on negative signs on the first batch.
         if p != 1 and coherence and kind == "exact":
             fac = likelihood.factors(f, targets, fisher="exact", grouping=grouping)
             signed = fac.signs is not None and bool((fac.signs < 0).any())
@@ -697,7 +704,8 @@ def check_dense_size(
 
     The sizes come from the parameters alone. With `layers=None` they are those of every
     module the default can take without a forward pass (`candidates`), a superset of the
-    default's layers. A given path that names no module is left to the front door.
+    default's layers. A given path that names no module is left to the later checks, which
+    raise.
 
     Raises:
         ConfigurationError: The blocks need more than `DENSE_MAX_ENTRIES` entries in all.
@@ -889,7 +897,7 @@ def _coherence(
     def factors(f: Tensor) -> OutputFactors:
         nonlocal negative
 
-        # On the batch's device, as the front door's own generator.
+        # On the batch's device, as the generator kfac makes.
         gen = torch.Generator(device=f.device).manual_seed(0)
         fac = likelihood.factors(f, targets, fisher=fisher, generator=gen, grouping="full")
         shape = fac.vectors.shape[:2]

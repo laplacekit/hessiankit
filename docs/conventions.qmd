@@ -3,7 +3,10 @@ title: Conventions
 ---
 
 The formulas behind `hk.compute`, in one place.
-Every result is a sum over the examples of a batch; the library never divides by $W$.
+`hk.compute` takes the output factors and masks it is given.
+The one-call functions `hk.diagonal`, `hk.kfac`, `hk.ekfac`, `hk.dense` and `hk.estimate` choose them, and the layers, from the first batch and then call it.
+`hk.plan` reports their choices.
+Every result is a sum over the examples of a batch; the library never divides by the total weight $W$.
 
 ## Notation
 
@@ -19,7 +22,7 @@ For a requested layer and example $n$ of a batch of $N$:
 | $w_n$ | The example weight, nonnegative. All ones without weights. |
 | $T_n$ | $\sum_t m_{n,t}$, the unmasked positions of example $n$. |
 
-An example with $T_n = 0$ is counted with $w_n = 0$.
+An example with $T_n = 0$ gets $w_n = 0$.
 The total weight of a layer is
 
 $$
@@ -32,7 +35,7 @@ The output Hessian $H_n$ is that of the negative log-likelihood, per example and
 So the Gaussian's $1 / \sigma^2$ is in every result already.
 A library that applies $1 / \sigma^2$ itself, as laplace-torch does, takes `sigma=1`.
 
-A reduction sees these for one layer and one output factor $e$ at a time, as a `hk.Capture`: $x_{n,t}$ is `x`, $d_{n,t,e}$ is `d`, $s_{n,e}$ is `sign`, $w_n$ is `weight` (already 0 when $T_n = 0$), $m_{n,t}$ is `count_mask` and $T_n$ is `positions`.
+A reduction, the object that turns these into a result, gets them for one layer and one output factor $e$ at a time in a `hk.Capture`: $x_{n,t}$ is `x`, $d_{n,t,e}$ is `d`, $s_{n,e}$ is `sign`, $w_n$ is `weight` (already 0 when $T_n = 0$), $m_{n,t}$ is `count_mask` and $T_n$ is `positions`.
 The diagonal and KFAC below are the built-in reductions, `hk.Diagonal` and `hk.KFAC`; [Your own approximation](quickstart/extending.py) writes another.
 
 ## Exact diagonal
@@ -45,11 +48,12 @@ $$
 
 squared entry by entry, the bias part being the last column.
 This is the diagonal of $\sum_n w_n J_n^\top H_n J_n$ when the factors are exact and `grouping="full"`, with $H_n$ the Hessian of the loss over the kept output positions.
-The diagonal of the per-example average GGN is $\operatorname{diag} / W$.
+The diagonal of the per-example average generalized Gauss-Newton matrix (GGN) is $\operatorname{diag} / W$.
 
 ## KFAC
 
 KFAC takes factors with positive signs only.
+It has two forms for layers with several positions per example ([Eschenhagen et al., 2023](https://arxiv.org/abs/2311.00636)): expand treats the positions as examples, and reduce sums them first.
 
 Expand:
 
@@ -74,34 +78,34 @@ $$
 for the weight and bias as one matrix `[D_out, D_in + 1]`, flattened row by row.
 With one position per example, expand and reduce agree.
 
-The bias is the input that is always 1, so the last row and column of $A$ belong to it, and `a[-1, -1]` is $\sum_n w_n$ over the examples that have a counted position: $W$.
+The bias is the input that is always 1, so the last row and column of $A$ belong to it, and `a[-1, -1]` is $\sum_n w_n$ over the examples that have an unmasked position: $W$.
 For the weight and the bias as separate blocks, as laplace-torch's `Kron` keeps them, take the weight's block as $(G / W) \otimes (A_{:-1,:-1} / W)$ and the bias's as $(G / W) \cdot A_{-1,-1} / W$, and drop the cross terms $A_{:-1,-1}$.
 
-### The front door's form
+### How `hk.kfac` picks the form {#kfac-form}
 
-When the output has several positions per example (tokens, pixels), `hk.kfac` takes expand on every layer.
-When it has one, `hk.kfac` picks the form per layer on the first batch, from the coherence of the layer's output gradients,
+When the output has several positions per example (tokens, pixels), `hk.kfac` uses expand on every layer.
+When it has one, `hk.kfac` picks the form per layer on the first batch, from the coherence $r$ of the layer's output gradients, which measures how far the gradients at an example's positions add up rather than cancel:
 
 $$
 r = \frac{\sum_n w_n \sum_e \big\| \sum_t m_{n,t}\, d_{n,t,e} \big\|^2}{\sum_n w_n \sum_e \sum_t m_{n,t}\, \| d_{n,t,e} \|^2} ,
 $$
 
 the trace of reduce's $G$ over expand's.
-It is $T$ when all $T$ positions push the output the same way, 1 when one position reaches it, and 0 when they cancel.
-The layer takes reduce when $r >$ `hk.REDUCE_COHERENCE` $= 4$, else expand, and `result.kron[name]` records `form` and `coherence`.
+It is $T$ when the output gradients are equal at all $T$ positions, 1 when only one position has a nonzero gradient, and 0 when they sum to zero.
+The layer gets reduce when $r >$ `hk.REDUCE_COHERENCE` $= 4$, else expand, and `result.kron[name]` records `form` and `coherence`.
 On conv layers before a pool, expand keeps 0.79 of the exact GGN block's trace at $r = 2.1$ and reduce 0.18; they about tie at $r = 6.4$, and from $r = 7.4$ reduce wins.
 The crossover lies somewhere in between, so for $2 \le r \le 8$ `hk.plan` marks the layer with `*` and prints a `form` mapping, such as `form={"features.3": "reduce"}`, that gives each marked layer the other form.
 Both forms are computed on the first batch, so the choice costs no extra backward pass; later batches compute the chosen one.
-`form="expand"` or `form="reduce"` applies one form to every layer, and a mapping by layer path applies to the layers it lists; the others keep the rule's choice.
-A given reduce warns for a layer with $r <$ `hk.REDUCE_CANCEL_RATIO` $= 0.1$.
+`form="expand"` or `form="reduce"` applies one form to every layer, and a mapping by layer path applies to the layers it lists; the others keep the form chosen from $r$.
+Passing reduce in `form=` gives a `HessiankitWarning` for a layer with $r <$ `hk.REDUCE_CANCEL_RATIO` $= 0.1$.
 
-The front door's $A$ and $T_n$ also leave out the positions where $d_{n,t,e} = 0$ for every $e$: a head that runs on every token, of which only the last is kept, gets the last token's $A$.
-An example with $d_{n,t,e} = 0$ at every position, such as one routed to another head or one whose ReLU units are all off, keeps all its positions in $A$, since it still counts in $W$.
+In `hk.kfac`, $A$ and $T_n$ also leave out the positions where $d_{n,t,e} = 0$ for every $e$: a head that runs on every token, of which only the last is kept, gets the last token's $A$.
+An example with $d_{n,t,e} = 0$ at every position, such as one routed to another head or one whose ReLU units are all off, keeps all its positions in $A$, since its weight is still in $W$.
 Leaving it out would shrink $A / W$ by the fraction of examples the gradients reach.
 `compute` does the same with `a_positions="support"`; its default, `"all"`, counts every unmasked position, as Curvlinops does.
 $G$, the diagonal and $W$ don't change.
 
-KFAC's trace $\operatorname{tr} G \operatorname{tr} A / W$ over the trace of the exact GGN block (dense `torch.func`), on the test stand-ins and the segmentation page's SegFormer:
+KFAC's trace $\operatorname{tr} G \operatorname{tr} A / W$ over the trace of the exact GGN block (dense `torch.func`), on small test models and the segmentation page's SegFormer:
 
 | Layer | $r$ | Expand | Reduce | Picked |
 |---|---|---|---|---|
@@ -109,14 +113,14 @@ KFAC's trace $\operatorname{tr} G \operatorname{tr} A / W$ over the trace of the
 | Head averaged over 16 tokens | 10 | 0.17 | 1.00 | reduce |
 | Attention keys (encoder) | 0 | 0.82 | 0 | expand |
 | Reward model's head on a pair $r(a) - r(b)$ | 0 | 1.56 | 0 | expand |
-| Last-token head, $A$ over the support | 1 | 1.01 | 1.01 | expand |
+| Last-token head, $A$ over the tokens with a nonzero gradient | 1 | 1.01 | 1.01 | expand |
 | SegFormer projection upsampled to the labels (1,024 output positions) | 2.4 | 0.93 | 0.20 | expand |
 
 Attention keys cancel because a softmax doesn't change when every key moves by the same vector, so their gradients sum to zero over the positions.
-On the last-token head, counting every token in $A$ instead of the support raises KFAC's relative error against the exact block from 0.07 to 0.30.
+On the last-token head, counting every token in $A$, instead of only the tokens with a nonzero output gradient, raises KFAC's relative error against the exact block from 0.07 to 0.30.
 
 With several output positions the form is expand whatever $r$ is, since reduce sums positions that each have an output of their own.
-In the [segmentation](use_cases/segmentation.py) SegFormer, the decode head's logits are upsampled to the labels, so neighbouring positions push the same output pixels and `linear_projections.1` has $r = 2.4$.
+In the [segmentation](use_cases/segmentation.py) SegFormer, the decode head's logits are upsampled to the labels, so neighbouring positions feed the same output pixels and `linear_projections.1` has $r = 2.4$.
 Reduce, which sums all of an image's positions, gives that layer 0.20 of the exact trace against expand's 0.93.
 
 ### Grouped convolutions
@@ -133,7 +137,7 @@ with the blocks between groups set to zero.
 The GGN's blocks between groups aren't zero in general, since the groups' outputs meet again in later layers and in the loss, so this drops them on top of KFAC's own approximation.
 Within a group, the block is what KFAC gives an ungrouped layer.
 `a` is `[G, C_in / G * kh * kw + 1, C_in / G * kh * kw + 1]` and `g` is `[G, C_out / G, C_out / G]`, the bias of each group's channels in its own `a[i]`.
-This is `hk.KFAC(conv_groups="separate")`, which the front door and `compute` use.
+This is `hk.KFAC(conv_groups="separate")`, the default of `hk.kfac` and `compute`.
 
 `conv_groups="average"` is Curvlinops 3.0.1's convention: $x_{n,t}$ is the patch averaged over the groups, so $A$ has `C_in / G * kh * kw` rows and columns (plus one for the bias), and $G$ is the full `[C_out, C_out]`.
 Averaging the patches is an approximation on top of KFAC's own.
@@ -144,7 +148,7 @@ With one group the two conventions are the same.
 ### Norm layers
 
 `nn.LayerNorm`, `nn.RMSNorm`, `nn.GroupNorm` and `nn.BatchNorm1d`, `2d` and `3d` end in an affine map per channel, $y_{n,t,c} = w_c \hat x_{n,t,c} + b_c$, with $\hat x$ the normalized input.
-Their rules treat each channel as a group of its own ($G = C$, `D_in = 1`), so the input of channel $c$ is $(\hat x_{n,t,c}, 1)$ and its output gradient is $d_{n,t,c}$.
+The rules for these layers treat each channel as a group of its own ($G = C$, `D_in = 1`), so the input of channel $c$ is $(\hat x_{n,t,c}, 1)$ and its output gradient is $d_{n,t,c}$.
 KFAC then has a $2 \times 2$ $A$ and a scalar $G$ per channel: `a` is `[C, 2, 2]` and `g` is `[C, 1, 1]`.
 Without a bias (`nn.RMSNorm`, `nn.LayerNorm(bias=False)`) the input is $\hat x_{n,t,c}$ alone and `a` is `[C, 1, 1]`.
 The diagonal is exact, as for every layer.
@@ -152,7 +156,7 @@ For LayerNorm and RMSNorm the channels are the entries of `normalized_shape`, ro
 
 The rules recompute $\hat x$ from the layer's input.
 BatchNorm normalizes with its running statistics, so it needs eval mode: in training mode it uses the statistics of the batch, which couple the examples, and its rule refuses it.
-A norm without affine parameters (`elementwise_affine=False`, `affine=False`) has nothing to compute and is not a layer.
+A norm without affine parameters (`elementwise_affine=False`, `affine=False`) has no parameters, so there is nothing to compute for it.
 
 ## EKFAC
 
@@ -192,8 +196,8 @@ A grouped convolution gets the full gradient matrix `[C_out, ...]`, so the block
 ## Low rank
 
 `hk.low_rank(blocks, k)` takes `result.ekfac` or `result.dense` and keeps the $k$ eigenpairs of largest $|\lambda|$ over all the given layers together, so a layer can get none.
-For layer $\ell$, $B_\ell \approx U_\ell \operatorname{diag}(\lambda_\ell)\, U_\ell^\top$, with `LayerLowRank.vectors` $U_\ell$, `[P, k_l]` with orthonormal columns in the gradient-matrix order, and `values` $\lambda_\ell$, sums never divided, signs kept.
-From EKFAC, $\lambda$ are the entries of `scale` and the vector of entry $(i, j)$ is $q^G_i \otimes q^A_j$ (zero outside its group for stacked bases); from dense blocks, $\lambda$ and $U$ come from `torch.linalg.eigh`, in at least float32.
+For layer $\ell$, $B_\ell \approx U_\ell \operatorname{diag}(\lambda_\ell)\, U_\ell^\top$, with `LayerLowRank.vectors` $U_\ell$, `[P, k_l]` with orthonormal columns in the gradient-matrix order, and `values` $\lambda_\ell$, sums not divided by $W$, with their signs.
+From EKFAC, $\lambda$ are the entries of `scale` and the vector of entry $(i, j)$ is $q^G_i \otimes q^A_j$ (zero outside its group when the bases are per group); from dense blocks, $\lambda$ and $U$ come from `torch.linalg.eigh`, in at least float32.
 With $\mu_\ell = N \lambda_\ell / W$, the posterior precision of a layer is $U_\ell \operatorname{diag}(\mu_\ell)\, U_\ell^\top + \tau I$, with inverse
 
 $$
@@ -205,45 +209,45 @@ $$
 Two rules, which the tests check:
 
 - A weight $k$ (an integer) gives the same sums as the example repeated $k$ times.
-- A masked position contributes nothing: not to $A$, $G$ or the diagonal, not to $T_n$, and not to $W$. An example with no unmasked position does not count.
+- A masked position contributes nothing: not to $A$, $G$ or the diagonal, not to $T_n$, and not to $W$. An example with no unmasked position gets weight 0.
 
 `masks[layer]` is the mask $m$ of that layer, `[N, T]`.
 `output_mask` is a boolean mask over the output's positions with one axis per output axis: the output's size on the batch and position axes, and 1 on every event axis (`[N, 1, H, W]` for logits `[N, C, H, W]`, `[N, T, 1]` for `[N, T, C]`, `[N, 1]` for `[N, C]`).
 Its positions are the axes after $N$ in row-major order, $P$ of them.
 Any other shape raises `FactorError`.
-When a position axis has size 1, as in `[N, C, 1]`, shapes can't tell it from the event axis: a mask `[N, C, 1]` passes the check and is read as if the class axis held positions.
+When a position axis has size 1, as in `[N, C, 1]`, the shape doesn't tell it apart from the event axis: a mask `[N, C, 1]` passes the check and is read as if the class axis held positions.
 So the mask must have size 1 on the event axis, `[N, 1, 1]` here.
 
-A position the output mask removes has no loss, so its output factors are zero.
+A position the output mask leaves out has no loss, so its output factors are zero.
 A hidden layer's activation at that position can still feed the kept outputs, through attention or through the next 3x3 convolution.
 Its output gradient $d_{n,t,e}$ is then part of $J_n^\top v_{n,e}$, and zeroing it would drop real terms of the GGN.
 So the output mask
 
 1. zeroes the output factors at masked positions;
-2. is the position mask of each layer with $T = P$ and no entry in `masks` in $A$, $T_n$ and $W$, taking the layer's positions to be the output's, in the same row-major order (true when the layer keeps the output's layout, such as a 1x1 convolution head or a token-wise linear layer), and leaves $d_{n,t,e}$ alone, so $m_{n,t} = 1$ in $G$ and the diagonal;
+2. is the position mask in $A$, $T_n$ and $W$ of each layer with $T = P$ and no entry in `masks`. This takes the layer's positions to be the output's, in the same row-major order, which holds when the layer keeps the output's layout, such as a 1x1 convolution head or a token-wise linear layer. It leaves $d_{n,t,e}$ alone, so $m_{n,t} = 1$ in $G$ and the diagonal;
 3. drops the examples with no unmasked position from $W$, for each layer with $T = 1$ and no entry in `masks`;
 4. raises `FactorError` for any other layer without an entry in `masks`.
 
 With exact factors grouped `"full"`, the diagonal is then the exact GGN diagonal of the loss over the kept positions, and $G$ is that loss's.
-An entry in `masks` always wins over rules 2 to 4, and it deletes positions: they leave $A$, $G$, the diagonal, $T_n$ and $W$, as padding should.
+An entry in `masks` takes precedence over rules 2 to 4 and removes its masked positions from $A$, $G$, the diagonal, $T_n$ and $W$, as padding should be.
 
-The front door (`hk.kfac`, `hk.diagonal`) builds `masks` itself, so it never hits rule 4.
-`position_mask=` deletes the masked positions of each layer with as many positions as the mask, and when the output has that many positions too, it masks the output as well.
-Void labels (`ignore_index`) go through the output mask, so they follow rules 1 to 3.
-For a layer that would fall to rule 4, such as a downsampled convolution in a segmentation net with void pixels, the front door's mask keeps all its positions of every example with an unmasked output.
-Its $A$ and $T_n$ then leave out the positions whose output gradients are zero, as described under [The front door's form](#the-front-doors-form), and so the positions that feed void pixels alone.
+The one-call functions build `masks` themselves, so rule 4 never applies to them.
+Their `position_mask=` removes the masked positions of each layer with as many positions as the mask, and when the output has that many positions too, it masks the output as well.
+Void labels, the labels the loss ignores (the likelihood's `ignore_index`, such as 255 in segmentation), go through the output mask, so they follow rules 1 to 3: their positions are left out of the count, and their output gradients stay.
+For a layer that rule 4 would refuse, such as a downsampled convolution in a segmentation net with void pixels, the one-call functions keep all its positions of every example with an unmasked output.
+`hk.kfac` then leaves out of $A$ and $T_n$ the positions whose output gradients are zero, as described under [How `hk.kfac` picks the form](#kfac-form), which drops the positions that only feed void pixels.
 `hk.plan` shows the mask of each layer ("examples with a kept output" for this case), and `compute` takes a mask per layer with `masks={...}`.
 
 ## Grouping of exact factors
 
-With several output positions, `grouping="full"` gives one factor per position and column, and `grouping="columns"` gives one per column, summed over the positions.
+With several output positions, `grouping="full"` gives one factor per position and column of the square root of the output Hessian, and `grouping="columns"` gives one per column, summed over the positions.
 The diagonal needs `"full"`.
 KFAC with `"columns"` matches Curvlinops; with `"full"`, reduce's $G$ differs when positions share an example.
 Expand gives the same $G$ either way when the positions don't interact.
 
-The front door (`hk.kfac`, `hk.diagonal`) groups exact factors `"full"` for both.
+`hk.kfac` and `hk.diagonal` group exact factors `"full"`.
 Monte Carlo draws each position's label independently, so the cross terms between positions average out, and its expectation is the `"full"` matrix, not the `"columns"` one.
-Exact and Monte Carlo then target the same matrix, whichever the default picks.
+Exact and Monte Carlo then target the same matrix, whichever of the two `fisher="auto"` picks.
 On a model whose positions interact (attention, a convolution before an upsampling), KFAC's $G$ with `"columns"` differs from both.
 
 Monte Carlo KFAC takes `hk.MC_SAMPLES["kfac"]` = 4 samples per example by default: on a small conv denoiser and a segmentation net, its diagonal then correlates 0.99 with the exact `"full"` KFAC's (5 seeds), against 0.93 to 0.95 with one sample, and 0.85 on a bad seed.
@@ -252,7 +256,7 @@ The Monte Carlo diagonal takes `hk.MC_SAMPLES["diagonal"]` = 32: on the same mod
 The grouping changes how well KFAC fits, and by how much depends on the model.
 In one measurement, on the small conv denoiser of the [Diffusion models](use_cases/diffusion.py) page, the diagonal of the exact `"full"` KFAC correlates 0.73 with the exact GGN diagonal, and that of the exact `"columns"` KFAC 0.98.
 On a denoiser with strides, a depthwise convolution and upsampling, neither grouping did well (see below), so this isn't a reason to switch.
-The front door keeps `"full"`: it doesn't depend on which square root of each position's output Hessian is taken, and it is what Monte Carlo estimates.
+The one-call functions keep `"full"`, because it doesn't depend on which square root of each position's output Hessian is taken, and it is what Monte Carlo estimates.
 For the Curvlinops convention, call `compute` with factors grouped `"columns"`.
 
 ## KFAC on convolutional nets
@@ -263,7 +267,7 @@ Changing the grouping or the form didn't fix it.
 The Monte Carlo diagonal with the default 32 samples correlated at 0.97 or more with the exact one on every layer but one, a bias of 4 entries, where it was 0.57.
 
 So for a diagonal Laplace posterior of a conv net, use `hk.diagonal`, not KFAC's diagonal.
-KFAC is a different approximation, with the correlations between the parameters of a layer, and whether it fits a given conv net is worth checking on a small batch against `hk.diagonal`.
+KFAC keeps the correlations between the parameters of a layer, which a diagonal drops; whether it fits a given conv net is worth checking on a small batch against `hk.diagonal`.
 
 ## Curvlinops and BackPACK
 
@@ -303,7 +307,7 @@ Curvlinops unfolds convolution inputs with zero padding whatever the padding mod
 
 ## Low precision
 
-A bfloat16 or float16 model works with every front door as it is, and so does a float32 model under `torch.autocast`.
+A bfloat16 or float16 model works unchanged with `hk.compute` and the one-call functions, and so does a float32 model under `torch.autocast`.
 The forward and backward passes run in the model's dtype, and so do the norm rules' recomputed $\hat x$.
 The output factors are computed in at least float32 from the model's output and rounded once to its dtype; `from_dense` decomposes the Hessian in at least float32 too, and `hk.FromLoss` and `hk.FromHessian` form it there.
 `hk.FromHessian`'s `hessian` function therefore gets `f` in at least float32, so it should cast any tensor it builds or takes from the model to `f.dtype`; a bfloat16 tensor in a matmul with `f` raises torch's dtype error.
@@ -322,20 +326,20 @@ The error grows with the logits, since bfloat16 logits are $|f| / 256$ apart.
 On an MLP whose head was scaled up, the bfloat16 error was 0.7% at a median top probability of 0.77, then 2.2%, 16% and 62% with the head 4, 16 and 64 times larger again; in float16 it was 0.1%, 0.3%, 2.4% and 6.9%, and at the largest head 64 diagonal entries underflowed to zero.
 This error comes from the model's forward pass in low precision, before **hessiankit** sees the output.
 
-The reuse check compares autograd's gradient of each weight with the one rebuilt from the layer's input and output gradient.
+The gradient check (`check_reuse=` in `hk.compute`, always on in the one-call functions) compares autograd's gradient of each weight with the one rebuilt from the layer's input and output gradient.
 The two sum the same products in another order, so in low precision they differ by rounding: 2e-3 to 6e-3 in bfloat16 and 3e-4 to 6e-4 in float16 for the linear, convolution, RMSNorm, GroupNorm and BatchNorm rules, whatever the batch size.
 The check's relative tolerance follows the dtype the layer ran in: $10^{-8}$ in float64, and $\max(10^{-3}, 2\,\epsilon)$ otherwise, with $\epsilon$ the dtype's machine epsilon.
 That is $10^{-3}$ in float32, 0.00195 in float16 and 0.0156 in bfloat16.
-A reuse that changes a weight's gradient by less than that passes, and the layer's GGN block is then off by up to about twice the tolerance: 3% in bfloat16.
+A reuse that changes a weight's gradient by less than the tolerance goes undetected, and the layer's GGN block is then off by up to about twice the tolerance: 3% in bfloat16.
 In bfloat16 the check raises on a weight used again outside its layer at a tenth of its size (`fc(h) + 0.1 * F.linear(h, fc.weight)`), on a subclass that returns `1.1 * super().forward(x)`, on a tied weight and on a GroupNorm subclass with a fused `tanh` in its near-linear range.
 
 `nn.LayerNorm` in bfloat16 and float16 is the exception: there the check doesn't run.
-torch's backward of `nn.LayerNorm` sums the weight's and bias's gradients over the rows in the model's dtype, so autograd's own gradient, the check's reference, is the noise.
+torch's backward of `nn.LayerNorm` sums the weight's and bias's gradients over the rows in the model's dtype, so autograd's own gradient, the check's reference, is the inaccurate one.
 At 65,536 rows it was 17% off in bfloat16 with zero-mean output gradients and 93% off when they had a mean of 1 (float16: 2.3% and 50%).
 **hessiankit**'s result for the layer is unaffected, since it is rebuilt from $\hat x$ and the output gradients in `dtype=`.
 A plain `nn.LayerNorm` is covered without the check: its forward is torch's own, and the only thing that goes unnoticed is a weight also used outside it.
-A subclass of `nn.LayerNorm` (timm's `LayerNormAct`, say) can't be told apart from a different computation, so the front door leaves it out and lists it in `uncovered`; named in `layers=`, it is computed with a `HessiankitWarning` that the check was skipped.
-A rule of one's own for a module that calls `F.layer_norm` in half precision gets the ordinary check, and torch's coarse sum can make it raise `FunctionalReuseError` at large batches; running that model in float32 avoids it.
+A subclass of `nn.LayerNorm` (timm's `LayerNormAct`, say) may compute something else, and without the check that can't be detected, so the one-call functions leave it out and list it in `uncovered`; named in `layers=`, it is computed with a `HessiankitWarning` that the check was skipped.
+A custom `LayerRule` for a module that calls `F.layer_norm` in half precision gets the ordinary check, and torch's coarse sum can make it raise `FunctionalReuseError` at large batches; running that model in float32 avoids it.
 The check skips an output factor whose gradients for a layer fall below the normal range of the model's dtype, where float16's rounding is coarse, and moves to the next factor; a float16 layer whose factors all give such gradients goes unchecked.
 A run of the model in float32, on a small batch, gives the full check on every layer.
 
@@ -344,28 +348,28 @@ A run of the model in float32, on a small batch, gives the full check on every l
 **hessiankit** is built for one approximation at the MAP estimate, but it works inside a training loop too, say for a KFAC optimizer.
 `hk.compute` is the better fit there, and three things help:
 
-- Monte Carlo labels: create one `torch.Generator` and pass it on every step, to `hk.kfac(generator=...)` in the front door, or to the factor helpers (`hk.categorical(f, kind="mc", generator=...)`) under `hk.compute`. Without one, the front door seeds a new generator with 0 on each call, so every step draws the same labels.
-- The reuse check makes each call about 20% slower, and on a fixed architecture its answer doesn't change between steps: `hk.compute(check_reuse=False)` skips it after the first step. `hk.kfac` and `hk.diagonal` always run it.
-- Precision: `hk.compute` accumulates in the output's dtype (at least float32) unless given `dtype=`, while the front door accumulates in float64. On a float32 model, that makes the front door's exact diagonal about 1.7 times slower; pass `dtype=torch.float32` to it.
+- Monte Carlo labels: create one `torch.Generator` and pass it on every step, to `hk.kfac(generator=...)` and the other one-call functions, or to the factor helpers (`hk.categorical(f, kind="mc", generator=...)`) under `hk.compute`. Without one, the one-call functions seed a new generator with 0 on each call, so every step draws the same labels.
+- The gradient check makes each call about 20% slower, and on a fixed architecture its answer doesn't change between steps: `hk.compute(check_reuse=False)` skips it after the first step. `hk.kfac` and `hk.diagonal` always run it.
+- Precision: `hk.compute` accumulates in the output's dtype (at least float32) unless given `dtype=`, while the one-call functions accumulate in float64 by default. On a float32 model, that makes `hk.diagonal` with exact factors about 1.7 times slower; pass `dtype=torch.float32` to it.
 
 ## What isn't covered or is refused
 
-Left out of the front door's defaults and listed in `result.uncovered` with the reason:
+Left out of the one-call functions' default layers (when `layers=` isn't given) and listed in `result.uncovered` with the reason:
 
 - Layers without a rule: everything but `nn.Linear`, `nn.Conv1d`, `nn.Conv2d`, the norms of [Norm layers](#norm-layers) and their subclasses. That leaves out `nn.Embedding`, `nn.MultiheadAttention`, `nn.Conv3d`, `nn.ConvTranspose2d`, GPT-2's `Conv1D` and a model's own norm class, like Llama's `LlamaRMSNorm`. A subclass takes its parent's rule. A `LayerRule` in `rules=` covers any of them ([Your own layers](quickstart/layers.py)).
-- Subclasses whose output isn't their parent's, such as a norm with a fused activation (timm's `BatchNormAct2d`): the reuse check finds them on the first batch. Named in `layers=`, they raise `FunctionalReuseError`.
-- A subclass of `nn.LayerNorm` in bfloat16 or float16, which the reuse check can't run on (see [Low precision](#low-precision)). Named in `layers=`, it is computed with a `HessiankitWarning`.
+- Subclasses whose output isn't their parent's, such as a norm with a fused activation (timm's `BatchNormAct2d`): the gradient check finds them on the first batch. Named in `layers=`, they raise `FunctionalReuseError`.
+- A subclass of `nn.LayerNorm` in bfloat16 or float16, which the gradient check can't run on (see [Low precision](#low-precision)). Named in `layers=`, it is computed with a `HessiankitWarning`.
 - A BatchNorm in training mode or without running statistics, which its rule refuses.
 - Frozen layers, and the whole of a layer whose bias alone is frozen.
 - Tied weights, and layers that run more than once in the forward pass.
 - Layers the output doesn't depend on, such as an auxiliary head.
 
-Never reached, since there is no module to hook: functional calls such as `F.linear` inside attention.
+Functional calls, such as `F.linear` inside attention, have no module to hook, so they are never computed.
 
 Refused with an error that says what to pass instead:
 
 - A layer named in `layers=` that has no rule or no parameters (`UnsupportedLayerError`), runs twice or shares a parameter (`CaptureError`).
-- A BatchNorm in training mode or without running statistics (`UnsupportedLayerError`). The defaults list its parameters in `result.uncovered` with the reason.
+- A BatchNorm in training mode or without running statistics (`UnsupportedLayerError`). Without `layers=`, its parameters are listed in `result.uncovered` with the reason.
 - A model output that is not one tensor with the batch on dim 0 (`CaptureError`): pass `forward=` (`call=` in `compute`).
 - A parameter that is also used outside its layer's call (`FunctionalReuseError`): the layer's formulas would miss that use.
 - Negative signs in KFAC, and so in `hk.ekfac`, whose first pass is KFAC (`FactorError`): KFAC needs a GGN or a Fisher.
@@ -377,4 +381,4 @@ Refused with an error that says what to pass instead:
 - An option where it has no effect, such as `compute(a_positions=...)` or `conv_groups=` without `kfac=`, or `mc_samples=` with `fisher="exact"` or `"empirical"` (`ConfigurationError`).
 
 A model in training mode runs, with a `hk.HessiankitWarning` from `hk.kfac`, `hk.diagonal`, `hk.estimate` and `hk.compute`, and a note in `hk.plan`.
-So does a first batch whose example weights are all zero, or on which a layer's output gradients are: `hk.kfac` has no $r$ for that layer, takes expand and warns; pass `form=` to choose.
+So does a first batch whose example weights are all zero, or whose output gradients at a layer are all zero: `hk.kfac` can't compute $r$ for that layer, so it takes expand and warns; pass `form=` to choose.

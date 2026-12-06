@@ -1,6 +1,7 @@
-"""KFAC's form under the front door's `form="auto"`: the coherence `r` and the choice.
+"""How `kfac(form="auto")` picks KFAC's form: the coherence `r`, and the choice.
 
-`r` is the trace of reduce's `G` over expand's on the first batch,
+`r` measures how much a layer's output gradients agree across an example's positions
+(tokens, pixels). It is the trace of reduce's `G` over expand's on the first batch,
 `sum_n w_n sum_e ||sum_t d_nte||^2` over `sum_n w_n sum_e sum_t ||d_nte||^2`. `Coherence`
 computes its two sums as a reduction, alongside KFAC's own on the first batch.
 """
@@ -29,14 +30,14 @@ the exact one: a convolution before a global average pool, expand 0.06, reduce 0
 to 0.93, reduce 0 (their gradients sum to zero over the positions). Between these, on conv
 layers before pooling: at r = 2.1 expand keeps 0.79 and reduce 0.18; at r = 6.4 the two
 about tie; from r = 7.4 reduce wins (0.95 against expand's 0.23 at r = 7.4). The crossover
-lies somewhere in between, so `hk.plan` flags the layers with 2 <= r <= 8.
+lies somewhere in between, so `hk.plan` marks the layers with 2 <= r <= 8.
 With several output positions the form is expand whatever `r` is: each position has its own
 output, and reduce, which sums over them, keeps 0.20 of the trace of a SegFormer head's
 projection upsampled to the labels, against expand's 0.93.
 """
 
 CLOSE_CALL = (2.0, 8.0)
-"""The range of `r`, ends included, where the better form is unclear: `hk.plan` flags a
+"""The range of `r`, ends included, where the better form is unclear: `hk.plan` marks a
 layer whose form `"auto"` picked there."""
 
 REDUCE_CANCEL_RATIO = 0.1
@@ -50,8 +51,8 @@ AUTO_REASON = (
 SEVERAL_REASON = "expand: several output positions per example ({p})"
 
 Form = Literal["auto", "expand", "reduce"] | Mapping[str, KFACType]
-"""The front door's `form`: `"auto"`, one form for every layer, or a form by layer path
-(the layers not listed take `"auto"`)."""
+"""The `form` argument of `kfac`, `ekfac` and `plan`: `"auto"`, one form for every layer,
+or a form by layer path (the layers not listed take `"auto"`)."""
 
 
 def form_for(r: float | None, p: int) -> Literal["expand", "reduce"] | None:
@@ -73,7 +74,7 @@ def form_for(r: float | None, p: int) -> Literal["expand", "reduce"] | None:
 
 
 def close_call(r: float | None, p: int) -> bool:
-    """Whether `form="auto"` picks between close forms: one output position, `r` in range."""
+    """Whether the better form is unclear: one output position and `r` in `CLOSE_CALL`."""
 
     return p == 1 and r is not None and CLOSE_CALL[0] <= r <= CLOSE_CALL[1]
 
@@ -126,11 +127,11 @@ def pick(
     """The form of each layer: the given one, else by `form_for`.
 
     A given `"reduce"` warns for each layer whose output gradients cancel. With one output
-    position, a layer left to `"auto"` in `silent` (no output gradient counted on the first
-    batch, so `r` is undefined) warns that it takes expand without a measured `r`.
+    position, a layer left to `"auto"` in `silent` (all its output gradients zero on the
+    first batch, so `r` is undefined) warns that it takes expand without a measured `r`.
 
     Args:
-        form: The front door's `form`.
+        form: The `form` argument of `kfac`.
         p: The output's positions per example.
         r: Each layer's coherence on the first batch.
         positions: Each layer's positions per example, for the warning.
@@ -145,7 +146,7 @@ def pick(
 
         warnings.warn(
             f"{name}: its output gradients are all zero on the first batch (or "
-            f"the batch's weights are), so its form was decided without signal and "
+            f"the batch's weights are), so its form could not be measured and "
             f'is expand. Pass form="expand" or form="reduce" to choose',
             HessiankitWarning,
             stacklevel=5,

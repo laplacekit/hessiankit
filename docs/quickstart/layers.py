@@ -4,14 +4,14 @@
 # jupyter: python3
 # ---
 #
-# **hessiankit** has rules for `nn.Linear`, `nn.Conv1d`, `nn.Conv2d` and the affine parameters of the torch norms (`nn.LayerNorm`, `nn.RMSNorm`, `nn.GroupNorm`, `nn.BatchNorm1d`, `2d` and `3d`).
+# **hessiankit** needs a *rule* for each layer type, which says how to read the layer's input and output gradient. It has rules for `nn.Linear`, `nn.Conv1d`, `nn.Conv2d` and the affine parameters of the torch norms (`nn.LayerNorm`, `nn.RMSNorm`, `nn.GroupNorm`, `nn.BatchNorm1d`, `2d` and `3d`).
 # Any other layer whose own parameters are a weight and an optional bias can get a rule too, and we write one here for `nn.Conv3d`.
 #
 # A rule has three methods.
 # `check` raises `UnsupportedLayerError` for a layer or input the rule can't handle, `inputs` gives the layer's input as `[N, T, G, D_in]`, and `grads` gives the gradient at its output as `[N, T, D_out]`.
-# `T` counts the positions of an example, and `G` the groups of output channels.
+# `T` is the number of positions in an example (here the output voxels), and `G` the number of groups of output channels.
 # The weight gradient of one position is then the outer product of the two, so the weight must flatten to `[D_out, D_in]` in the same order as the input.
-# For a convolution, `D_in` is a patch of the input: `C_in / G` channels times `kd * kh * kw` taps, channel-major, which is how `weight.flatten(1)` lays out a `[C_out, C_in / G, kd, kh, kw]` kernel.
+# For a convolution, `D_in` is a patch of the input: `C_in / G` channels times `kd * kh * kw` taps, channel-major, the order `weight.flatten(1)` gives for a `[C_out, C_in / G, kd, kh, kw]` kernel.
 # `F.unfold` only cuts patches from images, so we slide a window along each of the three axes with `Tensor.unfold`.
 
 # %%
@@ -63,8 +63,8 @@ class Conv3dRule:
 
 
 # %% [markdown]
-# A layer takes the rule of the first class in its MRO that `rules` lists, so a subclass
-# of `nn.Linear` takes `LinearRule` unless we list the subclass itself. We add ours to the
+# A layer gets the rule of the first class in its MRO that `rules` lists, so a subclass
+# of `nn.Linear` gets `LinearRule` unless we list the subclass itself. We add ours to the
 # built-in ones:
 
 # %%
@@ -129,9 +129,9 @@ print(torch.allclose(result.diagonal["0"].weight, dense["0.weight"]))
 print(torch.allclose(result.diagonal["0"].bias, dense["0.bias"]))
 
 # %% [markdown]
-# `compute` also checks a rule as it goes.
+# `compute` also checks a rule as it goes, with the gradient check (`check_reuse`).
 # On the first output factor that reaches the layer, it rebuilds the weight gradient from `inputs` and `grads` and compares it with the one autograd computes.
-# A rule that gets the order of the positions wrong fails that check:
+# A rule that gets the order of the positions wrong fails the gradient check:
 
 
 # %%
@@ -154,5 +154,5 @@ except hk.FunctionalReuseError as error:
     print(error)
 
 # %% [markdown]
-# `check_reuse=False` turns the check off.
+# `check_reuse=False` turns the gradient check off.
 # It can't catch everything: a rule that permutes the positions of `inputs` and `grads` the same way passes it, and gives the right diagonal anyway.

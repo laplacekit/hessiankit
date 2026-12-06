@@ -6,7 +6,7 @@
 #
 # A Laplace approximation on the decode head of a segmentation model gives an uncertainty for every pixel.
 # **hessiankit** gives it the Hessian approximation; [From factors to predictions](../quickstart/predictions.py#a-per-pixel-variance-map) turns that into a per-pixel variance map.
-# We take a tiny random SegFormer, built from a config, with the encoder frozen and label 255 for void pixels.
+# We take a tiny random SegFormer, built from a config, with the encoder frozen and label 255 for void pixels, whose label the loss ignores.
 
 # %%
 import torch
@@ -62,8 +62,8 @@ print(hk.plan(model, batches[0], likelihood, forward=upsampled))
 # `ignore_index=255` masks the void pixels in the output: their output factors are zero, so they add nothing to any $G$ or to the diagonal.
 #
 # The head's layers work at $8 \times 8$ or coarser, not at the $32 \times 32$ of the output, so a void pixel doesn't map to one of their positions.
-# The mask they get is `examples with a kept output`: all their positions, in every image with at least one labelled pixel.
-# Void pixels still add nothing to $G$ or the diagonal, and KFAC's $A$ counts only the positions where a layer's output gradient is nonzero, which leaves out the positions that feed void pixels alone.
+# `plan` shows their mask as `examples with a kept output`: all their positions, in every image with at least one labelled pixel.
+# Void pixels still add nothing to $G$ or the diagonal, and KFAC's $A$ uses only the positions where a layer's output gradient is nonzero, which leaves out the positions that feed void pixels alone.
 # The `BatchNorm2d` of the head is in too, with one $2 \times 2$ $A$ per channel.
 
 # %%
@@ -73,7 +73,7 @@ print(result.kron["decode_head.classifier"].total_weight)
 
 # %% [markdown]
 # We check that an image whose pixels are all void drops out.
-# We void the first image of every batch, and the total weight goes from 16 images to 12:
+# We set every label of the first image in each batch to 255, and the total weight goes from 16 images to 12:
 
 # %%
 void = [
@@ -94,9 +94,9 @@ print(result.kron["decode_head.classifier"].total_weight)
 # ### A mask per layer
 #
 # `hk.compute` takes a mask per layer with `masks=`.
-# A position of the $8 \times 8$ grid should count when it feeds a labelled pixel through the upsampling, and the transpose of the upsampling tells us which ones do.
+# A position of the $8 \times 8$ grid should be kept when it feeds a labelled pixel through the upsampling, and the transpose of the upsampling tells us which ones do.
 # `compute` takes the model as a function of its parameters, so `call` goes through `torch.func.functional_call`.
-# We compare with the front door's exact KFAC, whose factors are grouped `"full"`:
+# We compare with the exact KFAC of `hk.kfac(..., fisher="exact")`, whose factors are grouped `"full"`:
 
 # %%
 head = ["decode_head.linear_fuse", "decode_head.classifier"]
@@ -131,7 +131,7 @@ by_hand = hk.compute(
     kfac="expand",
     masks={name: coarse for name in head},
     output_mask=keep.bool(),  # [N, 1, 32, 32]: a singleton for the classes
-    dtype=torch.float64,  # as the front door
+    dtype=torch.float64,  # as hk.kfac uses
 )
 exact = hk.kfac(
     model, [batches[0]], likelihood, forward=upsampled, fisher="exact"
@@ -142,7 +142,7 @@ for name in head:
     print(torch.allclose(ours.g, theirs.g), torch.allclose(ours.a, theirs.a))
 
 # %% [markdown]
-# Both factors match the front door's: its $A$ already leaves out the positions with a zero output gradient, here the top row of the $8 \times 8$ grid, which feeds void pixels alone.
+# Both factors match those of `hk.kfac`: its $A$ already leaves out the positions with a zero output gradient, here the top row of the $8 \times 8$ grid, which feeds void pixels alone.
 #
 # With the factors grouped `"columns"`, `compute` gives Curvlinops' exact KFAC instead: one factor per class, summed over the pixels.
-# With bilinear upsampling, neighbouring pixels share positions of the $8 \times 8$ grid, so that $G$ keeps cross terms between pixels and differs from the front door's, which is the expectation of its Monte Carlo estimate.
+# With bilinear upsampling, neighbouring pixels share positions of the $8 \times 8$ grid, so that $G$ keeps cross terms between pixels and differs from that of `hk.kfac`, which is the expectation of its Monte Carlo estimate.

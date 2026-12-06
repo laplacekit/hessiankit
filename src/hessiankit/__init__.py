@@ -4,17 +4,19 @@ hessiankit computes the exact diagonal of the generalized Gauss-Newton (GGN) mat
 Kronecker factors of KFAC, in its expand and reduce forms, EKFAC, and the dense GGN block of
 each layer (`Dense`, `LayerDense`), for the layers of a model. `low_rank` keeps the top
 eigenpairs of EKFAC's or the dense blocks across layers (`LayerLowRank`).
-It takes the model, a batch, and output factors of the loss Hessian, and returns per-batch
-sums together with the total weight of the examples that counted. Masks and per-example
+It takes the model, a batch, and output factors of the loss Hessian (vectors at the
+model output whose signed outer products sum to that Hessian), and returns sums over the
+batch together with the total weight of the examples included. Masks and per-example
 weights are supported. The model runs forward once per batch, with hooks on the layers; the
 gradients come from autograd.
 
-The front door is `kfac`, `ekfac`, `diagonal` and `dense`. Each takes the model, an iterable
-of batches and a likelihood (`Categorical`, `Bernoulli`, `Gaussian`, `FromHessian`,
-`FromLoss`), and picks the layers, the Fisher and the KFAC form from the likelihood, the
-output's shape and, for the form, the first batch's output gradients. `plan` states those
-choices without computing. Underneath is `compute`, one batch with every choice made by
-hand; its output factors come from `categorical`, `bernoulli`, `gaussian` or `from_dense`.
+The one-call functions `kfac`, `ekfac`, `diagonal`, `dense` and `estimate` compute over
+all batches in one call. Each takes the model, an iterable of batches and a likelihood
+(`Categorical`, `Bernoulli`, `Gaussian`, `FromHessian`, `FromLoss`), and picks the layers,
+the Fisher and the KFAC form from the likelihood, the output's shape and, for the form, the
+first batch's output gradients. `plan` reports those choices without computing anything.
+They call `compute`, which handles one batch and takes every choice as an argument; its
+output factors come from `categorical`, `bernoulli`, `gaussian` or `from_dense`.
 
 Three protocols take new code, each passed as an argument: a `LayerRule` for a layer
 type without a built-in rule, a `Likelihood` for another loss, and a `Reduction` for

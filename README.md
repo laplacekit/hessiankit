@@ -59,7 +59,7 @@ Call `model.eval()` first: in training mode, batch norm couples the examples and
 
 ## What is supported
 
-Rows are Hessian types, columns factorizations:
+The rows are Hessian types, the matrix being approximated, and the columns are factorizations, the structure kept of each layer's block.
 
 | Hessian type | Diagonal | KFAC | EKFAC | Dense block | Low-rank |
 |---|---|---|---|---|---|
@@ -67,19 +67,19 @@ Rows are Hessian types, columns factorizations:
 | Fisher by Monte Carlo, `fisher="mc"` | `hk.diagonal` | `hk.kfac` | `hk.ekfac` | `hk.dense` | `hk.low_rank` |
 | Empirical Fisher, `fisher="empirical"` | `hk.diagonal` | `hk.kfac` | `hk.ekfac` | `hk.dense` | `hk.low_rank` |
 | GGN of any loss, `hk.FromLoss`, `hk.FromHessian` | `hk.diagonal` | `hk.kfac` | `hk.ekfac` | `hk.dense` | `hk.low_rank` |
-| Signed GGN, a loss that isn't convex | `hk.diagonal` | refused | refused | `hk.dense` | `hk.low_rank` of `hk.dense` |
+| Signed GGN, for a loss that isn't convex (its output Hessian has negative eigenvalues) | `hk.diagonal` | refused | refused | `hk.dense` | `hk.low_rank` of `hk.dense` |
 | Full Hessian, with the network's second derivatives (`torch.func.hessian` on small models) | not supported | not supported | not supported | not supported | not supported |
 
 Each `hk` call takes `model, batches, likelihood` and the row's `fisher=` (`"exact"` where the row names none); `hk.low_rank(result, k)` takes the `ekfac` or `dense` blocks of a result.
 `hk.FromHessian` gives only the GGN, and `hk.FromLoss` the GGN and the empirical Fisher.
-KFAC refuses signed factors, and so does `hk.ekfac`, whose first pass is KFAC.
+KFAC refuses a signed GGN, and so does `hk.ekfac`, whose first pass is KFAC.
 Every factorization is per layer: the blocks between layers are not computed, and `hessiankit.testing.dense_ggn` gives each layer's block from `torch.func` as a reference on small models.
 KFAC comes in its expand and reduce forms. See the [Quickstart](https://hessiankit.laplacekit.org/quickstart/basics.html).
 
 - **Likelihoods:** `hk.Categorical`, `hk.Bernoulli` and `hk.Gaussian`. For any other loss, `hk.FromLoss` takes the loss of one example (a torch loss with `reduction="sum"` works), and `hk.FromHessian` takes its Hessian.
 - **Layers:** the weights and biases of `nn.Linear`, `nn.Conv1d` and `nn.Conv2d` (any stride, dilation, groups and padding), and of `nn.LayerNorm`, `nn.RMSNorm`, `nn.GroupNorm` and `nn.BatchNorm1d`, `2d` and `3d` (in eval mode). Autograd carries the gradients through any module between them; the parameters of other modules, such as `nn.Embedding`, go to `result.uncovered`.
 - **Models:** classifiers, Hugging Face models with LoRA, LLMs, segmentation, diffusion and reward models. See the [Use cases](https://hessiankit.laplacekit.org/use_cases/classifier.html).
-- **Masks and weights:** position masks for padding and void labels, and per-example weights.
+- **Masks and weights:** position masks for padding, void labels (labels the loss ignores, set by `ignore_index`, such as `-100` tokens), and per-example weights.
 
 The [Conventions](https://hessiankit.laplacekit.org/conventions.html) page has the formulas and maps them to Curvlinops and BackPACK.
 [What isn't covered or is refused](https://hessiankit.laplacekit.org/conventions.html#what-isnt-covered-or-is-refused) lists the limits, and [Why](https://hessiankit.laplacekit.org/why.html) explains the design.

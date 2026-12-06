@@ -4,7 +4,7 @@
 # jupyter: python3
 # ---
 #
-# We take a small classifier and a few batches, and ask **hessiankit** for the KFAC factors of its layers in one call.
+# We take a small classifier and a few batches, and ask **hessiankit** for the [KFAC](kfac.py) factors of its layers in one call.
 
 # %%
 import torch
@@ -24,25 +24,26 @@ print(kron.a.shape, kron.g.shape, kron.total_weight)
 
 # %% [markdown]
 # `batches` can be any iterable of `(inputs, targets)`, a `DataLoader` say, and the result is the sum over all of them.
-# The model is in eval mode: **hessiankit** runs it as it is, and in training mode batch statistics would couple the examples and dropout would make the result random.
-# `hk.kfac` would warn us then, once per call.
-# `total_weight` is the number of examples that went in, $W$, and the per-example average GGN of the last layer is approximated by $(G / W) \otimes (A / W)$.
+# We put the model in eval mode, since **hessiankit** runs it as it is.
+# In training mode, batch norm would make each example's output depend on the rest of the batch, and dropout would make the result random; `hk.kfac` warns once per call if the model is in training mode.
+# `total_weight` is the number of examples that went in, $W$, and the per-example average GGN of the last layer is approximated by $(G / W) \otimes (A / W)$, with $A$ = `kron.a` and $G$ = `kron.g`.
 #
 # We didn't name any layer, nor say which Fisher or which KFAC form to use.
-# `hk.plan` tells us what was picked, and why:
+# `hk.plan` shows what `hk.kfac` picked, and why:
 
 # %%
 print(hk.plan(model, batches[0], likelihood))
 
 # %% [markdown]
-# Both `nn.Linear` layers are in, and each row gives its positions per example `T`, its number of parameters, and the sizes of its two factors.
-# With three classes, the exact Fisher takes three backward passes per batch, which is cheap, so we get it exactly.
-# With a vocabulary of 50,000 tokens it wouldn't be, and the plan would switch to Monte Carlo.
-# The `r` and `form` columns are KFAC's form, picked per layer: here each layer sees one position per example, so `r` is 1, and expand and reduce agree. [Expand or reduce](kfac.py#expand-or-reduce) shows where they don't.
-# `plan` runs the model forward and backward twice: once to see which layers the output depends on, and once to estimate `r`. It computes no Hessian, so we can call it before an expensive run.
+# Both `nn.Linear` layers are included. Each row gives the layer's number of positions per example `T` (tokens or pixels; 1 here), its number of parameters, and the sizes of its two factors.
+# With three classes, the exact Fisher takes three backward passes per batch, which is cheap, so `hk.kfac` uses it.
+# With a vocabulary of 50,000 tokens it would take 50,000, and `hk.kfac` would use the [Monte Carlo Fisher](fisher.py) instead.
+# The `form` column is KFAC's form, expand or reduce, picked per layer from `r`: the trace of $G$ under reduce divided by its trace under expand.
+# Here each layer has one position per example, so `r` is 1 and the two forms agree. [Expand or reduce](kfac.py#expand-or-reduce) shows where they don't.
+# `plan` runs the model forward and backward twice: once to find the layers the output depends on, and once to estimate `r`. It computes no Hessian, so we can call it before an expensive run.
 # It also adds a note when the model is in training mode.
 #
-# Every choice can be overridden:
+# We can override every choice:
 
 # %%
 result = hk.kfac(
@@ -54,8 +55,8 @@ print(result.fisher, result.mc_samples, result.form)
 
 # %% [markdown]
 # `uncovered` names each parameter we left out, with the reason.
-# The result also records what it ran with: the Fisher, its samples, and the KFAC form.
-# The defaults leave out some trainable parameters too, and list them the same way: an `nn.Embedding`'s, since it has no rule, or the trainable bias of a frozen layer.
+# The result also records the Fisher, the number of Monte Carlo samples and the KFAC form it used.
+# Without `layers=`, `hk.kfac` also leaves out some trainable parameters and lists them the same way: those of an `nn.Embedding`, which has no built-in layer rule, or the trainable bias of a frozen layer.
 #
 # ## A diagonal Laplace posterior
 #
@@ -80,12 +81,13 @@ print(variance["2.weight"][0])
 # Monte Carlo replaces it by $g_n g_n^\top$ with $g_n$ the gradient of the loss at a label sampled from the model, which takes one backward pass per sample and has expectation $H_n$.
 #
 # KFAC approximates the block of $G$ of one layer by $G_\ell \otimes A_\ell$, from the layer's inputs and output gradients.
-# When a layer sees several positions per example (tokens, pixels), the expand form treats the positions as examples, and the reduce form sums them first ([Eschenhagen et al., 2023](https://arxiv.org/abs/2311.00636)).
-# With one output position per example, the default picks per layer: reduce where the positions add up in the output (a pooled CNN), expand elsewhere, since reduce cancels to zero when positions enter the output with opposite signs. With several output positions (tokens, pixels) it takes expand.
+# When a layer has several positions per example (tokens, pixels), the expand form treats the positions as examples, and the reduce form sums them first ([Eschenhagen et al., 2023](https://arxiv.org/abs/2311.00636)).
+# With one output position per example, `hk.kfac` picks per layer: reduce where the positions add up in the output (a pooled CNN), expand elsewhere, since reduce cancels to zero when positions enter the output with opposite signs. With several output positions (tokens, pixels) it takes expand.
 # With a prior $\mathcal{N}(0, \tau^{-1} I)$, the Laplace posterior is $\mathcal{N}(\theta_\text{MAP}, (G + \tau I)^{-1})$.
 # :::
 #
-# The defaults look at the likelihood, the shape of the output and, for KFAC's form, the output gradients on the first batch.
-# Padding in models with several positions per example (tokens) goes in `position_mask=`, and models that don't return their output as a tensor take `forward=`; [By hand](by_hand.py) shows the layer underneath, where we make every choice ourselves.
+# `hk.kfac`, `hk.diagonal`, `hk.ekfac`, `hk.dense` and `hk.estimate` are the one-call functions: each takes all the batches in one call and makes its choices from the likelihood, the shape of the output and, for KFAC's form, the output gradients on the first batch. `hk.plan` reports those choices.
+# For padded token sequences, we pass a function that returns the attention mask as `position_mask=` ([Masks and weights](masks.py)). For a model whose output isn't a tensor, we pass `forward=`.
+# [Calling `hk.compute`](by_hand.py) shows the function underneath, where we make every choice ourselves.
 #
-# The pages under Hessian type go through what we approximate (the GGN, the Fisher, the empirical Fisher, any loss), and those under Hessian factorization the structure we keep of each layer's block (the diagonal, KFAC, EKFAC, dense blocks, low-rank).
+# The pages under Hessian type go through what we approximate (the GGN, the Fisher, the empirical Fisher, any loss), and those under Hessian factorization how we store each layer's block (the diagonal, KFAC, EKFAC, dense blocks, low-rank).

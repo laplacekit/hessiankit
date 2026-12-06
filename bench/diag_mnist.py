@@ -2,7 +2,7 @@
 
 The setup of laplacekit issue #17: a 784-256-128-10 MLP trained for 2 epochs with Adam,
 then the Hessian approximation over 5,000 training images in batches of 500, with the exact
-categorical output factors, in float32 on the CPU; the front door's `hk.diagonal` runs too,
+categorical output factors, in float32 on the CPU; the one-call `hk.diagonal` runs too,
 with its default float64 sums. Each method runs in a fresh subprocess, so
 its peak resident memory is its own; the time is the median of 3 runs. BackPACK's
 `DiagGGNExact` runs too when `backpack` is importable.
@@ -151,7 +151,7 @@ def hk_diagonal(model: nn.Module, batches: list[tuple[Tensor, Tensor]]) -> Tenso
 
 
 def hk_front_diagonal(model: nn.Module, batches: list[tuple[Tensor, Tensor]]) -> Tensor:
-    """The front door's diagonal (float64 sums, its default), flattened like `hk_diagonal`."""
+    """`hk.diagonal` (float64 sums, its default), flattened like `hk_diagonal`."""
 
     result = hk.diagonal(model, batches, hk.Categorical())
     parts = []

@@ -6,7 +6,7 @@ title: "![](assets/logo.svg){.brand-mark .light-content}![](assets/logo-dark.svg
 Hessian approximations for PyTorch models.
 Given a model, its batches and a likelihood, **hessiankit** computes the exact diagonal of the generalized Gauss-Newton (GGN) matrix, the Kronecker factors of KFAC in its expand and reduce forms, EKFAC, the dense GGN block of each layer, and low-rank approximations of the last two.
 It supports masks and per-example weights.
-Module hooks capture each layer's inputs and output gradients, which plain autograd computes.
+Plain autograd computes the gradients, and module hooks record each layer's inputs and output gradients.
 Its only dependency is PyTorch.
 
 ```python
@@ -25,11 +25,11 @@ print(hk.plan(model, batches[0], likelihood))  # what was chosen, and why
 ```
 
 `hk.kfac` picks the layers, the Fisher and the KFAC form, and `hk.plan` says why.
-`hk.compute` does one batch and leaves every choice to us ([By hand](quickstart/by_hand.py)).
+`hk.compute` does one batch and leaves every choice to us ([Calling `hk.compute`](quickstart/by_hand.py)).
 
 ## What is supported
 
-Each row is a Hessian type, what is approximated, and each column a factorization, the structure kept of each layer's block:
+Each row is a Hessian type, the matrix being approximated, and each column a factorization, the structure kept of each layer's block.
 
 | Hessian type | Diagonal | KFAC | EKFAC | Dense block | Low-rank |
 |---|---|---|---|---|---|
@@ -37,13 +37,13 @@ Each row is a Hessian type, what is approximated, and each column a factorizatio
 | Fisher by Monte Carlo, `fisher="mc"` | `hk.diagonal` | `hk.kfac` | `hk.ekfac` | `hk.dense` | `hk.low_rank` |
 | Empirical Fisher, `fisher="empirical"` | `hk.diagonal` | `hk.kfac` | `hk.ekfac` | `hk.dense` | `hk.low_rank` |
 | GGN of any loss, `hk.FromLoss`, `hk.FromHessian` | `hk.diagonal` | `hk.kfac` | `hk.ekfac` | `hk.dense` | `hk.low_rank` |
-| Signed GGN, a loss that isn't convex | `hk.diagonal` | refused | refused | `hk.dense` | `hk.low_rank` of `hk.dense` |
+| Signed GGN, for a loss that isn't convex (its output Hessian has negative eigenvalues) | `hk.diagonal` | refused | refused | `hk.dense` | `hk.low_rank` of `hk.dense` |
 | Full Hessian, with the network's second derivatives (`torch.func.hessian` on small models) | not supported | not supported | not supported | not supported | not supported |
 
 Each `hk` call takes `model, batches, likelihood` and the row's `fisher=` (`"exact"` where the row names none).
 `hk.low_rank(result, k)` takes the `ekfac` or `dense` blocks of a result and needs no pass of its own.
 `hk.FromHessian` gives only the GGN, and `hk.FromLoss` the GGN and the empirical Fisher.
-KFAC refuses signed factors, and so does `hk.ekfac`, whose first pass is KFAC.
+KFAC refuses a signed GGN, and so does `hk.ekfac`, whose first pass is KFAC.
 Every factorization is per layer: the blocks between layers are not computed, and `hessiankit.testing.dense_ggn` gives each layer's block from `torch.func` as a reference on small models.
 The Quickstart has a page per [Hessian type](quickstart/factors.py) and per [Hessian factorization](quickstart/diagonal.py).
 
@@ -52,9 +52,10 @@ The Quickstart has a page per [Hessian type](quickstart/factors.py) and per [Hes
 We built **hessiankit** for the Laplace approximation.
 So whenever there is more than one way to do something, we pick the one that serves Laplace over the one that serves optimization or geometry research.
 We approximate the Hessian once, at the MAP estimate.
-We get the exact sum over the batches, with the total weight of the examples that counted.
-It's deterministic, and the front door sums in float64 by default.
-The output-factor helpers give the GGN and the Fisher, which are positive semidefinite, so a posterior can invert them; an indefinite Hessian comes through `hk.from_dense`, `hk.FromHessian` or `hk.FromLoss`.
+We get the exact sum over the batches, with the total weight of the examples included.
+The sums are deterministic, and `hk.kfac`, `hk.diagonal`, `hk.ekfac` and `hk.dense` add them up in float64 by default.
+The built-in likelihoods give the GGN and the Fisher, which are positive semidefinite, so a posterior can invert them.
+A loss Hessian that isn't positive semidefinite goes in through `hk.from_dense`, `hk.FromHessian` or `hk.FromLoss`.
 Scaling and inverting are left to the posterior.
 
 ## Install

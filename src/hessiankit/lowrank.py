@@ -24,7 +24,7 @@ def low_rank(
     layers gathered from several runs.
 
     From EKFAC, the eigenvalues are the entries of `scale` and the eigenvector of entry
-    `[i, j]` is `qg[:, i] ⊗ qa[:, j]`; only the chosen ones are built. Stacked bases (a
+    `[i, j]` is `qg[:, i] ⊗ qa[:, j]`; only the chosen ones are built. Bases per group (a
     grouped convolution with `conv_groups="separate"`) give vectors that are zero outside
     their group's rows of `D_out`. From dense blocks, `torch.linalg.eigh` runs on each
     block. Either way `vectors` and `values` are in the blocks' dtype, at least float32;
@@ -196,7 +196,7 @@ def _candidates(scores: Tensor, k: int) -> tuple[Tensor, Tensor]:
 def _ekfac_vectors(block: LayerEKFAC, index: Tensor, dtype: torch.dtype) -> Tensor:
     """`qg[:, i] ⊗ qa[:, j]` for the flat indices of `scale`, as the columns of `[P, m]`.
 
-    Stacked bases put each vector in its group's rows and zeros elsewhere.
+    Bases per group put each vector in its group's rows and zeros elsewhere.
     """
 
     qa, qg = block.qa.to(dtype), block.qg.to(dtype)

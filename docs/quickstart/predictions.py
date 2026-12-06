@@ -4,10 +4,10 @@
 # jupyter: python3
 # ---
 #
-# **hessiankit** gives us a Hessian approximation: sums over the data, with the total weight of the examples that counted.
+# **hessiankit** gives us a Hessian approximation: sums over the data, together with the total weight of the examples.
 # It doesn't build a posterior, and it doesn't predict.
 # That is the job of a Laplace library such as [**laplacekit**](https://laplacekit.org).
-# The step from one to the other is short, though, and we take it here in plain torch.
+# The step from a Hessian approximation to predictions is short, though, and we take it here in plain torch.
 # We build a Laplace posterior from the diagonal and from KFAC, choose its prior precision by the marginal likelihood, and predict with the linearized network, for a classifier and for a segmentation net.
 # Along the way, we check the results against the dense matrices of a model small enough to have them.
 #
@@ -89,7 +89,7 @@ n_data = diag.diagonal["4"].total_weight
 print(d.shape, n_data, diag.fisher)
 
 # %% [markdown]
-# Four classes take four backward passes per batch, at most `hk.EXACT_MAX_PASSES` (64), so both use exact factors.
+# Exact factors for four classes take four backward passes per batch, within `hk.EXACT_MAX_PASSES` (64), so `hk.diagonal` and `hk.kfac` both use them.
 # The order of `by_parameter()` is the order of the model's parameters, so `d` lines up with `theta_map`.
 #
 # On a model this small, we can build the GGN as a dense matrix with `torch.func`, $\sum_n J_n^\top H_n J_n$ with $H_n$ the softmax Hessian, and compare its diagonal:
@@ -255,7 +255,7 @@ print(torch.allclose(log_marglik(tau_kron.log(), lam_kron), reference))
 # For $K$ classes, $V(x)$ is $K \times K$.
 # We get the $K$ rows of $J(x)$ from `jacrev`, one vector-Jacobian product per class, and apply $\Lambda^{-1}$ to them in each layer's eigenbasis: rotate, divide by the eigenvalues, and rotate back.
 # For KFAC, with $Q_G$ and $Q_A$ the eigenbases of the layer and $P$ its matrix of eigenvalues, $\Lambda^{-1}$ maps a `[D_out, D_in + 1]` matrix $M$ to $Q_G \big( (Q_G^\top M Q_A) \oslash P \big) Q_A^\top$.
-# For $V$ we need only half of it: rotate each row and divide by the square roots of the eigenvalues, so that $V$ is the inner product of what is left.
+# For $V$ we apply a square root of $\Lambda^{-1}$ instead: rotate each row and divide by the square roots of the eigenvalues; $V$ is then the inner product of the results.
 
 
 # %%
@@ -361,8 +361,7 @@ covariance = torch.einsum("snk,snl->nkl", centred, centred) / (20_000 - 1)
 print(f"{(covariance - dense).norm() / dense.norm():.3f}")
 
 # %% [markdown]
-# Now the predictions.
-# We look at the test points, which come from the same blobs, and at the far points, 12 or more away from the origin, where there is no data at all:
+# We predict on the test points, which come from the same blobs, and on the far points, 12 or more away from the origin, where there is no data at all:
 
 
 # %%
@@ -390,14 +389,14 @@ report("MC far", linearized(x_far, tau_kron).softmax(-1).mean(0))
 # The accuracy doesn't move: the linearized predictive keeps the MAP's mean logits.
 # Its confidence drops, from 0.984 to 0.859 on the test points and from 0.985 to 0.791 on the far ones, where the MAP network is as confident as on the data.
 # A ReLU network's features grow away from the data, and with them $J(x)$ and $V(x)$ ([Kristiadi et al., 2020](https://arxiv.org/abs/2002.10118)).
-# On the test points the drop costs NLL, which rises from 0.025 to 0.160: the MAP gets 99% of them right, so any doubt about those is paid for.
-# The far points have no labels to pay for it, and there the lower confidence is what we want.
+# On the test points the drop raises the NLL from 0.025 to 0.160: the MAP gets 99% of them right, so any doubt about them is penalized.
+# The far points have no labels, and there the lower confidence is what we want.
 # The probit approximates the Monte Carlo average, but it is more confident here, 0.924 against 0.859 on the test points, with an NLL of 0.087.
 #
 # ## EKFAC
 #
 # EKFAC keeps KFAC's eigenbases and puts the GGN's own diagonal in them in place of the products $\lambda^G_i \lambda^A_j$ (see [EKFAC](ekfac.py)).
-# Everything above runs on the eigenvalues and the two bases of each layer, so the EKFAC posterior is the same code with `n_data * scale / total_weight` as the eigenvalues:
+# Everything above uses only the eigenvalues and the two bases of each layer, so the EKFAC posterior is the same code with `n_data * scale / total_weight` as the eigenvalues:
 
 # %%
 ekfac = hk.ekfac(model, batches, likelihood)
@@ -428,7 +427,7 @@ report("EKFAC far", probit(x_far, tau_ekfac, eig_ekfac))
 # ## Dense blocks and low rank
 #
 # The layers here are small, so we can also keep each layer's whole GGN block ([Dense blocks](dense.py)), or its top eigenpairs across layers ([Low-rank](low_rank.py)).
-# With all eigenpairs, a low-rank posterior is the dense one, so one predictive covers both.
+# With all eigenpairs, a low-rank posterior is the dense one, so one function computes the predictive for both.
 # For the eigenvalues $\mu$ and vectors $U$ of a layer, $\Lambda^{-1} = \frac{1}{\tau}\big(I - U \operatorname{diag}(\frac{\mu}{\mu + \tau}) U^\top\big)$, and the eigenvalues left out are zero:
 
 
@@ -518,7 +517,7 @@ for scale in (10, 100):
 # ## A per-pixel variance map
 #
 # A segmentation net gives one prediction per pixel, and we want one variance per pixel.
-# $J(x)$ now has $K \times H \times W$ rows, too many for `jacrev` on a real image, but the Monte Carlo route doesn't need them: one JVP per sample gives a sample of every pixel's logits at once.
+# $J(x)$ now has $K \times H \times W$ rows, too many for `jacrev` on a real image, but Monte Carlo doesn't need them: one JVP per sample gives a sample of every pixel's logits at once.
 #
 # A small conv net labels each pixel of a smooth random image by its brightest channel.
 # For conv nets, we take the exact diagonal: KFAC's diagonal can be far from it with strides, pooling or upsampling (see [Conventions](../conventions.qmd#kfac-on-convolutional-nets)).
@@ -556,7 +555,7 @@ seg_diag = hk.diagonal(seg, seg_batches, hk.Categorical(class_dim=1))
 print(seg_diag.fisher, seg_diag.mc_samples)
 
 # %% [markdown]
-# 256 pixels and 3 classes would take 768 backward passes per batch, so the diagonal is Monte Carlo, with 32 sampled labels per pixel.
+# Exact factors for 256 pixels and 3 classes would take 768 backward passes per batch, so `hk.diagonal` uses Monte Carlo factors, with 32 sampled labels per pixel.
 # The prior precision comes from the same marginal likelihood, now with the diagonal's eigenvalues, on a grid this time:
 
 # %%
@@ -614,8 +613,8 @@ print(
 )
 
 # %% [markdown]
-# A check: with a diagonal posterior, the variance of logit $k$ is exactly $\sum_p J_{kp}^2 \sigma_p^2$.
-# This net is small enough for the dense Jacobian of all $3 \times 256$ logits, so we compare with the sampled one:
+# With a diagonal posterior, the variance of logit $k$ is exactly $\sum_p J_{kp}^2 \sigma_p^2$.
+# This net is small enough for the dense Jacobian of all $3 \times 256$ logits, so we compare that with the sampled variance:
 
 # %%
 jac = jacrev(lambda p: functional_call(seg, p, (image,)))(seg_params)
@@ -653,14 +652,14 @@ plt.show()
 
 # %% [markdown]
 # The patch is bright in the variance map and mostly dark in the entropy.
-# The labels are a function of the input, so the MAP net labels the noise confidently, and its entropy shows nothing.
-# The variance shows that the weights that make those predictions are not pinned down by the data: inputs this large never appeared in training.
+# The labels are a function of the input, so the MAP net labels the noise confidently, and its entropy stays low.
+# The variance is high because the data constrain the weights that make those predictions only weakly: inputs this large never appeared in training.
 # For class probabilities per pixel, average the softmax of the sampled logits, or apply the probit pixel by pixel with each pixel's logit variances.
 #
 # For a regression net with a Gaussian likelihood, say a diffusion model's denoiser, the same map is the variance of each output pixel under the posterior, and adding $\sigma^2$ gives the predictive variance.
 #
 # ::: {.callout-tip}
-# For an LLM, $N$ is the number of sequences, as `total_weight` counts them, while the sums already run over every token of each sequence: the precision is still $N \bar G + \tau I$.
+# For an LLM, $N$ is the number of sequences, since `total_weight` counts sequences, while each sequence's terms already sum over its tokens: the precision is still $N \bar G + \tau I$.
 # `torch.func.jvp` needs every op of the model to support forward-mode autograd; for a Hugging Face model, load it with `attn_implementation="eager"`.
 # :::
 #

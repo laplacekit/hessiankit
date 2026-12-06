@@ -29,9 +29,11 @@ e, k = both.ekfac["2"], both.kron["2"]
 print(e.qa.shape, e.qg.shape, e.scale.shape)
 
 # %% [markdown]
-# `both.kron` is the first pass, what `hk.kfac` gives (with 32 samples when it goes Monte Carlo), and `both.ekfac` the second: the eigenbases `qa` and `qg`, and `scale`, the GGN's diagonal in them, laid out like `[W, b]` and summed over the batches like everything else.
-# A change of basis keeps the trace, so the scale sums to the trace of the GGN block, which the diagonal gives us.
-# KFAC's eigenvalues don't:
+# `both.kron` is the first pass, the KFAC factors of `hk.kfac` (with 32 Monte Carlo samples instead of 4, when exact factors would take too many passes).
+# `both.ekfac` is the second pass: the eigenbases `qa` and `qg`, and `scale`, the GGN's diagonal in them.
+# `scale` has the shape of `[W, b]` and is a sum over the batches, like every other result.
+# A change of basis keeps the trace, so `scale` sums to the trace of the GGN block, which we get from `hk.diagonal`.
+# The sum of KFAC's eigenvalues doesn't:
 
 # %%
 exact = hk.diagonal(model, batches, hk.Categorical()).diagonal["2"].flat().sum()
@@ -39,8 +41,9 @@ print(f"exact {exact:.2f}, EKFAC {e.scale.sum():.2f}")
 print(f"KFAC {k.g.trace() * k.a.trace() / k.total_weight:.2f}")
 
 # %% [markdown]
-# The second pass needs the same output Hessian as the first: the same Fisher, and with Monte Carlo the same samples and draws.
-# `hk.ekfac` uses the same in both passes, with 32 samples per example when it goes Monte Carlo (`hk.MC_SAMPLES["ekfac"]`), and `batches` must be something we can go through twice, a list or a `DataLoader`.
+# The second pass needs the same output Hessian as the first: the same Fisher and, with Monte Carlo, the same number of samples and the same sampled labels.
+# `hk.ekfac` uses the same in both passes; when it uses Monte Carlo, that is 32 samples per example (`hk.MC_SAMPLES["ekfac"]`).
+# It goes through `batches` twice, so `batches` must be a list or a `DataLoader`, not a generator.
 #
 # ## An EKFAC Laplace posterior
 #
@@ -58,7 +61,7 @@ dense = q @ torch.diag(precision.flatten()) @ q.T
 print(torch.allclose(variance.flatten(), torch.linalg.inv(dense).diagonal()))
 
 # %% [markdown]
-# For a grouped convolution, the bases and the scale are stacked per group, as KFAC's factors are, and the same code runs with `.mT` for `.T`.
+# For a grouped convolution, the bases and the scale have a leading group axis, as KFAC's factors do, and the same code runs with `.mT` for `.T`.
 # [From factors to predictions](predictions.py#ekfac) takes the EKFAC posterior through to the predictive, and [Low-rank](low_rank.py) keeps only its largest eigenvalues.
 #
 # ::: {.callout-note collapse="true" title="The math"}

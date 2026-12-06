@@ -104,8 +104,9 @@ class OutputFactors:
         """Zero the factors where `mask` is False.
 
         This zeroes output-side factors only. It is not the padding mask of the reductions:
-        a masked position still counts toward the number of positions and the total
-        weight. Padding and void outputs go to `compute(masks=..., output_mask=...)`.
+        a masked position is still included in the number of positions and the total
+        weight. To leave out padding or void labels, pass `masks` or `output_mask` to
+        `compute`.
 
         Args:
             mask: Boolean, broadcastable to `[N, *output_shape]`.
@@ -259,8 +260,8 @@ def categorical(
         f: Logits `[N, ...]`, the class axis at `class_dim`, any other axes positions.
         kind: `"exact"`, `"mc"` or `"empirical"`.
         targets: Class indices in `[0, C)` of `f`'s shape without the class axis. Needed
-            for `"empirical"`; checked whenever given, for every kind, so a void label
-            (255, -100) raises instead of counting.
+            for `"empirical"`; checked whenever given, for every kind, so a void
+            label (255, -100) raises instead of being read as a class.
         generator: Random generator for `"mc"`. Labels are drawn with `torch.multinomial`
             over the logits flattened to `[(N, *positions), C]`, in that order.
         mc_samples: Number of draws `S` for `"mc"`.

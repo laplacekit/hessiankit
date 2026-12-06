@@ -61,10 +61,11 @@ print(hk.plan(model, batches[0], likelihood, **options))
 # `position_mask` returns the attention mask, so padded tokens add nothing to any factor.
 #
 # The layers are the `nn.Linear` inside each adapter and the head that peft trains; the frozen BERT weights don't require grad, so `plan` doesn't list them, not even as uncovered.
-# The adapters see 12 tokens per sequence while the output has one position, so KFAC picks its form per adapter by `r`.
+# The adapters run on 12 tokens per sequence while the output has one position, so `hk.kfac` picks KFAC's form per adapter: expand treats each token as an example, reduce sums the tokens first.
+# It picks from the coherence `r`, which measures how much the output gradients at the tokens add up.
 # The value adapters get reduce: attention averages the values, so their tokens add up in the output.
 # Their `r` of about 7 lies between 2 and 8, where the better form is unclear, so `plan` marks them with `*` and prints the `form` mapping that would give just those adapters expand.
-# The query adapters get expand, since their tokens' gradients don't add up ($r \approx 1$). In the last layer only the `[CLS]` token's query reaches the head, so its $A$ counts that token alone.
+# The query adapters get expand, since their tokens' gradients don't add up ($r \approx 1$). In the last layer only the `[CLS]` token's query reaches the head, so its $A$ uses that token alone.
 # Three classes take three backward passes per batch, so the Fisher is exact.
 #
 # Then we compute KFAC:
@@ -98,6 +99,6 @@ print(all(same))
 # %% [markdown]
 # ## When to override
 #
-# - Without `position_mask`, the padded tokens count in every adapter's $A$ and in its number of positions. Always pass the attention mask when there is padding.
-# - `form="reduce"` sums each sequence's tokens on every layer, the form [Eschenhagen et al. (2023)](https://arxiv.org/abs/2311.00636) derive for one loss per sequence. It warns on a layer whose tokens cancel: adapters on the keys would get a zero $G$, since a softmax doesn't change when every key moves by the same vector.
+# - Without `position_mask`, the padded tokens go into every adapter's $A$ and its number of positions. Always pass the attention mask when there is padding.
+# - `form="reduce"` sums each sequence's tokens on every layer, the form [Eschenhagen et al. (2023)](https://arxiv.org/abs/2311.00636) derive for one loss per sequence. It warns on a layer whose token gradients cancel: adapters on the keys would get a zero $G$, since a softmax doesn't change when every key moves by the same vector.
 # - `nn.MultiheadAttention`, `nn.Embedding` and GPT-2's `Conv1D` have no rule; trainable parameters in them are listed under `uncovered`. Pass `rules=` with a [rule of your own](../quickstart/layers.py) to cover them.

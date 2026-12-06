@@ -4,9 +4,9 @@
 # jupyter: python3
 # ---
 #
-# For any other likelihood, compute its Hessian in the output and pass it to `hk.from_dense`.
+# For any other likelihood, we compute its Hessian with respect to the output and pass it to `hk.from_dense`.
 # Here is the Student-t with $\nu = 3$ degrees of freedom.
-# Its Hessian is negative for large residuals, so some factors carry the sign $-1$:
+# Its Hessian is negative for large residuals, so some output factors carry the sign $-1$; we call them signed factors:
 
 # %%
 import torch
@@ -66,7 +66,7 @@ print(huber.factors(pred, obs, fisher="exact").dense()[0])
 #
 # The Student-t above is not convex, and `hk.FromLoss(student_t)` with `fisher="exact"` gives the same signed factors as `hk.from_dense`.
 # `hk.diagonal` takes them, but `hk.kfac` refuses them.
-# With `fisher="empirical"`, `FromLoss` gives the loss gradient, which has no signs, and `hk.kfac` takes it.
+# With `fisher="empirical"`, `FromLoss` gives the loss gradient, which carries no negative signs, and `hk.kfac` accepts it.
 # We can also use the Fisher, which is positive semidefinite.
 # For the Student-t it is $(\nu + 1) / ((\nu + 3) \sigma^2)$ on the diagonal, here with $\sigma = 1$, and `hk.FromHessian` takes it:
 
@@ -84,10 +84,10 @@ print(fisher_t.factors(mean, target, fisher="exact").signs)
 # %% [markdown]
 # `hk.FromHessian` gives only `fisher="exact"`, and `hk.FromLoss` gives `"exact"` and `"empirical"`: a loss has no distribution to draw Monte Carlo labels from.
 #
-# ## Signed factors in the front door
+# ## Signed factors with the one-call functions
 #
-# We fit a small regression net with the Student-t loss.
-# The diagonal and the dense blocks take the signed factors, and KFAC refuses them:
+# We take a small regression net with the Student-t loss.
+# `hk.diagonal` and `hk.dense` accept the signed factors, and `hk.kfac` refuses them:
 
 # %%
 reg = (

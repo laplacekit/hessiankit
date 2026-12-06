@@ -1,11 +1,12 @@
 """Likelihoods: output factors together with the output's event axes and void labels.
 
 A likelihood says which axes of the model output form one event (the classes of a
-pixel, the channels of a Gaussian image) and which are positions. It builds the output
-mask from void labels (`ignore_index`), in the form `compute(output_mask=...)` takes, and
-gives factors in which void positions are zero. The factors come from the helpers
-`categorical`, `bernoulli`, `gaussian` and `from_dense`; void labels are replaced by a
-valid one before a helper sees them.
+pixel, the channels of a Gaussian image) and which are positions. Void labels are target
+values that the loss ignores, set by `ignore_index` (-100 for padding tokens, 255 for
+unlabeled pixels). A likelihood builds the output mask from them, in the form
+`compute(output_mask=...)` takes, and gives factors that are zero at their positions. The
+factors come from the helpers `categorical`, `bernoulli`, `gaussian` and `from_dense`;
+void labels are replaced by a valid one before they are passed to a helper.
 """
 
 import math
@@ -33,7 +34,7 @@ _ALL: frozenset[Fisher] = frozenset(get_args(Fisher))
 
 @runtime_checkable
 class Likelihood(Protocol):
-    """What the front door needs from a likelihood.
+    """What `kfac` and the other one-call functions need from a likelihood.
 
     `f` is the model output `[N, ...]`, the batch axis first. Axes after the batch axis that
     are not event axes are positions (tokens, pixels).
@@ -111,7 +112,7 @@ class Categorical:
         ignore_index: The void label (`-100` for padding tokens, `255` for void pixels).
             Positions with it get zero factors and `False` in the output mask. `None` when
             no label is void. Any other label outside `[0, C)` raises `FactorError`, for
-            every Fisher, so a void label never counts as a class by mistake.
+            every Fisher, so a void label is never read as a class by mistake.
 
     Examples:
         >>> import torch, hessiankit as hk
@@ -565,9 +566,10 @@ class FromLoss:
     The Hessian in `f_i` is `torch.func.vmap` of `torch.func.hessian(loss)` over the batch
     and position axes, and the factors are `FromHessian`'s: signed when the loss is not
     convex in `f`. The loss must run under `vmap`: no `.item()`, and no Python `if` on a
-    tensor's value (`torch.where` works). Nothing is void: a void label that the loss
-    ignores gives a zero Hessian, but still counts in KFAC's `A` and in `total_weight`. Pass
-    `position_mask` to drop such positions, or use `hk.Categorical`'s `ignore_index`.
+    tensor's value (`torch.where` works). No label is void: a label that the loss
+    ignores gives a zero Hessian, but is still included in KFAC's `A` and in
+    `total_weight`. Pass `position_mask` to drop such positions, or use
+    `hk.Categorical`'s `ignore_index`.
 
     Attributes:
         loss: The loss of one example (position), a function of `f_i` and `y_i`, or a

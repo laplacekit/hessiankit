@@ -182,13 +182,17 @@ QUICKSTART = [
             "quickstart/low_rank.py",
         ],
     ),
-    "quickstart/masks.py",
-    "quickstart/predictions.py",
-    "quickstart/by_hand.py",
-    "quickstart/differentiating.py",
-    "quickstart/layers.py",
-    "quickstart/extending.py",
-    "conventions.qmd",
+    (
+        "More",
+        [
+            "quickstart/masks.py",
+            "quickstart/predictions.py",
+            "quickstart/by_hand.py",
+            "quickstart/differentiating.py",
+            "conventions.qmd",
+        ],
+    ),
+    ("Extending", ["quickstart/layers.py", "quickstart/extending.py"]),
 ]
 
 

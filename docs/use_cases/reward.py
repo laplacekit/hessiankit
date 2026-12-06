@@ -6,7 +6,7 @@
 #
 # A reward model gives one number per answer and learns from pairs: two answers and which one a person preferred.
 # A Laplace approximation gives each reward an error bar, and **hessiankit** gives it the Hessian approximation.
-# On pairs, KFAC's reduce form gives a zero $G$, and the default takes the expand form instead.
+# On pairs, KFAC's reduce form gives a zero $G$, so `hk.kfac` picks the expand form by itself.
 
 # %%
 import warnings
@@ -38,7 +38,7 @@ print(hk.plan(scorer, batches[0], likelihood, forward=difference))
 
 # %% [markdown]
 # The two answers of a pair are two positions of each layer ($T = 2$), and the output, the difference of their rewards, has one position.
-# With one output position, KFAC picks its form per layer by `r`, which says how much the gradients at the two answers add up: 2 if they were the same, 0 if they cancel.
+# With one output position, `hk.kfac` picks KFAC's form per layer from the coherence `r`, which measures how much the gradients at the two answers add up: 2 if they were the same, 0 if they cancel.
 # Here they cancel, so `r` is about 0 and KFAC takes expand, which treats the two answers as separate examples:
 
 # %%
@@ -49,7 +49,7 @@ print(result.kron["2"].g)
 # %% [markdown]
 # The reduce form, `form="reduce"`, sums each layer's output gradients over its positions first.
 # Here that sum cancels: the two answers enter the output with opposite signs, so the head's gradients at them are equal and opposite, and its $G$ is zero.
-# Forced, it warns for each layer whose `r` is below 0.1, here only the head:
+# Given `form="reduce"`, `hk.kfac` warns for each layer whose `r` is below 0.1, here only the head:
 
 # %%
 with warnings.catch_warnings(record=True) as caught:
@@ -62,11 +62,11 @@ print(reduce.kron["2"].g)
 print(caught[-1].message)
 
 # %% [markdown]
-# A zero $G$ would leave the head's posterior at the prior, as if the data said nothing about it.
-# The output's shape can't show this, so the default checks `r`.
+# A zero $G$ would leave the head's posterior at the prior, as if the data carried no information about it.
+# The output's shape alone can't show this, so `hk.kfac` computes `r` on the first batch.
 #
-# The exact diagonal has no form to choose, and it gives a check.
-# The head's bias adds the same number to both rewards, so it cancels in the difference, and the data say nothing about it: its diagonal is zero, while its weights' is not.
+# `hk.diagonal` is exact and has no form to choose, so we use it as a check.
+# The head's bias adds the same number to both rewards, so it cancels in the difference, and the likelihood doesn't depend on it: its diagonal is zero, while its weights' is not.
 
 # %%
 diag = hk.diagonal(scorer, batches, likelihood, forward=difference)
@@ -83,5 +83,5 @@ print(diag.diagonal["2"].bias, diag.diagonal["2"].weight.abs().max())
 #
 # ## When to override
 #
-# - Leave `form` alone: the default takes expand here. `form="reduce"` gives the head a zero $G$ and warns. For the diagonal without KFAC's approximation, use `hk.diagonal`, which is exact.
-# - Score both answers in one call, as positions `[N, 2, ...]`. A `forward` that calls the model once per answer runs every layer twice, and the defaults then leave every layer out (`ran 2 times` in `plan`).
+# - Leave `form` alone: `hk.kfac` picks expand here. `form="reduce"` gives the head a zero $G$ and warns. For the diagonal without KFAC's approximation, use `hk.diagonal`, which is exact.
+# - Score both answers in one call, as positions `[N, 2, ...]`. A `forward` that calls the model once per answer runs every layer twice, and `hk.kfac` then leaves every layer out, since each ran twice (`ran 2 times` in `plan`).

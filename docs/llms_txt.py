@@ -75,11 +75,12 @@ GOTCHAS = [
     " switches to Monte Carlo; `result.fisher` and `result.mc_samples` say"
     " which.",
     "- KFAC's form: with one output position, a layer takes reduce when its"
-    " gradients add up over its positions (coherence `r > 4`, a pooled CNN),"
-    " else expand; with several output positions (tokens, pixels), expand."
+    " gradients add up over its positions, as in a pooled CNN (coherence `r`,"
+    " the trace of reduce's `G` over expand's, above 4), else expand; with"
+    " several output positions (tokens, pixels), expand."
     " `hk.plan` marks layers with `2 <= r <= 8` with `*`, where the better"
     " form is unclear, and prints `form={layer: form}` to flip only those;"
-    " layers a `form` mapping leaves out keep the default's choice."
+    ' layers a `form` mapping leaves out keep the choice of `form="auto"`.'
     ' A forced `form="reduce"` warns where the gradients cancel (reward'
     " pairs, attention keys). `result.kron[name].form` records it.",
     "- Hugging Face causal-LM labels are unshifted: shift them (label `t` is"
@@ -98,18 +99,19 @@ DESCRIPTIONS = {
     "index.qmd": "What **hessiankit** computes, and a first example.",
     "why.qmd": "Why another library: what the Laplace approximation needs,"
     " and how other libraries compare.",
-    "quickstart/basics.py": "The front door: `hk.kfac`, `hk.diagonal`,"
-    " `hk.plan`, the defaults and their overrides.",
+    "quickstart/basics.py": "One call over all batches: `hk.kfac`,"
+    " `hk.diagonal`, `hk.plan`, the defaults and how to override them.",
     "quickstart/factors.py": "The GGN from exact output factors: the loss"
     " Hessian in the outputs as a sum of outer products, likelihood objects.",
     "quickstart/fisher.py": 'The Fisher by Monte Carlo (`fisher="mc"`):'
-    " when the front door picks it, `mc_samples`, generators.",
+    " when `hk.kfac` and the other one-call functions pick it, `mc_samples`,"
+    " generators.",
     "quickstart/empirical.py": "The empirical Fisher"
     ' (`fisher="empirical"`): the gradient outer product, and how far it is'
     " from the GGN.",
     "quickstart/any_loss.py": "Any loss: `hk.from_dense`, `hk.FromLoss`,"
     " `hk.FromHessian`, and the signed GGN of a loss that isn't convex.",
-    "quickstart/diagonal.py": "The GGN diagonal (`hk.diagonal`), then by"
+    "quickstart/diagonal.py": "The GGN diagonal (`hk.diagonal`), then with"
     " `hk.compute`: several positions, signed factors, models that return"
     " more than a tensor.",
     "quickstart/kfac.py": "KFAC (`hk.kfac`): its factors, expand and"
@@ -126,7 +128,8 @@ DESCRIPTIONS = {
     " low-rank blocks to a"
     " posterior, the prior precision by marginal likelihood, and linearized"
     " predictions (probit, Monte Carlo, per-pixel variance), in plain torch.",
-    "quickstart/by_hand.py": "`hk.compute`: one batch, every choice by hand.",
+    "quickstart/by_hand.py": "`hk.compute`: one batch, with every choice"
+    " passed in.",
     "quickstart/differentiating.py": "Gradients through the result, for"
     " marginal-likelihood training (`create_graph=True`).",
     "quickstart/layers.py": "A `LayerRule` for a layer type without one, and"
@@ -145,7 +148,7 @@ DESCRIPTIONS = {
     "use_cases/llm.py": "A causal LM with LoRA: shifted labels, `-100` on the"
     " prompt, Monte Carlo over a vocabulary.",
     "use_cases/segmentation.py": "A SegFormer: logits `[N, C, H, W]`, void"
-    " pixels, upsampled outputs, a finer mask by hand.",
+    " pixels, upsampled outputs, and a finer mask per layer.",
     "use_cases/diffusion.py": "A denoiser with a Gaussian likelihood over"
     " pixels, and how far KFAC is from the exact diagonal.",
     "use_cases/reward.py": "A reward model on preference pairs: why KFAC's"
@@ -155,8 +158,8 @@ DESCRIPTIONS = {
 # The reference's pages that hold several names.
 REFERENCE_PAGES = {
     "index": "Every public name, by section.",
-    "front_door": "`kfac`, `ekfac`, `diagonal`, `estimate` and `plan`: one"
-    " call over the batches, with defaults.",
+    "one_call": "The one-call functions `kfac`, `ekfac`, `diagonal`, `dense`"
+    " and `estimate`, which take all the batches with defaults, and `plan`.",
     "likelihoods": "The built-in likelihoods: `Categorical`, `Bernoulli`,"
     " `Gaussian`, `FromHessian`, `FromLoss`.",
 }

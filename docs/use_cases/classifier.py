@@ -35,12 +35,14 @@ likelihood = hk.Categorical()
 print(hk.plan(model, batches[0], likelihood))
 
 # %% [markdown]
-# `plan` covers the two convolutions, the `BatchNorm2d` and the linear head.
+# The layers `plan` picks are the two convolutions, the `BatchNorm2d` and the linear head.
 # A convolution has one position per output pixel ($T = 256$ and $64$).
-# The global average pool sums the pixels into one output, so their output gradients point the same way, and their coherence `r` (an estimate of how much they add up) is far above the threshold of 4.
-# KFAC takes its reduce form for both convolutions and the `BatchNorm2d`, which sums the pixels' gradients before the outer product. Expand would count each pixel as an example with $1/T$ of the gradient, and its $G$ would come out up to $T$ times too small.
+# The global average pool averages the pixels into one output, so their output gradients point the same way.
+# `plan` measures this with each layer's coherence `r`: about $T$ when the gradients at all $T$ positions agree, near 0 when they cancel.
+# Here `r` is far above 4, the threshold above which `hk.kfac` uses KFAC's reduce form.
+# So KFAC takes reduce for both convolutions and the `BatchNorm2d`, which sums the pixels' gradients before the outer product. The expand form would treat each pixel as an example with $1/T$ of the gradient, and its $G$ would come out up to $T$ times too small.
 # Ten classes take ten backward passes per batch, so the Fisher is exact.
-# The `BatchNorm2d` has a scale and a shift per channel, so its $A$ and $G$ are one $2 \times 2$ and one $1 \times 1$ per channel. It needs eval mode: in training mode its rule refuses it, and `plan` lists it as uncovered.
+# The `BatchNorm2d` has a scale and a shift per channel, so its $A$ and $G$ are one $2 \times 2$ and one $1 \times 1$ per channel. It needs eval mode: in training mode its rule rejects it, and `plan` lists it as uncovered.
 #
 # `hk.kfac` and `hk.diagonal` take the same arguments:
 
@@ -75,4 +77,4 @@ print(torch.allclose(head.weight, weight), torch.allclose(head.bias, bias))
 # - More than 64 classes switch the Fisher to Monte Carlo, with four samples per example for KFAC and 32 for the diagonal; pass `mc_samples=` for more, or `fisher="exact"` for one backward pass per class.
 # - Frozen layers are left out by default. To leave out trainable ones, list the layers you want.
 # - For a diagonal posterior, take `hk.diagonal`, not the diagonal of KFAC: on conv nets the two can be far apart ([Conventions](../conventions.qmd#kfac-on-convolutional-nets)).
-# - `form="expand"` treats each pixel as an example on every layer. It is what the default takes when the classifier has no pool and the pixels feed the head through a `Flatten`, where their gradients don't add up; [Conventions](../conventions.qmd#the-front-doors-form) has the numbers.
+# - `form="expand"` treats each pixel as an example on every layer. It is what `hk.kfac` picks by itself when the classifier has no pool and the pixels feed the head through a `Flatten`, where their gradients don't add up; [Conventions](../conventions.qmd#kfac-form) has the numbers.

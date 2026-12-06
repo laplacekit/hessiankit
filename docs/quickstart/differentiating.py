@@ -127,7 +127,7 @@ print(f"delta {log_delta.exp().item():.3f}")
 # With `create_graph=True`, `compute` calls `factors` on the outputs with their graph.
 # The Gaussian factors here don't depend on the outputs, but categorical and Bernoulli factors do, and the gradient goes through them too, so the output Hessian $H_n(f)$ is differentiated along with the Jacobians.
 # A `sigma` that requires grad gets a gradient as well.
-# `weights`, `masks` and `output_mask` are constants.
+# `weights`, `masks` and `output_mask` are treated as constants.
 # :::
 #
 # ::: {.callout-note collapse="true" title="The math"}

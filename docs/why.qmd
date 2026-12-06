@@ -16,11 +16,11 @@ Here is what that means, next to what optimization and geometry libraries do.
 | The Hessian once, at a fixed point (the MAP), over the whole dataset | Every step, on one batch | Spectra, traces |
 | Exact sums over the data, deterministic, in float64 when asked | Running averages, damping, float32 | Matrix-free products |
 | Positive semidefinite approximations (GGN, Fisher) by default | The Fisher or the GGN too, damped | The Hessian |
-| The raw statistic, which the posterior inverts and scales | Inverse updates inside the library | Eigenvalues only |
+| The unscaled sum, which the posterior scales and inverts | Inverse updates inside the library | Eigenvalues only |
 | Masks, per-example weights, sequence outputs, many outputs (vocabularies, pixels) | The mean loss over a batch | The mean loss over a batch |
 | Differentiable when asked (marginal-likelihood training) | No gradients through the statistics | |
 
-So `compute` returns sums with the total weight of the examples that counted, never averages, and never inverts or damps anything.
+So `compute` returns sums with the total weight of the examples included, never averages, and never inverts or damps anything.
 It never runs a data loop either: we give it one batch at a time and add the results.
 
 ## What we kept and what we avoided
@@ -30,22 +30,22 @@ It never runs a data loop either: we give it one batch at a time and add the res
 | [BackPACK](https://backpack.pt) | Layer structure makes exact diagonals cheap: for a linear layer, the weight diagonal is $\sum_n \sum_c (g_{nc} \odot g_{nc})(a_n \odot a_n)^\top$, never a per-example gradient. | Pushing the square root of the output Hessian through every module, so every module type needs hand-written Jacobian code. `extend(model)` changes the model, and the results are stored on the parameters. |
 | [ASDL](https://github.com/kazukiosawa/asdl) | Capture once: hooks save the inputs and output gradients of the layers with parameters, and the diagonal and the Kronecker factors both come from those. Exact, MC and empirical Fisher differ only in what is backpropagated. | Its optimizer side: global state, context managers, running statistics. (It also computes a Fisher in one call.) |
 | [Curvlinops](https://github.com/f-dangel/curvlinops) | Careful, tested numerics; KFAC expand and reduce; conventions written down. | The operator owns the data loop, and the loss is an `nn.Module`. No masks, no weights, and the class axis has to be dim 1. |
-| [nngeometry](https://github.com/tfjgeorge/nngeometry) | The representation (diagonal, KFAC, low rank) is apart from the code that computes it. | Its dense and low-rank representations go through per-example Jacobians, whose memory grows with examples times parameters times outputs. |
-| [laplace-torch](https://github.com/aleximmer/Laplace) | A front door with presets. | Several backends with different normalizations (a factor 2, sums against means). |
+| [nngeometry](https://github.com/tfjgeorge/nngeometry) | The representation (diagonal, KFAC, low rank) is separate from the code that computes it. | Its dense and low-rank representations go through per-example Jacobians, whose memory grows with examples times parameters times outputs. |
+| [laplace-torch](https://github.com/aleximmer/Laplace) | One call with presets. | Several backends with different normalizations (a factor 2, sums against means). |
 | [PyHessian](https://github.com/amirgholami/PyHessian) | Matrix-free tools work on any architecture. | Summaries of the Hessian, not the GGN (spectra, traces), and no structured blocks. |
 | [KFAC-JAX](https://github.com/google-deepmind/kfac-jax) | Finds the layers by tracing the graph, so functional layers are reached too. | Tracing, in the first release: hooks on modules work on any eager PyTorch model, so we use hooks. A functional layer, such as `F.linear` inside attention, has no module to hook and isn't reached. |
 
-That gives **hessiankit**'s design:
+**hessiankit**'s design follows from this.
 
 1. Autograd carries the gradients between layers, and hooks capture them at the layers with parameters. Only those layers need code of their own (a [rule](quickstart/layers.py)).
-2. One capture, many reductions: the diagonal and the KFAC factors come from the same inputs and output gradients.
-3. Output factors go in, not losses (see the [GGN](quickstart/factors.py) page). Masks and weights are arguments, not loss reductions.
+2. The inputs and output gradients are recorded once, and the diagonal and the KFAC factors are both computed from them.
+3. The input is output factors, vectors whose outer products sum to the loss Hessian in the model's outputs, rather than a loss (see the [GGN](quickstart/factors.py) page). Masks and weights are arguments, not part of the loss's reduction.
 4. Per-batch sums, and no data loop.
 5. Public torch API only, and a short list of supported layers: the parameters of other layers go to `result.uncovered`, and naming such a layer in `layers=` raises an error.
 
 ## What the others have
 
-**hessiankit** returns raw sums and stops there.
+**hessiankit** returns sums and nothing else.
 Curvlinops has matrix-free GGN, Hessian and Fisher operators, inverses of KFAC with damping, and trace and diagonal estimators.
 ASDL and BackPACK have per-example gradients and other quantities that come out of the same backward pass.
 If we need those, they are the better tools; [Your own approximation](quickstart/extending.py) shows how other approximations, KFOC and unit-wise blocks, sit on top of **hessiankit**.
@@ -58,9 +58,9 @@ On the setup of laplacekit's issue #17, a 784-256-128-10 MLP with 5,000 MNIST im
 |---|---|
 | `hk.compute`, exact GGN diagonal, float32 | 0.10 s |
 | `hk.compute`, KFAC, float32 | 0.08 s |
-| `hk.diagonal`, float64 sums (the front door's default) | 0.16 s |
+| `hk.diagonal`, float64 sums (its default) | 0.16 s |
 | BackPACK's `DiagGGNExact` | 0.03 s |
 
 The exact diagonal takes one backward pass per class, 10 here, while BackPACK pushes the 10 columns of the output Hessian's square root through the network once.
-`dtype=torch.float32` in the front door gives the float32 time.
+Passing `dtype=torch.float32` to `hk.diagonal` gives the float32 time.
 The benchmark is `bench/diag_mnist.py` in the repository, and it times all four rows.

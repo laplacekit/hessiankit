@@ -49,37 +49,40 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   torch loss module with `reduction="sum"`), gets the Hessian from
   `torch.func` and gives `fisher="exact"` and `"empirical"`. For a loss that
   isn't convex, `fisher="exact"` gives signed factors, which KFAC refuses;
-  `fisher="empirical"` has no signs, and KFAC takes it.
+  `fisher="empirical"` gives no signed factors, and KFAC takes it.
 - **Hugging Face models** take `forward=lambda m, x: m(**x).logits` (the
   call must return one tensor, batch first), and padded batches take
-  `position_mask=lambda x: x["attention_mask"]`, which deletes the padded
-  positions. For a causal LM, shift the labels (label `t` is token `t + 1`;
+  `position_mask=lambda x: x["attention_mask"]`, which removes the padded
+  positions from every factor. For a causal LM, shift the labels (label `t` is token `t + 1`;
   Hugging Face collators give them unshifted), not the logits, so the output
   keeps one position per token and the `-100` labels leave the prompt out of
   each layer's `A`. Void labels never zero a
-  hidden layer's output gradients: a prompt token feeds the answer through
-  attention, so `G` and the diagonal keep its terms.
+  hidden layer's output gradients, because a prompt token still feeds the
+  answer through attention; `G` and the diagonal keep its terms.
 - **KFAC form.** With several output positions per example (tokens,
   pixels), `form="auto"` (the default) takes expand on every layer. With
-  one, it computes both forms on the first batch and keeps reduce where the
-  output gradients' coherence `r` (the trace of reduce's `G` over expand's)
-  is above `hk.REDUCE_COHERENCE` (4): positions pooled into the output, where
-  expand's `G` is up to `T` times too small. Elsewhere it keeps expand: a
+  one, it computes both forms on the first batch and measures each layer's
+  coherence `r`, the trace of reduce's `G` over expand's: `T` when the output
+  gradients agree at all `T` positions of a layer, 1 when only one position
+  has them, near 0 when they cancel. Reduce is kept where `r` is above
+  `hk.REDUCE_COHERENCE` (4), as for positions pooled into the output, where
+  expand's `G` is up to `T` times too small. Elsewhere expand is kept: a
   last-token head, a reward pair `r(a) - r(b)`, and attention keys, whose
   gradients sum to zero over the positions. `result.kron[name]` records
   `form` and `coherence`. Between `r` = 2 and 8 the better form is unclear;
   `hk.plan` marks those layers with `*` and prints the `form={path: form}`
-  mapping that flips only them. `A` counts only the positions with a nonzero
-  output gradient, so a last-token head gets its last token's `A`.
+  mapping that flips only them. `A` sums only over the positions where the
+  layer's output gradient is nonzero, so a last-token head gets its last
+  token's `A`.
 - **Overrides:** `layers=`, `fisher=` (`"exact"`, `"mc"`, `"empirical"`),
   `mc_samples=`, `form=` (`"expand"` or `"reduce"` for every layer, or a
   mapping by layer path whose unlisted layers keep `"auto"`'s choice; a given
   reduce warns, `hk.HessiankitWarning`, for a layer whose gradients cancel).
-  For a finer mask per layer, call `hk.compute` (one batch, by hand) with
-  `masks=`.
+  For a finer mask per layer, call `hk.compute` (one batch, every choice
+  passed in) with `masks=`.
 - **Exact or Monte Carlo:** exact factors take one backward pass per output
   position and class (or entry of an event), and the default switches to
-  Monte Carlo above `hk.EXACT_MAX_PASSES` (64), counted on the first batch.
+  Monte Carlo above `hk.EXACT_MAX_PASSES` (64) passes on the first batch.
   Both target the same matrix.
   `hk.compute` with factors grouped `"columns"` gives Curvlinops' exact KFAC,
   which differs when positions interact (attention).
@@ -98,19 +101,22 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   auxiliary head). Trainable ones are reported, never dropped
   silently. A `LayerRule` passed through `rules=` covers a new layer type.
 - **Low precision:** bfloat16 and float16 models, and float32 models under
-  `torch.autocast`, run through every front door. The passes run in the
+  `torch.autocast`, run through `hk.kfac`, `hk.diagonal` and the other
+  one-call functions. The passes run in the
   model's dtype; the output factors, `from_dense`'s `eigh`, `plan`'s
   coherence and `testing.dense_ggn` work in at least float32; the products
   and sums run in `dtype=` (`hk.compute` without it: the output's dtype,
-  at least float32). The reuse check's tolerance comes from the dtype the
-  layer ran in (`_reuse_tolerance` in `_capture.py`): `1e-8` for float64,
+  at least float32). The gradient check (`check_reuse`) compares autograd's gradient of a layer's
+  parameters with the one rebuilt from the recorded inputs and output
+  gradients, and refuses the layer when they differ; its tolerance comes from
+  the dtype the layer ran in (`_reuse_tolerance` in `_capture.py`): `1e-8` for float64,
   else `max(1e-3, 2 * eps)`, so 0.0156 for bfloat16. `nn.LayerNorm` in
   bfloat16 or float16 isn't checked (`_skips_reuse_check`): torch's
   backward sums its gradients in that dtype and can be off by more than
   half at 65,536 rows. A plain `nn.LayerNorm` is covered anyway; a
   subclass is left out under `layers=None` and warns when named.
-  `tests/test_low_precision.py` checks each front door against float64
-  with the same rounded weights.
+  `tests/test_low_precision.py` checks the one-call functions against
+  float64 with the same rounded weights.
 - **Results are sums, not posteriors.** Divide by `total_weight` for the
   per-example average. A Laplace posterior's precision is
   `n_data * sum / total_weight + tau` for the diagonal, and
@@ -145,7 +151,7 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
 
 ## Extending hessiankit
 
-Three seams take new code, each a public protocol passed as an argument.
+There are three extension points, each a public protocol passed as an argument.
 There is no registry and no entry point.
 
 - **`LayerRule`** (`rules={**hk.DEFAULT_RULES, MyLayer: MyRule()}`): a layer
@@ -177,7 +183,7 @@ There is no registry and no entry point.
   `reference(block, layer)`, a function of the dense GGN block of each layer
   (`hessiankit.testing.dense_ggn`; `hessiankit.testing.matrix_order` reorders
   it into the gradient matrices' order). `position_mask=` runs every check
-  with deleted positions. The laws check only how states compose: pass a
+  with some positions removed. The laws check only how states compose: pass a
   reference. States are values (no in-place updates); `init` runs on the
   `meta` device in `hk.plan` and `hk.estimate`; fields from an earlier pass
   are cast to `layer.dtype` and `layer.device`. The built-ins are written
@@ -195,19 +201,20 @@ There is no registry and no entry point.
   (result types), `likelihoods.py` (likelihood objects), `reductions.py` (the
   `Reduction` protocol, `Capture`, `Layer`, `Requirements`, and the built-in
   `Diagonal`, `KFAC`, `EKFAC` and `Dense`), `compute.py` (`compute`, one
-  batch by hand, and the engine that feeds the reductions), `defaults.py`
-  (the default rule and `Plan`), `front.py` (`kfac`, `ekfac`, `diagonal`,
-  `dense`, `estimate`, `plan`, the front door), `lowrank.py` (`low_rank`, the
+  batch with every choice passed in, and the engine that feeds the
+  reductions), `defaults.py` (the defaults and `Plan`), `front.py` (the
+  one-call functions `kfac`, `ekfac`, `diagonal`, `dense` and `estimate`,
+  over all batches with defaults, and `plan`), `lowrank.py` (`low_rank`, the
   top eigenpairs of EKFAC or dense blocks across layers), `testing.py`
   (`check_reduction`, `dense_ggn`, `matrix_order`). Modules with a leading
   `_` hold internals: `_capture.py` (forward with hooks, backward per
   factor), `_reduce.py` (the diagonal's, KFAC's, EKFAC's and the dense
-  blocks' math, masks and weights), `_layers.py` (the front door's default
-  layers), `_form.py` (KFAC's form under `form="auto"`).
+  blocks' math, masks and weights), `_layers.py` (the default layers of
+  the one-call functions), `_form.py` (KFAC's form under `form="auto"`).
   `__init__.py` holds the docstring, the re-exports and `__all__`.
 - `tests/`: one file per topic. `tests/reference.py` builds dense references
   with `torch.func`, independent of the package. `tests/use_cases.py` holds
-  pure-torch stand-ins for the use cases (classifiers, LoRA, encoder, LM,
+  small pure-torch versions of the use-case models (classifiers, LoRA, encoder, LM,
   segmentation, diffusion, reward model). Curvlinops is a test-only
   reference.
 - `bench/`: benchmarks, not in CI. `bench/diag_mnist.py --data <MNIST root>`
@@ -254,11 +261,11 @@ make docs-pages  # Cloudflare's build: frozen outputs only, no torch, own .venv-
   library never divides by it.
 - **Masks and weights.** A weight `k` equals the example repeated `k` times. A
   masked position contributes nothing to any factor, to `T_n`, or to
-  `total_weight`; an example with no unmasked position does not count. Masks
-  derived from the output mask (void labels) touch only KFAC's `A`, `T_n` and
-  the example count, never the output gradients `d`: a position without a
+  `total_weight`; an example with no unmasked position gets weight 0. Masks
+  derived from the output mask (void labels) leave positions out of the count
+  (KFAC's `A`, `T_n` and the example count), never the output gradients `d`: a position without a
   loss can still feed the kept outputs. Explicit `masks` and `position_mask`
-  delete positions, `d` included.
+  remove positions from everything, `d` included.
 - **Errors name what is wrong.** Raise a `HessiankitError` subclass that says
   which layer, shape or option failed, and what to pass instead. A wrong option
   value is a `ConfigurationError` (also a `ValueError`), a wrong type an
@@ -268,8 +275,9 @@ make docs-pages  # Cloudflare's build: frozen outputs only, no torch, own .venv-
   raises; a value the math can't use (an out-of-range target) raises even when
   the computation wouldn't read it. A result that is computed as asked but is
   likely not what was meant (a model in training mode, a reduce form that
-  cancels) warns with `HessiankitWarning`. The front door records its choices
-  on the `Result` (`fisher`, `mc_samples`, `form`).
+  cancels) warns with `HessiankitWarning`. `hk.kfac`, `hk.diagonal` and the other
+  one-call functions record their choices on the `Result` (`fisher`,
+  `mc_samples`, `form`).
 - **Typing.** `ty` must be clean on `src`. Public names are typed; prefer
   fixing types over suppressions, and justify any `# ty: ignore[...]`.
 - **Tests first.** Every change comes with tests that fail before it. Compare

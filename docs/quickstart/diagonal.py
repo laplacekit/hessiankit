@@ -24,12 +24,12 @@ diag = hk.diagonal(model, [(x, y)], hk.Categorical())
 print(diag.diagonal["2"].weight.shape, diag.diagonal["2"].total_weight)
 
 # %% [markdown]
-# Underneath, `hk.diagonal` runs `hk.compute` with `diagonal=True` on each batch ([By hand](by_hand.py) starts there).
+# Underneath, `hk.diagonal` runs `hk.compute` with `diagonal=True` on each batch ([Calling `hk.compute`](by_hand.py) starts there).
 # Here we call `compute` ourselves, on a model with several positions per example, a likelihood with an indefinite Hessian, and a model that doesn't return a plain tensor.
 #
 # ## Several positions
 #
-# Every token has its own logits, so `categorical` with `grouping="full"` gives $T \times C$ factors per example.
+# Every token has its own logits, so `categorical` with `grouping="full"` (the default) gives $T \times C$ output factors per example, one backward pass each (output factors are explained on the [GGN](factors.py) page).
 
 
 # %%
@@ -47,7 +47,7 @@ print(torch.allclose(result.diagonal["0"].weight, diag.diagonal["0"].weight))
 # With several positions, a weight's gradient for one example is a sum over its positions, and that sum has to be squared as a whole.
 # So `compute` forms the per-example gradients of one layer at a time, a chunk of examples at a time.
 # `chunk_bytes` caps the size of a chunk (256 MiB by default).
-# It bounds the memory and leaves the numbers as they are:
+# It bounds the memory without changing the result:
 
 # %%
 small = hk.compute(
@@ -58,9 +58,9 @@ print(torch.allclose(small.diagonal["0"].weight, result.diagonal["0"].weight))
 
 # %% [markdown]
 # ::: {.callout-note}
-# The exact diagonal takes one backward pass per factor, and exact factors number as many as the outputs of an example: $T \times C$ here.
-# Its cost grows with the output size.
-# For long sequences or many classes, MC factors (`kind="mc"`) keep the number of passes at `mc_samples`.
+# The exact diagonal takes one backward pass per factor, and there are as many exact factors as outputs per example: $T \times C$ here.
+# So its cost grows with the output size.
+# For long sequences or many classes, Monte Carlo factors (`kind="mc"`) take `mc_samples` passes instead.
 # :::
 #
 # ::: {.callout-note collapse="true" title="The math"}
@@ -77,8 +77,8 @@ print(torch.allclose(small.diagonal["0"].weight, result.diagonal["0"].weight))
 #
 # ## Signed factors
 #
-# Factors from `hk.from_dense` can carry the sign $-1$ when the output Hessian is indefinite (the Student-t of the [Any loss](any_loss.py) page).
-# `compute` takes them as they are, so the result is the diagonal of $\sum_n J_n^\top H_n J_n$, which can be negative:
+# Output factors from `hk.from_dense` can carry the sign $-1$ when the output Hessian is indefinite; we call them signed factors (the Student-t of the [Any loss](any_loss.py) page).
+# `compute` keeps the signs, so the result is the diagonal of $\sum_n J_n^\top H_n J_n$, which can be negative:
 
 # %%
 nu = 3.0
@@ -129,8 +129,8 @@ except hk.CaptureError as error:
     print(error)
 
 # %% [markdown]
-# `call` picks the tensor out.
-# It gets every parameter and buffer of the model by name, and the inputs, and runs the model with them:
+# The `call` argument picks the tensor out.
+# It receives every parameter and buffer of the model by name, and the inputs, and runs the model with them:
 
 
 # %%

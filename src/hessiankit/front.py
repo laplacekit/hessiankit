@@ -1,10 +1,10 @@
-"""The front door: `kfac`, `ekfac`, `diagonal`, `dense`, `estimate` and `plan`, with defaults.
+"""The one-call functions `kfac`, `ekfac`, `diagonal`, `dense` and `estimate`, and `plan`.
 
 Each call takes the model, an iterable of batches and a likelihood, picks the layers, the
 Fisher and the KFAC form by the rule in `hessiankit.defaults` on the first batch, runs
 `compute` on every batch with those choices, and returns the sum. `estimate` does the same
 for any reductions, and `ekfac` runs `kfac` and then `estimate` with `EKFAC`. `plan`
-states the choices without computing.
+reports the choices without computing anything.
 """
 
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
@@ -37,7 +37,8 @@ from hessiankit.rules import DEFAULT_RULES, LayerRule
 Batch = tuple[Any, Tensor | None] | tuple[Any, Tensor | None, Tensor]
 """`(inputs, targets)` or `(inputs, targets, weights)`; `targets` may be `None`.
 
-`weights` are per-example weights `[N]`: a weight `k` counts the example `k` times.
+`weights` are per-example weights `[N]`: a weight `k` has the effect of repeating the
+example `k` times.
 """
 
 Forward = Callable[[nn.Module, Any], Tensor]
@@ -364,38 +365,41 @@ def kfac(
 ) -> Result:
     """KFAC factors of the model's layers, summed over the batches, with defaults.
 
-    The choices come from the first batch (see `plan`, which prints them): the layers,
+    The choices come from the first batch (see `plan`, which prints them): the layers;
     exact factors when they take at most `EXACT_MAX_PASSES` backward passes per batch (one
-    per output position and entry of an event, factors grouped `"full"`) else Monte Carlo
-    with `MC_SAMPLES["kfac"]` samples, and each layer's form. Exact and Monte Carlo
+    per output position and entry of an event, factors grouped `"full"`), else Monte Carlo
+    with `MC_SAMPLES["kfac"]` samples; and each layer's form. Exact and Monte Carlo
     target the same matrix: MC draws each position's label independently, and `"full"`
-    is its expectation. Every batch then goes through `compute` with them, and the results
-    are added: a later batch with more positions keeps the first batch's choice of exact or MC. The
-    model is never changed, and it runs in the mode it is in: call `model.eval()` first, or
-    batch statistics couple the examples and dropout makes the result random. A model with
+    is its expectation. Every batch then goes through `compute` with these choices, and the
+    results are added. A later batch with more positions keeps the first batch's choice of
+    exact or MC. The model is never changed, and it runs in the mode it is in: call
+    `model.eval()` first, or batch statistics couple the examples and dropout makes the
+    result random. A model with
     any module in training mode gets a `HessiankitWarning`, once per call.
 
     The form is expand on every layer when the output has several positions per example
     (tokens, pixels). With one, it is picked per layer on the first batch, from the
-    coherence `r` of the layer's output gradients `d_nte`:
+    coherence `r` of the layer's output gradients `d_nte`, which measures how much they
+    agree across the layer's positions `t`:
     `sum_n w_n sum_e ||sum_t d_nte||^2` over `sum_n w_n sum_e sum_t ||d_nte||^2`, the trace
     of reduce's `G` over expand's. Reduce when `r > REDUCE_COHERENCE` (positions pooled into
     the output, where expand's `G` is up to `T` times too small), else expand (one position
     reaching the output, or gradients that cancel, as for a pair `r(a) - r(b)` or attention
     keys). Both forms are computed on the first batch, so picking costs no extra backward
-    pass. Each `LayerKron` records its `form` and `coherence`. `A` and `T_n` count only
+    pass. Each `LayerKron` records its `form` and `coherence`. `A` and `T_n` include only
     the positions where the layer's output gradient is nonzero (`compute`'s
     `a_positions="support"`): a head that runs on every token, of which only the last
     reaches the output, gets the last token's `A`. An example the output gradients don't
-    reach at all (a head it doesn't use) keeps all its positions in `A`, since it still
-    counts in `total_weight`. A grouped convolution gets one `A` and one `G` per group,
+    reach at all (a head it doesn't use) keeps all its positions in `A`, since it is still
+    included in `total_weight`. A grouped convolution gets one `A` and one `G` per group,
     stacked on a leading axis (`LayerKron`).
 
-    Void labels (the likelihood's `ignore_index`) zero the output factors at their
-    positions, which then add nothing to `G` or the diagonal; they are also left out of a
-    layer's `A` and `T_n` when the layer has the output's positions. Their output gradients
-    at hidden layers stay, since a position without a loss can still feed the kept outputs
-    (attention, a 3x3 convolution), so `G` and the diagonal are those of the masked loss.
+    Void labels (the likelihood's `ignore_index`, such as -100 for padding tokens) zero the
+    output factors at their positions, which then add nothing to `G` or the diagonal; they
+    are also left out of a layer's `A` and `T_n` when the layer has the output's positions.
+    Their output gradients at hidden layers stay, since a position without a loss can still
+    feed the kept outputs (attention, a 3x3 convolution), so `G` and the diagonal are those
+    of the masked loss.
 
     `compute` with factors grouped `"columns"` gives Curvlinops' exact KFAC instead, which
     keeps the cross terms between positions. In the expand form it differs from `"full"`
@@ -412,8 +416,10 @@ def kfac(
         layers: Module paths to compute for. `None` picks every module whose class, or a
             parent class, has a rule, whose own parameters all require grad, which ran once
             on the first batch, which the output depends on, and which shares no parameter.
-            A subclass whose output isn't its parent's, found by the reuse check on the
-            first batch, is left out. A given list goes to `compute` as it is.
+            A subclass whose output isn't its parent's is left out: on the first batch,
+            autograd's gradient of its weight differs from the one its parent's rule builds
+            from the layer's input and output gradient (the gradient check,
+            `check_reuse`). A given list goes to `compute` as it is.
         fisher: `"auto"`, or `"exact"`, `"mc"` or `"empirical"`.
         mc_samples: Samples per example for `"mc"`; `None` takes `MC_SAMPLES["kfac"]`.
             With `fisher="exact"` or `"empirical"` it raises `ConfigurationError`.
@@ -428,15 +434,15 @@ def kfac(
             default is `model(inputs)`; for a Hugging Face model,
             `lambda m, x: m(**x).logits`.
         position_mask: `position_mask(inputs)` returns a mask `[N, T]` (the attention mask),
-            1 at positions to keep. Masked positions are deleted, as padding should be: in
+            1 at positions to keep. Masked positions are removed, as padding should be: in
             every layer with `T` positions they add nothing to `A`, `G`, the diagonal or
             `T_n`, and when the output has `T` positions it masks the output too, together
             with the likelihood's output mask. A layer whose positions match neither the
             output's, nor 1, nor this mask's (a downsampled convolution under void pixels)
-            counts all its positions of every example with an unmasked output in `A`.
+            includes in `A` all its positions of every example with an unmasked output.
             `plan` shows the mask of each layer. For a finer mask, call `compute` with
             `masks={...}`.
-        dtype: The dtype the sums accumulate in.
+        dtype: The dtype the results are summed in.
         generator: Random generator for `"mc"`. `None` uses a new one seeded 0 on every
             call, so results are reproducible.
         create_graph: Make the results differentiable in the model's parameters.
@@ -531,7 +537,7 @@ def ekfac(
         forward: `forward(model, inputs)` returns the output tensor.
         position_mask: `position_mask(inputs)` returns a mask `[N, T]` of positions to
             keep. See `kfac`.
-        dtype: The dtype the sums accumulate in.
+        dtype: The dtype the results are summed in.
         generator: Random generator for `"mc"`; `None` seeds a new one with 0 per pass.
         rules: Layer rules by module type.
 
@@ -634,7 +640,7 @@ def diagonal(
     factors grouped `"full"`), else Monte Carlo with `MC_SAMPLES["diagonal"]` samples. Call
     `model.eval()` first: a model in training mode gets a `HessiankitWarning`. With exact
     factors the result is the exact diagonal of the GGN of the loss summed over the kept
-    positions: void labels drop out of the loss, and `position_mask` deletes the padded
+    positions: void labels drop out of the loss, and `position_mask` removes the padded
     positions from every layer with as many positions as the mask.
 
     Args:
@@ -648,7 +654,7 @@ def diagonal(
         forward: `forward(model, inputs)` returns the output tensor.
         position_mask: `position_mask(inputs)` returns a mask `[N, T]` of positions to
             keep. See `kfac`.
-        dtype: The dtype the sums accumulate in.
+        dtype: The dtype the results are summed in.
         generator: Random generator for `"mc"`; `None` seeds a new one with 0.
         create_graph: Make the results differentiable in the model's parameters.
         rules: Layer rules by module type.
@@ -717,8 +723,9 @@ def dense(
     (`hk.FromLoss`), the blocks can be indefinite.
 
     Before any forward pass, it raises `ConfigurationError` when the blocks need more than
-    `DENSE_MAX_ENTRIES` entries in all. With `layers=None` it counts every module that has
-    a rule and whose parameters all train and are tied to no other module.
+    `DENSE_MAX_ENTRIES` entries in all. With `layers=None` it adds up the blocks of every
+    module that has a rule and whose parameters all require grad and are tied to no other
+    module.
     `plan(method="dense")` prints the memory.
 
     Args:
@@ -732,7 +739,7 @@ def dense(
         forward: `forward(model, inputs)` returns the output tensor.
         position_mask: `position_mask(inputs)` returns a mask `[N, T]` of positions to
             keep. See `kfac`.
-        dtype: The dtype the sums accumulate in.
+        dtype: The dtype the results are summed in.
         generator: Random generator for `"mc"`; `None` seeds a new one with 0.
         create_graph: Make the results differentiable in the model's parameters.
         rules: Layer rules by module type.
@@ -794,16 +801,14 @@ def estimate(
 ) -> Result:
     """Any reductions of the model's layers, summed over the batches, with the defaults.
 
-    The front door for a reduction of one's own (see `Reduction`). It applies the defaults
-    of `kfac` and `diagonal`, chosen on the first batch, to whatever `reductions` computes.
-    The layers, the
-    Fisher (exact or Monte Carlo with `MC_SAMPLES["estimate"]` samples, by the number of
-    backward passes), the factors' grouping (`"full"`, unless the reductions ask for
-    `"columns"` in `requires`), the masks, the
-    example weights and the seeded generator are those of `kfac`. Every batch goes through
-    `compute` with the reductions, and the results are added with their `merge`. Call
-    `model.eval()` first (training mode warns, as in `kfac`); `plan(..., reductions=...)`
-    shows the choices.
+    It runs reductions of one's own (see `Reduction`) with the defaults of `kfac` and
+    `diagonal`, chosen on the first batch. The layers, the Fisher (exact or Monte Carlo with
+    `MC_SAMPLES["estimate"]` samples, by the number of backward passes), the factors'
+    grouping (`"full"`, unless the reductions ask for `"columns"` in `requires`), the masks,
+    the example weights and the seeded generator are those of `kfac`. Every batch goes
+    through `compute` with the reductions, and the results are added with their `merge`.
+    Call `model.eval()` first (training mode warns, as in `kfac`);
+    `plan(..., reductions=...)` shows the choices.
 
     Args:
         model: The model.
@@ -811,8 +816,8 @@ def estimate(
         likelihood: The likelihood.
         reductions: Reductions by name, run in one pass per batch. `"diagonal"` takes an
             `hk.Diagonal`, `"kron"` an `hk.KFAC`, `"ekfac"` an `hk.EKFAC` and `"dense"` an
-            `hk.Dense`; any other name's states go to `Result.extra[name]`. KFAC's front
-            door with its form rule is `kfac`.
+            `hk.Dense`; any other name's states go to `Result.extra[name]`. For KFAC with
+            its automatic choice of form, call `kfac`.
         layers: Module paths, or `None` for the default (see `kfac`).
         fisher: `"auto"`, or `"exact"`, `"mc"` or `"empirical"`.
         mc_samples: Samples per example for `"mc"`; `None` takes `MC_SAMPLES["estimate"]`.
@@ -820,7 +825,7 @@ def estimate(
         forward: `forward(model, inputs)` returns the output tensor.
         position_mask: `position_mask(inputs)` returns a mask `[N, T]` of positions to
             keep. See `kfac`.
-        dtype: The dtype the sums accumulate in.
+        dtype: The dtype the results are summed in.
         generator: Random generator for `"mc"`; `None` seeds a new one with 0.
         create_graph: Make the results differentiable in the model's parameters.
         rules: Layer rules by module type.
@@ -884,15 +889,16 @@ def plan(
     """What `kfac`, `ekfac`, `diagonal`, `dense` or `estimate` would do, without computing.
 
     The model runs forward once, with its buffers cloned, to find the layers and the
-    output's shape, and one backward pass finds the layers it depends on and runs the reuse
-    check on the layers whose rule came from a parent class. For KFAC with one output
-    position per example, one more forward and backward pass, of a random combination of
-    the output factors, estimates each layer's coherence `r` and the form it implies; no
-    Hessian of the model is computed. For KFAC with the exact Fisher, the plan notes output
-    factors with negative signs, which `kfac` and `ekfac` refuse. The options are those
-    of `kfac` (`form` only with `method="kfac"` or `"ekfac"`); `generator` and
-    `create_graph` don't change the plan and are accepted so the same keywords work for
-    every call.
+    output's shape. One backward pass finds the layers the output depends on and, for each
+    layer whose rule came from a parent class, checks that autograd's weight gradient
+    matches the one the rule builds from the layer's input and output gradient (the
+    gradient check, `check_reuse`). For KFAC with one output position per example, one more
+    forward and backward pass, of a random combination of the output factors, estimates each
+    layer's coherence `r` and the form it implies; no Hessian of the model is computed. For
+    KFAC with the exact Fisher, the plan notes output factors with negative signs, which
+    `kfac` and `ekfac` refuse. The options are those of `kfac` (`form` only with
+    `method="kfac"` or `"ekfac"`); `generator` and `create_graph` don't change the plan and
+    are accepted so the same keywords work for every call.
     `method` is `"kfac"`, `"ekfac"` (KFAC's choices with `MC_SAMPLES["ekfac"]`, for its two
     passes, and the memory of the factors, bases and scale), `"diagonal"` or `"dense"` (the
     diagonal's choices, the memory of the blocks, and a note when `dense` would refuse

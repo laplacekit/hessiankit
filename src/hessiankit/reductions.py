@@ -28,7 +28,7 @@ KFACType = Literal["expand", "reduce"]
 """How KFAC treats several positions per example: expand them as examples, or sum them."""
 
 APositions = Literal["all", "support"]
-"""Which positions KFAC's `A` and `T_n` count: all counted ones, or only those where the
+"""Which positions KFAC's `A` and `T_n` include: all counted ones, or only those where the
 layer's output gradient is nonzero for some output factor."""
 
 ConvGroups = Literal["separate", "average"]
@@ -46,7 +46,7 @@ class Requirements:
             `FactorError` for such factors, naming the reduction, before any backward pass.
             KFAC needs a positive semidefinite output Hessian, so it sets `False`; the
             diagonal sets `True`.
-        grouping: How the front door (`hk.estimate`) groups exact output factors of several
+        grouping: How `hk.estimate` groups exact output factors of several
             positions for this reduction: `"full"` (one factor per position and column,
             exact for any reduction) or `"columns"` (fewer factors, exact for KFAC's expand
             form when positions don't interact, an approximation otherwise). `None` takes
@@ -70,10 +70,10 @@ class Layer:
         d_out: `D_out`, the output features (all groups).
         groups: `G`, the groups of output channels (a grouped convolution's `groups`; 1
             otherwise). Group `g` holds output features `g * D_out / G` to
-            `(g + 1) * D_out / G - 1`, and sees only its own inputs `x[:, :, g]`.
+            `(g + 1) * D_out / G - 1`, and depends only on its own inputs `x[:, :, g]`.
         has_bias: Whether the layer has a bias.
-        dtype: The dtype of the sums, `compute`'s `dtype`. `x` and `d` come in it.
-        device: The device of the sums. `meta` when `hk.plan` or `hk.estimate` sizes the
+        dtype: The dtype of the results, `compute`'s `dtype`. `x` and `d` come in it.
+        device: The device of the results. `meta` when `hk.plan` or `hk.estimate` sizes the
             states (see `Reduction`).
         num_parameters: `P`, the entries of the weight and the bias (a property).
     """
@@ -110,29 +110,29 @@ class Capture:
     The weighted, signed sum over examples, `sum_n weight_n sign_n grad_n grad_n^T`, is the
     layer's block of the GGN for this factor; summed over the factors and batches, the GGN.
 
-    Masks come in two kinds. A deleted position (an entry of `compute`'s `masks`, or the
-    front door's `position_mask`) is gone: zero in `x` (bias column included) and in `d`,
-    and 0 in `count_mask`. A position an output mask leaves out of the count (a void label
-    at the output layer's positions) keeps its `x` and `d`, since it can still feed kept
-    outputs, and is 0 in `count_mask` only. `count_mask` is what normalizers such as KFAC's
-    `A` and `T_n` should count.
+    Masks come in two kinds. A removed position (masked by an entry of `compute`'s `masks`,
+    or by the `position_mask` of `hk.kfac` and the other one-call functions) is zero in `x`
+    (bias column included) and in `d`, and 0 in `count_mask`. A position an output mask
+    leaves out of the count (a void label such as -100 at the output layer's positions)
+    keeps its `x` and `d`, since it can still feed kept outputs, and is 0 in `count_mask`
+    only. Normalizers such as KFAC's `A` and `T_n` should use `count_mask`.
 
     Under `create_graph`, `x` and `d` carry their graph, so a state built from them is
     differentiable in the parameters; `sign`, `weight`, `count_mask`, `positions` and
     `support` are constants.
 
     Attributes:
-        layer: The layer (`Layer`): its name, module, sizes and the dtype of the sums.
+        layer: The layer (`Layer`): its name, module, sizes and the dtype of the results.
         x: The inputs, `[N, T, G, D_in + 1]` with a column of ones last when the layer has a
-            bias, else `[N, T, G, D_in]`. Zero at deleted positions.
-        d: The output gradients for this factor, `[N, T, D_out]`. Zero at deleted
+            bias, else `[N, T, G, D_in]`. Zero at removed positions.
+        d: The output gradients for this factor, `[N, T, D_out]`. Zero at removed
             positions, and zero wherever the factor doesn't reach.
         sign: `[N]`, the factor's sign per example: +1, or -1 for factors of an indefinite
             output Hessian (only for a reduction whose `requires.signs_allowed`).
-        weight: `[N]`, the example weights, 0 for an example that doesn't count (no counted
-            position). A weight `k` stands for the example repeated `k` times.
-        count_mask: `[N, T]`, 1 at the positions that count and 0 elsewhere, in the dtype
-            of the sums.
+        weight: `[N]`, the example weights, 0 for an example with no counted position. A
+            weight `k` stands for the example repeated `k` times.
+        count_mask: `[N, T]`, 1 at the counted positions and 0 elsewhere, in the dtype of
+            the results.
         positions: `[N]`, `T_n = count_mask.sum(1)`, the counted positions per example.
         support: `[N, T]` bool, the positions where `d` was nonzero for this output factor
             or an earlier one of the batch. On the last factor (`last`), this covers every
@@ -301,7 +301,7 @@ class KFAC:
       `G = sum_n w_n sum_e (sum_t d_nte)(sum_t d_nte)^T`.
 
     `G` adds up over the output factors; `A` is taken once per batch, on its last factor,
-    so that with `a_positions="support"` it counts the positions any factor reached.
+    so that with `a_positions="support"` it includes the positions any factor reached.
     A grouped convolution (`G > 1` groups) gets one `A` and one `G` per group by default,
     from that group's inputs and output gradients, stacked on a leading axis (see
     `LayerKron`). Negative signs raise `FactorError` (`requires.signs_allowed` is `False`),
@@ -309,15 +309,14 @@ class KFAC:
 
     Attributes:
         form: `"expand"` or `"reduce"` for every layer, or a form by layer path.
-        a_positions: `"all"` counts every counted position in `A` and `T_n`, as Curvlinops
-            does. `"support"` counts only those where the layer's output gradient is nonzero
-            for some output factor (`Capture.support` on the last factor): a head that runs
-            on every token, of which only one reaches the output, gets that token's `A`. An
-            example with
-            no such position (a head it doesn't use, a ReLU layer with every unit off) keeps
-            all its counted positions, as with `"all"`, since it still counts in
-            `total_weight`. Neither changes `G` or `total_weight`. The front door uses
-            `"support"`.
+        a_positions: `"all"` includes every counted position in `A` and `T_n`, as Curvlinops
+            does. `"support"` includes only those where the layer's output gradient is
+            nonzero for some output factor (`Capture.support` on the last factor): a head
+            that runs on every token, of which only one reaches the output, gets that
+            token's `A`. An example with no such position (a head it doesn't use, a ReLU
+            layer with every unit off) keeps all its counted positions, as with `"all"`,
+            since it is still included in `total_weight`. Neither changes `G` or
+            `total_weight`. `hk.kfac` uses `"support"`.
         conv_groups: For a grouped convolution, `"separate"` gives each group its own
             factors, `A` `[G, D_in (+1), D_in (+1)]` and `G` `[G, D_out / G, D_out / G]`:
             the GGN approximated block-diagonally over the groups. The blocks between groups
@@ -325,7 +324,7 @@ class KFAC:
             KFAC's, as for an ungrouped layer. `"average"` averages the inputs over the
             groups and keeps one full `G` `[D_out, D_out]`, as Curvlinops 3.0.1 does; it is
             a cruder approximation (see Conventions). Layers with one group get the same
-            2-D factors either way. The front door uses `"separate"`.
+            2-D factors either way. `hk.kfac` uses `"separate"`.
 
     Examples:
         >>> import torch, hessiankit as hk
@@ -414,7 +413,7 @@ class KFAC:
         if self.a_positions == "support":
             reached = m * c.support.to(m.dtype)
 
-            # An example the output gradients never reach still counts in total_weight,
+            # An example the output gradients never reach is still in total_weight,
             # so it keeps all its counted positions in A, as "all" has them.
             none = (reached.sum(1) == 0).unsqueeze(1)
             m = torch.where(none, m, reached)
@@ -450,12 +449,12 @@ class EKFAC:
     signs. Under `compute(create_graph=True)` the scale is differentiable in the parameters
     and the bases stay fixed.
 
-    The bases are stacked per group, `[G, ...]`, for a grouped convolution with stacked
-    KFAC factors (`conv_groups="separate"`), and 2-D otherwise. 2-D bases on a grouped
+    The bases have a leading group axis, `[G, ...]`, for a grouped convolution with one pair of
+    KFAC factors per group (`conv_groups="separate"`), and 2-D otherwise. 2-D bases on a grouped
     convolution (`conv_groups="average"`) take the full gradient matrix `[D_out, D_in (+1)]`,
     group `g`'s rows from its own inputs `x[:, :, g]`.
 
-    `hk.ekfac` runs both passes with the same choices. By hand, run the second pass with the
+    `hk.ekfac` runs both passes with the same choices. With `compute`, run the second pass with the
     first's layers, `fisher`, `mc_samples` and generator (see "Your own approximation").
 
     Attributes:
@@ -479,7 +478,7 @@ class EKFAC:
 
     @classmethod
     def from_kfac(cls, kron: Mapping[str, LayerKron]) -> "EKFAC":
-        """The eigenbases of KFAC's factors, by `torch.linalg.eigh` (per group when stacked).
+        """The eigenbases of KFAC's factors, by `torch.linalg.eigh` (per group when grouped).
 
         The factors are detached first, so the bases carry no graph, also when the factors
         come from a `create_graph=True` call.
@@ -565,8 +564,8 @@ class Dense:
     `B = sum_n w_n sum_e s_ne g_ne g_ne^T`, `g_ne` the per-example gradient matrix
     `[D_out, D_in (+1)]` of output factor `e` (see `Capture`), flattened row by row. A
     grouped convolution gets the whole matrix, group `g`'s rows from its own inputs
-    `x[:, :, g]`, so the entries between groups are kept. It takes negative signs. The sums
-    run in `layer.dtype`, as the diagonal's.
+    `x[:, :, g]`, so the entries between groups are kept. It takes negative signs. The block
+    is summed in `layer.dtype`, as the diagonal is.
 
     A block holds `P^2` entries, `P` the layer's parameter count. `hk.dense` refuses blocks
     of more than `DENSE_MAX_ENTRIES` entries in all; this reduction, through `hk.estimate`

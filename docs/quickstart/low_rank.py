@@ -6,7 +6,7 @@
 #
 # A few large eigenvalues of a GGN block often carry most of its trace.
 # `hk.low_rank` keeps the top `k` eigenpairs of EKFAC's blocks or of the dense blocks, across all the layers we give it.
-# It works on a result, without another pass over the data.
+# It works on a result we already have, without another pass over the data.
 # We start from EKFAC, on every layer of an MLP:
 
 # %%
@@ -32,8 +32,8 @@ for name, layer in low.items():
     print(name, tuple(layer.vectors.shape), layer.values[:3])
 
 # %% [markdown]
-# The 20 pairs are shared between the layers: the largest eigenvalues of both layers, pooled, so a layer with smaller eigenvalues gets fewer pairs.
-# Each `LayerLowRank` holds orthonormal `vectors`, `[P, k_l]` in the order of the gradient matrix `[D_out, D_in + 1]`, and their `values`, sums over the data like the blocks, never divided by `total_weight`.
+# The 20 pairs are the 20 largest eigenvalues of both layers taken together, so a layer with smaller eigenvalues gets fewer pairs.
+# Each `LayerLowRank` holds orthonormal `vectors`, `[P, k_l]` in the order of the gradient matrix `[D_out, D_in + 1]`, and their `values`, sums over the data like the blocks, not divided by `total_weight`.
 #
 # From the dense blocks it works the same way.
 # How much of the trace do the top 20 keep?
@@ -48,7 +48,7 @@ trace = sum(block.matrix.trace() for block in dense.dense.values())
 print(f"{kept / trace:.1%} of the trace with 20 of {p} eigenvalues")
 
 # %% [markdown]
-# With every pair, nothing is left out, and $U \operatorname{diag}(\lambda) U^\top$ gives back the dense block:
+# With all pairs kept, $U \operatorname{diag}(\lambda) U^\top$ gives back the dense block:
 
 # %%
 everything = hk.low_rank(dense.dense, p)

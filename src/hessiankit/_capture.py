@@ -306,9 +306,9 @@ def check_reuse(
     when the layer's rule is wrong.
 
     Returns:
-        Whether the check said something. When both gradients are zero (an output factor
+        Whether the check was conclusive. When both gradients are zero (an output factor
         that doesn't reach the layer), or so small that they are mostly subnormal numbers of
-        the model's dtype, the check says nothing, and the caller tries the next factor.
+        the model's dtype, it is inconclusive, and the caller tries the next factor.
     """
 
     d, x = d.detach(), x.detach()
@@ -340,7 +340,7 @@ def check_reuse(
     # Autograd's gradient is stored in the model's dtype. Below its smallest normal number
     # the spacing is fixed at `tiny * eps`, so a gradient whose norm is under
     # `tiny * sqrt(numel)` is mostly rounding: a float16 output factor scaled by the square
-    # root of a zero eigenvalue, say. Such a factor says nothing, like a zero one.
+    # root of a zero eigenvalue, say. Such a factor is inconclusive, like a zero one.
     size = sum(mine.numel() for _, mine, _ in pairs)
     seen = bool(scale > tiny * size**0.5)
 
@@ -349,7 +349,7 @@ def check_reuse(
             raise FunctionalReuseError(
                 f"{full}: autograd's gradient differs from the one built from the layer's "
                 f"input and output gradient; is it used outside {layer.name}'s call "
-                f"(functional reuse or a tied weight), or does the layer's rule lay out its "
+                f"(functional reuse or a tied weight), or does the layer's rule arrange its "
                 f"inputs or grads in another order than the weight?{_parent_hint(layer)}"
             )
 

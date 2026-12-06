@@ -554,7 +554,9 @@ def test_a_layernorm_subclass_in_bfloat16_is_left_out_or_warns():
         "can't be checked in torch.bfloat16; run the model in float32" in plan.uncovered["1.weight"]
     )
 
-    with pytest.warns(hk.HessiankitWarning, match="1: the reuse check is skipped"):
+    with pytest.warns(
+        hk.HessiankitWarning, match=r"1: the gradient check \(check_reuse\) is skipped"
+    ):
         got = hk.diagonal(model, [(x, y)], hk.Gaussian(), layers=["0", "1", "2"])
 
     assert set(got.diagonal) == {"0", "1", "2"}

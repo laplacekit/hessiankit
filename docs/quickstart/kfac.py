@@ -24,7 +24,7 @@ kron = hk.kfac(model, [(x, y)], hk.Categorical()).kron["2"]
 print(kron.a.shape, kron.g.shape, kron.total_weight)
 
 # %% [markdown]
-# Underneath, `hk.kfac` runs `hk.compute` on each batch, after picking the layers, the Fisher and the form ([By hand](by_hand.py) starts there).
+# Underneath, `hk.kfac` runs `hk.compute` on each batch, after choosing the layers, exact or Monte Carlo factors, and the form (expand or reduce, below) on the first batch ([Calling `hk.compute`](by_hand.py) starts there).
 # Here we call `compute` ourselves and ask for KFAC with `kfac=`:
 
 
@@ -45,7 +45,7 @@ print(kron.a.shape, kron.g.shape, kron.total_weight)
 # Like the diagonal, both are sums over the batch, and `total_weight` is the number of examples that went in.
 # Divided by `total_weight`, they are the two Kronecker factors of the per-example average GGN block.
 #
-# `grouping="columns"` puts one class of every token in one factor, so there are 5 factors, one per class, instead of 60.
+# `grouping="columns"` puts one class of every token in one output factor, so there are 5 output factors, one per class, instead of 60.
 # That is what Curvlinops does for KFAC, and with it the factors here equal Curvlinops 3.0.1's.
 # The [conventions](../conventions.qmd) page has the formulas and the exact correspondence.
 #
@@ -89,8 +89,8 @@ for name in ["0", "2"]:
 #
 # ## Over a dataset
 #
-# Results add, as with the diagonal.
-# Here with the empirical Fisher, whose factors need the labels of each batch:
+# Results of several batches add with `+`.
+# Here we use the empirical Fisher, whose factors need the labels of each batch:
 
 # %%
 batches = [
@@ -112,7 +112,7 @@ print(total.kron["2"].total_weight)
 
 # %% [markdown]
 # `compute` calls `empirical` before it returns, so it sees the current `yb` either way.
-# The default argument `yb=yb` pins it anyway, in case the function is kept and called later.
+# The default argument `yb=yb` binds the current labels anyway, in case the function is kept and called later.
 #
 # ## A Kronecker Laplace posterior
 #
@@ -168,7 +168,7 @@ print(samples.shape)  # 4 samples of [W, b]
 #
 # ## Grouped convolutions
 #
-# A grouped convolution gives each group of channels its own weights, so **hessiankit** gives each group its own `a` and `g`, stacked on a leading axis.
+# A grouped convolution gives each group of channels its own weights, so **hessiankit** gives each group its own `a` and `g`, along a leading group axis `[G, ...]`.
 # We take a depthwise convolution, with 4 groups of one input channel and two output channels each:
 
 # %%
@@ -185,7 +185,7 @@ conv = hk.kfac(cnn.eval(), [(images, labels)], hk.Categorical()).kron["0"]
 print(conv.a.shape, conv.g.shape)  # [G, 1 * 3 * 3 + 1, ...], [G, 8 / G, 8 / G]
 
 # %% [markdown]
-# Group `i` holds output channels `2 i` and `2 i + 1`, and KFAC approximates its block of the per-example average GGN by $(g_i / W) \otimes (a_i / W)$, as above, and the blocks between groups by zero, though the GGN's aren't.
+# Group `i` holds output channels `2 i` and `2 i + 1`, and KFAC approximates its block of the per-example average GGN by $(g_i / W) \otimes (a_i / W)$, as above, and sets the blocks between groups to zero, although the GGN's aren't zero.
 # `torch.linalg.eigh` takes a stack of matrices, so the posterior is the code above, with the outer product of the eigenvalues taken per group:
 
 # %%
@@ -201,7 +201,7 @@ dense = dense + tau * torch.eye(dense.shape[0], dtype=dense.dtype)
 print(torch.allclose(variance.flatten(), torch.linalg.inv(dense).diagonal()))
 
 # %% [markdown]
-# Curvlinops 3.0.1 instead averages the patches over the groups and keeps one `g` for all output channels; `hk.KFAC(conv_groups="average")` gives that.
+# Curvlinops 3.0.1 instead averages the inputs over the groups and keeps one `g` for all output channels; `hk.KFAC(conv_groups="average")` gives that.
 # It is a coarser approximation, as the [conventions](../conventions.qmd#grouped-convolutions) show.
 #
 # [EKFAC](ekfac.py) keeps KFAC's eigenbases and replaces its eigenvalues by the GGN's diagonal in them.

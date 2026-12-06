@@ -21,8 +21,8 @@ emp = hk.categorical(f, kind="empirical", targets=y)
 print(emp.num)
 
 # %% [markdown]
-# The one factor of an example is the gradient of its loss in the logits, at its own label.
-# So its outer product is the outer product of that gradient:
+# The one factor of an example is the gradient of its loss with respect to the logits, at its own label.
+# So `dense()` is the outer product of that gradient, which we check with `torch.func.grad`:
 
 
 # %%
@@ -34,7 +34,7 @@ grad = torch.func.vmap(torch.func.grad(nll))(f, y)  # [N, C]
 print(torch.allclose(emp.dense(), grad[:, :, None] * grad[:, None, :]))
 
 # %% [markdown]
-# It doesn't estimate the GGN, though: its labels come from the data, while the Monte Carlo Fisher draws them from the model.
+# Its labels come from the data, while the [Monte Carlo Fisher](fisher.py) draws them from the model, so it doesn't estimate the GGN.
 # Here it is far from the Hessian:
 
 # %%
@@ -53,10 +53,10 @@ print(torch.linalg.norm(emp.dense() - H) / torch.linalg.norm(H))
 # The Monte Carlo Fisher draws $\tilde y \sim p(y \mid f_n)$ instead, and only that has the expectation $H_n$ ([Kunstner et al., 2019](https://arxiv.org/abs/1905.12558)).
 # :::
 #
-# ## In the front door
+# ## The empirical Fisher with the one-call functions
 #
-# The default never picks the empirical Fisher, so we ask for it with `fisher="empirical"`.
-# Its factors need the targets, which the front door takes from each batch:
+# The one-call functions (`hk.kfac`, `hk.diagonal` and the others) never pick the empirical Fisher on their own, so we ask for it with `fisher="empirical"`.
+# Its factors need the targets, which they take from each batch:
 
 # %%
 model = nn.Sequential(nn.Linear(6, 16), nn.ReLU(), nn.Linear(16, 3)).eval()
@@ -67,4 +67,4 @@ print(result.fisher, result.kron["2"].total_weight)
 
 # %% [markdown]
 # It takes one backward pass per batch, whatever the size of the output.
-# And it has no signs: for a loss that isn't convex, `hk.FromLoss` with `fisher="empirical"` gives factors that KFAC takes ([Any loss](any_loss.py)).
+# Its factors carry no negative signs, so for a loss that isn't convex, `hk.FromLoss` with `fisher="empirical"` gives factors that `hk.kfac` accepts ([Any loss](any_loss.py)).

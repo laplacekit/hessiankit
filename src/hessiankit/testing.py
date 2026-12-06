@@ -141,7 +141,7 @@ def check_reduction(
     - associativity: with the batch split in three, `merge(merge(a, b), c)` and
       `merge(a, merge(b, c))` both equal the state of the batch;
     - weights: the batch with its first example's weight doubled equals the batch with
-      that example repeated (a weight `k` counts the example `k` times);
+      that example repeated (a weight `k` stands for the example repeated `k` times);
     - float32: the state computed in float32 equals the float64 one up to `float32_rtol`;
     - reference (given `reference`): `view(state)` equals `reference(block, layer)`,
       `block` the layer's dense GGN block from `dense_ggn`, with the likelihood's void
@@ -157,11 +157,11 @@ def check_reduction(
     factors have sign -1. Its event is the whole output of an example, so that run takes
     one backward pass per output entry.
 
-    With `position_mask`, every run deletes the masked positions, as `hk.estimate` does.
+    With `position_mask`, every run removes the masked positions, as `hk.estimate` does.
     When the output has the mask's positions, the reference block also leaves the
-    deleted output positions out of the loss, as it does void labels, again as
-    `hk.estimate` does; otherwise only the layers delete them. The two agree when
-    deleted positions don't feed kept outputs, as with padding behind an attention mask.
+    masked output positions out of the loss, as it does void labels, again as
+    `hk.estimate` does; otherwise only the layers remove them. The two agree when
+    masked positions don't feed kept outputs, as with padding behind an attention mask.
 
     An exception the reduction raises in `init`, `update` or `merge` becomes an
     `AssertionError` that names the run (`float64`, `halves`, `thirds`, `weights`,
@@ -377,7 +377,7 @@ class _Laws:
             mask = likelihood.output_mask(f, y)
             _, shape, p = output_layout(f, layout)
 
-            # Deleted output positions leave the loss, as void labels do.
+            # Masked output positions leave the loss, as void labels do.
             if kept is not None and kept.shape[1] == p:
                 kept_out = kept.reshape(shape)
                 mask = kept_out if mask is None else mask & kept_out

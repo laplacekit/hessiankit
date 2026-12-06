@@ -55,9 +55,10 @@ forward = lambda m, x: m(x["x"], x["t"])  # noqa: E731
 print(hk.plan(model, batches[0], likelihood, forward=forward))
 
 # %% [markdown]
-# `event_dim=1` says the channels of a pixel form one event, so the output has 256 positions per image, and KFAC takes expand on every layer.
+# `event_dim=1` says the channels of a pixel form one event, so the output has 256 positions per image.
+# With several output positions, `hk.kfac` uses KFAC's expand form on every layer, which treats each position as an example.
 # Exact factors would take one backward pass per pixel and channel, 256 per batch, so the Fisher is Monte Carlo: four sampled noises per pixel, four backward passes per batch.
-# The time embedding sees one position per image while the convolutions see 256; each layer gets the positions it has.
+# The time embedding runs once per image while each convolution runs at 256 positions; KFAC uses each layer's own number of positions.
 
 # %%
 kron = hk.kfac(model, batches, likelihood, forward=forward)
@@ -94,7 +95,7 @@ print(f"exact KFAC vs exact diagonal: {corr(exact, ggn):.3f}")
 
 # %% [markdown]
 # With four samples per pixel, the default matches the exact KFAC on this layer (a correlation of 1.000 to three digits).
-# The exact KFAC and the exact diagonal correlate at 0.73 on this layer, and that gap is KFAC's own approximation.
+# The exact KFAC and the exact diagonal correlate at 0.73 on this layer, and that gap is the error of KFAC's approximation itself.
 # It is one measurement on one small model: on conv nets with strides, depthwise convolutions and upsampling, a denoiser among them, we measured correlations from -0.09 to 0.9 per layer ([Conventions](../conventions.qmd#kfac-on-convolutional-nets)).
 # So for a diagonal posterior, take `hk.diagonal`; with 32 Monte Carlo samples per pixel, it takes 32 backward passes per batch.
 #

@@ -2,7 +2,7 @@
 
 Per layer, with inputs `x [N, T, G, D_in]`, output gradients `d [N, T, D_out]`, a position
 mask `m [N, T]` of 0 and 1 and example weights `w [N]`: `T_n = sum_t m_nt`, and an example
-with `T_n = 0` counts with weight 0.
+with `T_n = 0` gets weight 0.
 """
 
 import math
@@ -137,14 +137,15 @@ def layer_masks(
     device: torch.device,
     counts: Mapping[str, Tensor] | None = None,
 ) -> tuple[dict[str, Tensor], dict[str, Tensor]]:
-    """Each layer's position mask `[N, T]` of 0 and 1 in `dtype`, and the masks that delete.
+    """Each layer's position mask `[N, T]` of 0 and 1 in `dtype`, and the masks that remove.
 
-    A layer's entry in `masks` deletes its masked positions: they leave KFAC's `A`, `T_n`
+    A layer's entry in `masks` removes its masked positions: they leave KFAC's `A`, `T_n`
     and the example count, and their output gradients are zeroed. Without one, a mask
-    derived from the output mask only counts: the output mask itself for a layer with
-    `T = P`, and for a layer with `T = 1` the examples with an unmasked position. A derived
-    mask never zeroes output gradients, since a position without loss can still feed the
-    kept outputs (attention, a 3x3 convolution); its own outputs already have zero factors.
+    derived from the output mask only decides what is counted: the output mask itself for a
+    layer with `T = P`, and for a layer with `T = 1` the examples with an unmasked position.
+    A derived mask never zeroes output gradients, since a position without loss can still
+    feed the kept outputs (attention, a 3x3 convolution); its own outputs already have zero
+    factors.
 
     Args:
         masks: Masks by layer, `[N, T]` of bool or 0 and 1.
@@ -152,9 +153,10 @@ def layer_masks(
         positions: `P`, the output mask's number of positions.
         shapes: `(N, T)` by layer.
         dtype: The accumulation dtype.
-        device: The device of the sums.
-        counts: Masks by layer that count only (bool `[N, T]`), which win over the others
-            for `A`, `T_n` and the example count. The front door passes them.
+        device: The device of the results.
+        counts: Masks by layer that only decide what is counted (bool `[N, T]`), which take
+            precedence over the others for `A`, `T_n` and the example count. The one-call
+            functions pass them.
 
     Returns:
         The masks for `A`, `T_n` and the example count, by layer; and the masks of the
@@ -286,7 +288,7 @@ def kfac_a(
     Args:
         x: Inputs `[N, T, G, D_in]`, without a bias column.
         m: Position mask `[N, T]`.
-        w: Weights `[N]`, 0 for the examples that don't count.
+        w: Weights `[N]`, 0 for the examples left out.
         t: `T_n`, `[N]`.
         kfac: `"expand"` or `"reduce"`.
         has_bias: Whether to append the bias column.
@@ -331,7 +333,7 @@ def kfac_g(d: Tensor, w: Tensor, kfac: Literal["expand", "reduce"], groups: int 
 
     Args:
         d: Output gradients `[N, T, D_out]`, zero at masked positions.
-        w: Weights `[N]`, 0 for the examples that don't count.
+        w: Weights `[N]`, 0 for the examples left out.
         kfac: `"expand"` or `"reduce"`.
         groups: The groups to split `D_out` into; 1 gives the full `G`.
     """
@@ -363,7 +365,7 @@ def coherent(d: Tensor, w: Tensor) -> tuple[Tensor, Tensor]:
 
     Args:
         d: Output gradients `[N, T, D_out]`, zero at masked positions.
-        w: Weights `[N]`, 0 for the examples that don't count.
+        w: Weights `[N]`, 0 for the examples left out.
     """
 
     summed = torch.einsum("n,no->", w, d.sum(1) ** 2)
@@ -378,7 +380,7 @@ def ekfac_sum(
     """`sum_n ws_n (qg^T grad_n qa)^2` for one output factor, `grad_n` the gradient matrix.
 
     Args:
-        d: Output gradients `[N, T, D_out]`, zero at deleted positions.
+        d: Output gradients `[N, T, D_out]`, zero at masked positions.
         x: Inputs `[N, T, G, K]`, the bias column included.
         ws: Weight times sign per example, `[N]`.
         qa: `[G, K, K]` (one basis per group) or `[K, K]` (one for the whole layer).
@@ -387,7 +389,7 @@ def ekfac_sum(
             they are needed. At least one example is always taken.
 
     Returns:
-        `[G, D_out / G, K]` for stacked bases, else `[D_out, K]`.
+        `[G, D_out / G, K]` for one basis per group, else `[D_out, K]`.
     """
 
     n, t, d_out = d.shape
@@ -434,7 +436,7 @@ def dense_sum(d: Tensor, x: Tensor, ws: Tensor, chunk_bytes: int = 2**28) -> Ten
     """`sum_n ws_n g_n g_n^T` for one output factor, `g_n` the flattened gradient matrix.
 
     Args:
-        d: Output gradients `[N, T, D_out]`, zero at deleted positions.
+        d: Output gradients `[N, T, D_out]`, zero at masked positions.
         x: Inputs `[N, T, G, K]`, the bias column included.
         ws: Weight times sign per example, `[N]`.
         chunk_bytes: Upper bound on the bytes of per-example gradients held at once. At

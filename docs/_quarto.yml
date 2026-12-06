@@ -92,21 +92,25 @@ website:
               href: quickstart/dense.py
             - text: Low-rank
               href: quickstart/low_rank.py
-        - text: Masks and weights
-          href: quickstart/masks.py
-        - text: From factors to predictions
-          href: quickstart/predictions.py
-        - text: By hand
-          href: quickstart/by_hand.py
-        - text: Differentiating
-          href: quickstart/differentiating.py
-        - text: Your own layers
-          href: quickstart/layers.py
-        - text: Your own approximation
-          href: quickstart/extending.py
-        # The formulas of every page, for every type and factorization.
-        - text: Conventions
-          href: conventions.qmd
+        - section: More
+          contents:
+            - text: Masks and weights
+              href: quickstart/masks.py
+            - text: From factors to predictions
+              href: quickstart/predictions.py
+            - text: Calling hk.compute
+              href: quickstart/by_hand.py
+            - text: Differentiating
+              href: quickstart/differentiating.py
+            # The formulas of every page, for every type and factorization.
+            - text: Conventions
+              href: conventions.qmd
+        - section: Extending
+          contents:
+            - text: Your own layers
+              href: quickstart/layers.py
+            - text: Your own approximation
+              href: quickstart/extending.py
     # One page per use case, on tiny random models.
     - id: use-cases
       title: Use cases
@@ -160,13 +164,13 @@ quartodoc:
     file: reference/_sidebar.yml
     title: Reference
   sections:
-    - title: Front door
+    - title: One-call functions
       desc: One call over the batches, with defaults from the likelihood and the output's shape.
       contents:
         # One page for the functions: on a case-insensitive file system `plan`'s own page
         # would overwrite `Plan`'s.
         - kind: page
-          path: front_door
+          path: one_call
           summary:
             name: kfac, ekfac, diagonal, dense, estimate, plan
             desc: KFAC, EKFAC, the GGN diagonal, dense blocks, any reductions, and what they would do, with defaults.
@@ -210,7 +214,7 @@ quartodoc:
         - testing.dense_ggn
         - testing.matrix_order
     - title: Results
-      desc: Per-batch sums that add, with the total weight of the examples that counted.
+      desc: Per-batch sums that add, with the total weight of the examples included.
       contents:
         - Result
         - LayerDiagonal

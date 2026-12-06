@@ -480,7 +480,9 @@ def test_a_first_batch_without_signal_warns_that_the_form_was_not_measured():
     zero = torch.zeros(6, dtype=DT)
     batches = [(x, y, zero), (x, y)]
 
-    with pytest.warns(hk.HessiankitWarning, match=r"^[02]: .*without signal.*form=") as caught:
+    with pytest.warns(
+        hk.HessiankitWarning, match=r"^[02]: .*could not be measured.*form="
+    ) as caught:
         r = hk.kfac(model, batches, hk.Categorical())
 
     assert {str(w.message).split(":")[0] for w in caught} >= {"0", "2"}

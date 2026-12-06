@@ -4,9 +4,8 @@
 # jupyter: python3
 # ---
 #
-# **hessiankit** doesn't take the loss.
-# It takes output factors instead: vectors at the model's output whose outer products sum to the Hessian of the loss in the output.
-# Backpropagating each factor through the model then gives the GGN.
+# **hessiankit** works with output factors: vectors in the model's output space whose outer products sum to the Hessian of the loss with respect to the output.
+# Backpropagating each factor through the model and summing the outer products of the results gives the GGN.
 #
 # Let's take a 3-class classifier with four examples.
 
@@ -23,8 +22,8 @@ fac = hk.categorical(f, kind="exact")
 print(fac.num, tuple(fac.vectors.shape))
 
 # %% [markdown]
-# That's three factors for each example, one per class, stacked in front of the logits' shape.
-# Their outer products sum to the Hessian of the cross-entropy in the logits, and `dense()` gives that sum, `[N, K, K]` with $K$ the size of one output.
+# That's three factors for each example, one per class. `fac.vectors` has the factor axis first, then the logits' shape: `[E, N, C]`.
+# Their outer products sum to the Hessian of the cross-entropy with respect to the logits, and `dense()` gives that sum, `[N, K, K]` with $K$ the size of one output.
 # We can check it against `torch.func.hessian`:
 
 
@@ -74,7 +73,7 @@ print(gauss.dense()[0])
 # With `grouping="full"` (the default) every token and class gets its own factor, so there are $T \times C$ of them, each nonzero at one token only.
 # `grouping="columns"` sums each class's factor over the tokens, which leaves $C$ factors.
 # That is cheaper, and it is what Curvlinops does for KFAC. It is exact for KFAC's expand form when the tokens don't interact in the model, and an approximation otherwise.
-# The reductions handle padding tokens and void pixels; [Masks and weights](masks.py) shows how.
+# [Masks and weights](masks.py) shows how to leave out padding tokens and void pixels (pixels whose label the loss ignores).
 
 # %%
 seq = torch.randn(4, 3, 10, dtype=torch.float64)  # [N, C, T]
@@ -88,8 +87,8 @@ print(full.num, cols.num)
 #
 # The helpers above take the output and the targets as they are.
 # A segmentation target, though, often marks void pixels with the label 255, and a language model's targets mark padding with -100.
-# `hk.Categorical`, `hk.Bernoulli`, `hk.Gaussian` and `hk.FromHessian` wrap the helpers and say which axes of the output form one event.
-# Give `Categorical` the void label as `ignore_index`, and it builds the output mask that `compute` takes and zeroes the factors at void pixels:
+# `hk.Categorical`, `hk.Bernoulli`, `hk.Gaussian` and `hk.FromHessian` wrap the helpers. They also record which axes of the output form one event, such as the class axis.
+# Given the void label as `ignore_index`, `Categorical` builds the output mask that `hk.compute` takes, and zeroes the factors at void pixels:
 
 # %%
 logits = torch.randn(2, 5, 4, 4, dtype=torch.float64)  # [N, C, H, W]
@@ -108,9 +107,9 @@ print(bool((emp.vectors[:, 0, :, :2] == 0).all()))
 # The label 255 never reaches the helper, so `fisher="empirical"` doesn't raise on a label out of range.
 # A loss without a helper goes through `hk.FromLoss` or `hk.FromHessian` ([Any loss](any_loss.py)).
 #
-# ## In the front door
+# ## The GGN with the one-call functions
 #
-# `hk.diagonal`, `hk.kfac`, `hk.ekfac` and `hk.dense` take the likelihood object, and with `fisher="exact"` they compute the GGN from exact factors:
+# The one-call functions `hk.diagonal`, `hk.kfac`, `hk.ekfac` and `hk.dense` take the likelihood object and build the factors for each batch. With `fisher="exact"` they compute the GGN from exact factors:
 
 # %%
 model = nn.Sequential(nn.Linear(6, 16), nn.ReLU(), nn.Linear(16, 3)).eval()
@@ -121,4 +120,4 @@ print(result.fisher, result.mc_samples)
 
 # %% [markdown]
 # Exact factors take one backward pass each, so the cost grows with the size of the output.
-# The default, `fisher="auto"`, uses them when a batch needs at most `hk.EXACT_MAX_PASSES` (64) passes, counted on the first batch, and switches to the [Monte Carlo Fisher](fisher.py) above that.
+# The default, `fisher="auto"`, uses them when the first batch needs at most `hk.EXACT_MAX_PASSES` (64) passes, and the [Monte Carlo Fisher](fisher.py) otherwise.

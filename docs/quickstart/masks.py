@@ -4,8 +4,8 @@
 # jupyter: python3
 # ---
 #
-# Segmentation labels have void pixels, and batches of sequences have padding; neither should count in the sums.
-# We start with a small segmentation model: a 3x3 convolution and a 1x1 head, mapping images `[N, 3, H, W]` to logits `[N, C, H, W]`, with label 255 for void.
+# Segmentation labels have void pixels (pixels whose label the loss ignores), and batches of sequences have padding. Neither should contribute to the GGN.
+# We start with a small segmentation model: a 3x3 convolution and a 1x1 head, mapping images `[N, 3, H, W]` to logits `[N, C, H, W]`, with the label 255 marking void pixels.
 
 # %%
 import torch
@@ -40,14 +40,14 @@ print(result.kron["2"].total_weight)
 # %% [markdown]
 # `output_mask` is a boolean mask over the output's positions, here the pixels.
 # It has one axis per axis of the logits, with size 1 on the class axis: `[N, 1, H, W]` here, and `[N, T, 1]` for logits `[N, T, C]`.
-# Shapes alone can't tell which axis holds the classes when two axes have the same size, so `compute` raises for a mask without that singleton.
+# `hk.compute` raises for a mask without that size-1 axis, since the shapes alone can't tell it which axis holds the classes when two axes have the same size.
 #
 # The mask zeroes the output factors at void pixels, so nothing is backpropagated from them.
-# Both layers here have one position per output pixel, so a void pixel also adds nothing to their $A$ and doesn't count as a position of its image.
+# Both layers here have one position per output pixel, so a void pixel is also left out of the count: it adds nothing to their $A$ or to its image's number of positions $T_n$.
 # Image 5 has no pixel left, so it drops out, and `total_weight` is 5.
 #
 # The mask doesn't zero the output gradients of the layers, though.
-# A void pixel has no loss, but the 3x3 convolution's output there still feeds the head at the labelled pixels next to it, and dropping that would drop real terms of the GGN.
+# A void pixel has no loss, but if a later layer mixed neighbouring pixels (a second 3x3 convolution, say), a layer's output at a void pixel would still feed the labelled pixels next to it, and dropping its output gradient would drop real terms of the GGN.
 # So $G$ and the diagonal are those of the loss over the labelled pixels.
 #
 # For the 1x1 head this is the same as running a linear layer on the kept pixels alone:
@@ -113,7 +113,7 @@ padded = hk.compute(
 
 # %% [markdown]
 # A masked position contributes nothing to $A$, to $G$, to the number of positions $T_n$ that expand divides by and reduce averages over, or to `total_weight`.
-# So the padded batch gives the same sums as the sequences one by one, with no padding at all:
+# So the padded batch gives the same $A$ and $G$ as the sequences run one by one without padding:
 
 # %%
 unpadded = hk.Result()
@@ -130,13 +130,13 @@ for name in ["0", "2"]:
 # %% [markdown]
 # This holds for the token model because its tokens don't interact.
 # Where they do, as in attention, a token without a loss can still change the kept ones, and `output_mask` keeps its output gradients in $G$ and the diagonal, as for the void pixels above.
-# Padding should go entirely, so we pass it in `masks`, which deletes positions of a layer, output gradients included.
-# The front door's `position_mask` does this for every layer with as many positions as the attention mask.
+# Padding should be removed entirely, so we pass it in `masks`, which gives a layer its own mask. A position masked there adds nothing to the layer's $A$, $G$, diagonal or $T_n$, and its output gradients are zeroed too.
+# `hk.kfac`'s `position_mask=` does this for every layer with as many positions as the attention mask.
 #
 # ## Weights
 #
-# `weights` gives each example a weight, a nonnegative tensor `[N]`.
-# A weight $k$ counts as the example repeated $k$ times:
+# `weights` is a nonnegative tensor `[N]`, one weight per example.
+# A weight $k$ gives the same result as repeating the example $k$ times:
 
 # %%
 w = torch.tensor([2.0, 0.0, 1.0, 3.0, 1.0], dtype=torch.float64)
@@ -155,7 +155,7 @@ print(torch.allclose(weighted.kron["2"].g, copies.kron["2"].g))
 print(weighted.kron["2"].total_weight, copies.kron["2"].total_weight)
 
 # %% [markdown]
-# `total_weight` is the sum of the weights of the examples that counted, so dividing by it still gives the per-example average.
+# `total_weight` is the sum of the weights of the examples included (those with at least one unmasked position), so dividing by it still gives the per-example average.
 # Weights and masks can be combined, and both work with the diagonal (`diagonal=True`).
 #
 # ::: {.callout-note collapse="true" title="The math"}
@@ -168,14 +168,14 @@ print(weighted.kron["2"].total_weight, copies.kron["2"].total_weight)
 #
 # reduce averages $x_{n,t}$ over the unmasked positions into $\bar x_n$ and sums $m_{n,t} d_{n,t,e}$ over $t$ before the outer product, and the diagonal is $\sum_n w_n \sum_e s_{n,e} \big(\sum_t m_{n,t}\, d_{n,t,e} x_{n,t}^\top\big)^2$.
 # An example with $T_n = 0$ gets $w_n = 0$, and $W = \sum_n w_n$.
-# In $G$ and the diagonal, $m_{n,t}$ comes from `masks` only; a mask taken from `output_mask` is 1 there.
-# The [conventions](../conventions.qmd) page has all of them in one place.
+# In $G$ and the diagonal, $m_{n,t}$ comes from `masks` only; where a layer's mask comes from `output_mask`, $m_{n,t}$ is 1 there.
+# The [conventions](../conventions.qmd) page has all the formulas in one place.
 # :::
 #
 # ## Layers with other positions
 #
 # A layer that downsamples has fewer positions than the output.
-# The output mask can't say which of them to keep, so `compute` raises:
+# The output mask can't say which of them to keep, so `hk.compute` raises:
 
 
 # %%
@@ -207,8 +207,8 @@ except hk.FactorError as error:
     print(error)
 
 # %% [markdown]
-# `masks` gives a layer its own mask, `[N, T]` at its positions, and it wins over the output mask.
-# Which of the 4x4 positions of `down` to keep is our call.
+# `masks` gives a layer its own mask, `[N, T]` at its positions, which takes precedence over the output mask for that layer.
+# We decide which of the 4x4 positions of `down` to keep.
 # Here we keep a position when any pixel of its 2x2 block is kept:
 
 # %%

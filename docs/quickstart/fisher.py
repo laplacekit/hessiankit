@@ -4,8 +4,8 @@
 # jupyter: python3
 # ---
 #
-# Exact factors number as many as the outputs of an example, so with many classes or long sequences the exact GGN takes many backward passes.
-# `kind="mc"` draws labels from the model instead and gives the MC Fisher, one factor per draw.
+# An example has one exact factor per entry of its output, so with many classes or long sequences the exact GGN takes many backward passes.
+# `kind="mc"` instead draws labels from the model and gives the Monte Carlo (MC) Fisher, one factor per draw.
 # We take the 3-class example of the [GGN](factors.py) page again:
 
 # %%
@@ -42,10 +42,10 @@ print(torch.linalg.norm(mc.dense() - H) / torch.linalg.norm(H))
 # That takes one backward pass per sample and has expectation $H_n$, so the Fisher and the GGN are the same matrix here, and MC estimates it.
 # :::
 #
-# ## In the front door
+# ## Monte Carlo with the one-call functions
 #
 # A token model with 12 tokens and 10 classes needs $12 \times 10 = 120$ exact factors per example, more than `hk.EXACT_MAX_PASSES` (64).
-# So the front door goes Monte Carlo by itself, and `hk.plan` says why:
+# So `hk.kfac` uses the MC Fisher without being asked, and `hk.plan` prints the reason:
 
 # %%
 model = (
@@ -67,7 +67,7 @@ print(result.fisher, result.mc_samples)
 print(hk.plan(model, batches[0], likelihood))
 
 # %% [markdown]
-# The number of samples per example depends on the call, and `mc_samples=` overrides it:
+# The number of samples per example depends on the function (`hk.kfac`, `hk.diagonal`, ...), and `mc_samples=` overrides it:
 
 # %%
 print(dict(hk.MC_SAMPLES))
@@ -77,4 +77,4 @@ print(result.fisher, result.mc_samples)
 
 # %% [markdown]
 # With `generator=None`, every call seeds a new generator with 0, so every call draws the same labels.
-# One generator passed to every call goes on drawing new ones.
+# If we pass the same generator to several calls, each call draws new labels.

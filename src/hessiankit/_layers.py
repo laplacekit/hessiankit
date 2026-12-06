@@ -1,4 +1,4 @@
-"""The front door's default layers: a probe forward, and why each module is left out."""
+"""The default layers of the one-call functions: a probe forward, and why a module is left out."""
 
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -28,7 +28,7 @@ class Probe:
 
     `foreign` maps each module whose rule came from a parent class, and whose output on the
     probe isn't that parent's, to the parent class. `unchecked` maps each such module that
-    the reuse check can't run on (a LayerNorm subclass in half precision) to its dtype.
+    `check_reuse` can't run on (a LayerNorm subclass in half precision) to its dtype.
     """
 
     output: Any
@@ -50,7 +50,7 @@ def probe(
     vector then tells which of those modules the output depends on. Hooks are removed
     before this returns.
 
-    The same pass runs the reuse check on each layer whose rule came from a parent class
+    The same pass runs `check_reuse` on each layer whose rule came from a parent class
     (`inherited`), so a subclass whose forward computes something else (a norm with a fused
     activation) is found before any batch is computed.
     """
@@ -148,7 +148,7 @@ def inherited(model: nn.Module, rules: Mapping[type[nn.Module], LayerRule]) -> d
 
 
 def _reuse_holds(layer: Resolved, x: Tensor, g: Tensor, grads: Mapping[str, Tensor | None]) -> bool:
-    """Whether the reuse check passes, or says nothing, on the probe's backward pass.
+    """Whether `check_reuse` passes, or is inconclusive, on the probe's backward pass.
 
     A layer its rule refuses is left to `why_not`, which reports the refusal.
     """
@@ -166,8 +166,8 @@ def _reuse_holds(layer: Resolved, x: Tensor, g: Tensor, grads: Mapping[str, Tens
     except FunctionalReuseError:
         return False
     except RuntimeError:
-        # The rule can't lay out this output (another shape than the parent's), which is
-        # the same finding.
+        # The rule can't reshape this output (its shape differs from the parent's), so the
+        # parent's rule doesn't apply either.
         return False
 
     return True

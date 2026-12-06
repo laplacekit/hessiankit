@@ -80,7 +80,7 @@ def compute(
     `sum_n w_n sum_e s_ne (J_n^T v_ne)^2`, `J_n` the Jacobian of example `n`'s output in that
     parameter. The KFAC factors are, with `m_nt` the count mask (`Capture.count_mask`),
     `T_n` the counted positions of example `n`, `xbar_n` the mean of its counted inputs, and
-    `d_nte` zero at deleted positions,
+    `d_nte` zero at the positions `masks` removes,
 
     - expand: `A = sum_n w_n / T_n sum_t m_nt x_nt x_nt^T`,
       `G = sum_n w_n sum_t sum_e d_nte d_nte^T`;
@@ -89,8 +89,8 @@ def compute(
 
     Results are sums; divide by `total_weight` for the per-example average. Masks and
     weights follow two rules: a weight `k` is the example repeated `k` times, and a masked
-    position contributes nothing, to the sums, to `T_n` or to `total_weight` (an example with
-    no unmasked position does not count). A mask derived from `output_mask` is weaker: it
+    position contributes nothing to the results, to `T_n` or to `total_weight` (an example
+    with no unmasked position is left out). A mask derived from `output_mask` is weaker: it
     leaves output gradients alone (see `output_mask`). It works under `torch.no_grad()`,
     with `create_graph` too. The model runs in the mode it is in: call `module.eval()`
     first, or batch statistics couple the examples and dropout makes the result random (a
@@ -116,8 +116,8 @@ def compute(
             signs only.
         weights: Example weights `[N]`, not negative. `None` weighs every example 1.
         masks: Position masks by layer path, `[N, T]` of bool or 0 and 1 at the layer's
-            positions (1 keeps). A masked position is deleted, as padding should be: it adds
-            nothing to the layer's sums and its output gradients are zeroed. A layer without
+            positions (1 keeps). A masked position is removed, as padding should be: it adds
+            nothing to the layer's results and its output gradients are zeroed. A layer without
             an entry is unmasked, unless `output_mask` is given.
         output_mask: Boolean mask over the output's positions, with one axis per output
             axis: the output's size on the batch and position axes and 1 on every event
@@ -136,16 +136,16 @@ def compute(
             gives them. When given, `output_mask` must be size 1 exactly on these axes and of the
             output's size on the others, which are its positions; `()` makes every entry a
             position (`hk.Bernoulli`). `None` takes any mask of the form above.
-        dtype: The dtype the sums accumulate in. Defaults to the output's, promoted to at
+        dtype: The dtype the results are summed in. Defaults to the output's, promoted to at
             least float32: float32 for a bfloat16 or float16 output.
         rules: Layer rules by module type. A module takes the rule of the first class in
             its MRO that `rules` lists.
-        check_reuse: Check, for each layer on the first output factor that gives it a usable
-            gradient, that its autograd gradient equals the one rebuilt from its input and
-            output gradient. A factor whose gradients are zero, or below the normal range of
-            the model's dtype, is skipped; a float16 layer whose factors are all like that
-            goes unchecked.
-            This catches a parameter used outside its layer's call, a rule that lays out
+        check_reuse: Run the gradient check: for each layer, on the first output factor
+            that gives it a usable gradient, check that its autograd gradient equals the one
+            rebuilt from its input and output gradient. A factor whose gradients are zero, or
+            below the normal range of the model's dtype, is skipped; a float16 layer whose
+            factors are all like that goes unchecked.
+            This catches a parameter used outside its layer's call, a rule that arranges
             a layer's input or output gradient in another order than its weight, and a
             subclass whose output isn't that of the parent class whose rule it takes.
             `False` turns off all three checks.
@@ -157,15 +157,15 @@ def compute(
             constants. Without it, the results carry no graph.
         chunk_bytes: Upper bound on the bytes of per-example gradients held at once, for
             the diagonal of layers with several positions per example (`diagonal=True`).
-        a_positions: `"all"` counts every unmasked position in `A` and `T_n`, as Curvlinops
-            does. `"support"` counts, per example, only the unmasked positions where the
-            layer's output gradient is nonzero for at least one output factor: a head that
-            runs on every token, of which only one reaches the output, gets that token's `A`.
-            An example
-            with no such position keeps all its unmasked positions, as with `"all"`. Neither
-            changes `G`, the diagonal or `total_weight`. The front door passes `"support"`.
-            It applies to `kfac=` only; without `kfac=` it raises `ConfigurationError` (a KFAC in
-            `reductions=` takes it as `hk.KFAC(a_positions=...)`). `None` takes `"all"`.
+        a_positions: `"all"` includes every unmasked position in `A` and `T_n`, as
+            Curvlinops does. `"support"` includes, per example, only the unmasked positions
+            where the layer's output gradient is nonzero for at least one output factor: a
+            head that runs on every token, of which only one reaches the output, gets that
+            token's `A`. An example with no such position keeps all its unmasked positions,
+            as with `"all"`. Neither changes `G`, the diagonal or `total_weight`. `hk.kfac`
+            passes `"support"`. It applies to `kfac=` only; without `kfac=` it raises
+            `ConfigurationError` (a KFAC in `reductions=` takes it as
+            `hk.KFAC(a_positions=...)`). `None` takes `"all"`.
         conv_groups: `"separate"` gives a grouped convolution one `A` and one `G` per
             group, stacked on a leading axis (`LayerKron`); `"average"` averages its inputs
             over the groups and keeps one full `G`, as Curvlinops 3.0.1 does. Layers with
@@ -279,7 +279,8 @@ Masks = tuple[
     tuple[int, ...] | None,
     Mapping[str, Tensor] | None,
 ]
-"""`masks`, `output_mask` and `event_axes`, as `compute` takes them, and masks that count.
+"""`masks`, `output_mask` and `event_axes`, as `compute` takes them, and masks that only
+decide which positions are counted.
 
 The last are bool `[N, T]` by layer, for KFAC's `A`, `T_n` and the example count only; they
 take precedence over the others there and never zero output gradients.
@@ -306,8 +307,8 @@ def _run(
 
     `masks_for(f, positions)` gets the output, detached, and `T` by layer path, and returns
     what `compute` takes as `masks`, `output_mask` and `event_axes`, and masks that only
-    count (see `Masks`). The front door uses it to build masks that depend on the output's
-    shape.
+    decide which positions are counted (see `Masks`). The one-call
+    functions (`kfac`, `diagonal`, ...) use it to build masks that depend on the output's shape.
     """
 
     _check_reductions(reductions)
@@ -579,7 +580,7 @@ def _with_bias(x: Tensor, has_bias: bool) -> Tensor:
 
 
 def _warn_unchecked(layer: Resolved, dtype: torch.dtype) -> None:
-    """Warn that the reuse check is skipped on a LayerNorm subclass in half precision.
+    """Warn that `check_reuse` is skipped on a LayerNorm subclass in half precision.
 
     A plain `nn.LayerNorm` runs torch's own forward, so only a weight also used elsewhere
     would go unnoticed, and it gets no warning.
@@ -589,8 +590,8 @@ def _warn_unchecked(layer: Resolved, dtype: torch.dtype) -> None:
         return
 
     warnings.warn(
-        f"{layer.name}: the reuse check is skipped in {dtype}, where torch's LayerNorm "
-        f"backward is too coarse to compare with, so a forward of "
+        f"{layer.name}: the gradient check (check_reuse) is skipped in {dtype}, where torch's "
+        f"LayerNorm backward is too coarse to compare with, so a forward of "
         f"{type(layer.module).__name__} that isn't nn.LayerNorm's goes unnoticed. Run the "
         f"model in float32 to check it",
         HessiankitWarning,

@@ -1,7 +1,7 @@
 """Results: per-batch sums that add.
 
 Every result holds sums over the examples of a batch together with the total weight `W`
-of the examples that counted. The per-example average is the sum divided by `W`; the
+of the examples included. The per-example average is the sum divided by `W`; the
 library never divides. Results of several batches add with `+`.
 """
 
@@ -29,7 +29,7 @@ class LayerDiagonal:
     Attributes:
         weight: `sum_n w_n sum_e s_ne (J_n^T v_ne)^2` for the weight, shaped like it.
         bias: The same for the bias, shaped like it, or `None` when the layer has none.
-        total_weight: `W`, the summed weight of the examples that counted. The diagonal of
+        total_weight: `W`, the summed weight of the examples included. The diagonal of
             the per-example average GGN is `weight / W`.
     """
 
@@ -82,7 +82,7 @@ class LayerKron:
     of one group. Group `i` holds output channels `i * D_out / G` to
     `(i + 1) * D_out / G - 1` and their biases, and its block is `(g[i] / W) ⊗ (a[i] / W)`;
     the approximation sets the blocks between groups to zero. `torch.linalg.eigh` and the
-    other batched linear algebra take the stacked factors as they are. With
+    other batched linear algebra take these 3-D factors as they are. With
     `conv_groups="average"`, or one group, the factors are 2-D as below.
 
     Attributes:
@@ -91,12 +91,13 @@ class LayerKron:
             separate groups `a` is `[G, ...]`.
         g: Output-gradient factor `[D_out, D_out]`, or `[G, D_out / G, D_out / G]` for a
             grouped Conv2d with separate groups.
-        total_weight: `W`, the summed weight of the examples that counted.
+        total_weight: `W`, the summed weight of the examples included.
         form: The KFAC form, `"expand"` or `"reduce"`, or `None` when not recorded.
-        coherence: `r`, by which the front door's `form="auto"` picks the form: on the
-            first batch, `sum_n w_n sum_e ||sum_t d_nte||^2` over
+        coherence: `r`, by which `hk.kfac(form="auto")` picks the form. It measures how
+            much the layer's output gradients agree across its positions: on the first
+            batch, `sum_n w_n sum_e ||sum_t d_nte||^2` over
             `sum_n w_n sum_e sum_t ||d_nte||^2`, the trace of reduce's `G` over expand's.
-            `None` unless the front door computed it.
+            `None` unless `hk.kfac` or `hk.ekfac` computed it.
     """
 
     a: Tensor
@@ -132,20 +133,23 @@ class LayerEKFAC:
     the trace of `B / W`, and of the matrices diagonal in `Q` it is the closest to `B / W`
     in Frobenius norm; KFAC's `(g / W) ⊗ (a / W)` is one of them.
 
-    A grouped convolution with stacked KFAC factors (`KFAC(conv_groups="separate")`) has
-    stacked bases, `qa` `[G, D_in (+1), D_in (+1)]` and `qg` `[G, D_out / G, D_out / G]`, and
+    A grouped convolution with one pair of KFAC factors per group
+    (`KFAC(conv_groups="separate")`) has one pair of bases per group, `qa`
+    `[G, D_in (+1), D_in (+1)]` and `qg` `[G, D_out / G, D_out / G]`, and
     `scale` `[G, D_out / G, D_in (+1)]`: group `i`'s block is
     `(qg[i] ⊗ qa[i]) diag(scale[i]) (qg[i] ⊗ qa[i])^T`, and the blocks between groups are
     zero, as in KFAC.
 
     Attributes:
         qa: The input basis, `[D_in + 1, D_in + 1]` with the bias column last when the layer
-            has a bias, else `[D_in, D_in]`; `[G, ...]` when stacked. Orthonormal columns.
-        qg: The output basis, `[D_out, D_out]`, or `[G, D_out / G, D_out / G]` when stacked.
+            has a bias, else `[D_in, D_in]`; `[G, ...]` with one basis per group.
+            Orthonormal columns.
+        qg: The output basis, `[D_out, D_out]`, or `[G, D_out / G, D_out / G]` with one
+            basis per group.
         scale: `sum_n w_n sum_e s_ne (qg^T grad_ne qa)^2`, `grad_ne` the per-example
             gradient matrix of output factor `e` (see `Capture`): `[D_out, D_in (+1)]`, or
-            `[G, D_out / G, D_in (+1)]` when stacked. A sum, never divided.
-        total_weight: `W`, the summed weight of the examples that counted.
+            `[G, D_out / G, D_in (+1)]` with one basis per group. A sum, never divided.
+        total_weight: `W`, the summed weight of the examples included.
     """
 
     qa: Tensor
@@ -183,7 +187,7 @@ class LayerDense:
     Attributes:
         matrix: `[P, P]`, `P = D_out * (D_in (+1))`, the layer's parameter count. A sum,
             never divided.
-        total_weight: `W`, the summed weight of the examples that counted.
+        total_weight: `W`, the summed weight of the examples included.
     """
 
     matrix: Tensor
@@ -210,7 +214,7 @@ class LayerLowRank:
             the number of pairs this layer got, possibly 0.
         values: `[k_l]`, the eigenvalues of `B`, a sum never divided, in descending
             `|value|`. Negative ones keep their sign.
-        total_weight: `W`, the summed weight of the examples that counted.
+        total_weight: `W`, the summed weight of the examples included.
     """
 
     vectors: Tensor
@@ -220,7 +224,7 @@ class LayerLowRank:
 
 @dataclass(frozen=True)
 class Result:
-    """What `compute` and the front door return: per layer, the states of the reductions.
+    """What `compute` and the one-call functions return: per layer, the states of the reductions.
 
     `+` adds two results layer by layer: the diagonal, the KFAC factors, EKFAC and the
     dense blocks with their own `+`, the states in `extra` with their reduction's `merge`.
@@ -238,10 +242,10 @@ class Result:
         extra: The states of the other reductions, by reduction name, then by layer path
             (`compute(reductions={name: ...})`).
         reductions: The reductions of `extra`, by name, whose `merge` `+` uses. Kept so
-            that results of several batches add up without the caller merging by hand.
-        fisher: The Fisher the front door used: `"exact"`, `"mc"` or `"empirical"`, after
-            `fisher="auto"` picked one. `None` from `compute`, which takes the factors as
-            given.
+            that results of several batches add up without the caller merging the states.
+        fisher: The Fisher that `kfac`, `diagonal` or another one-call function used:
+            `"exact"`, `"mc"` or `"empirical"`, after `fisher="auto"` picked one. `None` from
+            `compute`, which takes the factors as given.
         mc_samples: The Monte Carlo samples per example when `fisher` is `"mc"`, else
             `None`.
         form: KFAC's form from `hk.kfac` or `hk.ekfac`: `"expand"` or `"reduce"` when every
@@ -251,10 +255,10 @@ class Result:
 
     `+` keeps `fisher` and `mc_samples` when both sides agree, and raises `FactorError`
     when they differ: the sum of an exact and a Monte Carlo result, say, is neither. A
-    `compute` result records no Fisher, so adding it to a front-door result raises too;
-    only an empty result (`Result()`, no diagonal, KFAC, EKFAC, dense or other states) takes
-    the other side's. `form` is kept when equal or when one side has none (a diagonal), and `+`
-    raises when the two forms differ.
+    `compute` result records no Fisher, so adding it to a result of `kfac`, `diagonal` or
+    another one-call function raises too; only an empty result (`Result()`, no diagonal,
+    KFAC, EKFAC, dense or other states) takes the other side's. `form` is kept when equal or
+    when one side has none (a diagonal), and `+` raises when the two forms differ.
     """
 
     diagonal: Mapping[str, LayerDiagonal] = field(default_factory=dict)
@@ -384,10 +388,10 @@ def _fisher(a: Result, b: Result) -> tuple[Fisher | None, int | None]:
     if (a.fisher is None) != (b.fisher is None):
         recorded = a.fisher if a.fisher is not None else b.fisher
         raise FactorError(
-            f"fisher: one result records fisher={recorded!r} (from the front door) and the "
-            f"other records none (from compute, which takes its factors as given), so the "
-            f"sum's Fisher is unknown. Add results of the same call, or results of compute "
-            f"only, whose factors you know"
+            f"fisher: one result records fisher={recorded!r} (from hk.kfac, hk.diagonal or "
+            f"another one-call function) and the other records none (from compute, which takes its "
+            f"factors as given), so the sum's Fisher is unknown. Add results of the same "
+            f"call, or results of compute only, whose factors you know"
         )
 
     if a.fisher != b.fisher:

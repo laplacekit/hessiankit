@@ -69,14 +69,14 @@ print(hk.plan(model, batches[0], likelihood, **options))
 # ::: {.callout-warning title="Hugging Face labels are unshifted"}
 # A Hugging Face causal LM shifts its labels inside the model: `DataCollatorForLanguageModeling` and the `Trainer`'s datasets give `labels` aligned with `input_ids`.
 # Shift them before passing them, as `batch` does here.
-# Unshifted, the mask is one token off: the position that predicts the first answer token drops out of each $A$, the last token, which predicts nothing, counts, and `fisher="empirical"` uses the wrong targets.
+# Unshifted, the mask is one token off: the position that predicts the first answer token drops out of each $A$, the last token, which predicts nothing, is included, and `fisher="empirical"` uses the wrong targets.
 # Nothing warns, and the numbers look fine.
 # :::
 #
-# `plan` says `position_mask and output`: the padding is deleted from every adapter, and the `-100` labels leave the prompt tokens out of each $A$.
+# `plan` shows the mask `position_mask and output`: the padding is removed from every adapter, and the `-100` labels leave the prompt tokens out of the count, so they stay out of each $A$.
 # The prompt tokens keep their output gradients, since they feed the answer through attention, so $G$ is that of the loss over the answer tokens.
 #
-# The output now has 16 positions per sequence, so KFAC takes expand on every layer: each token has its own loss.
+# The output now has 16 positions per sequence, so `hk.kfac` uses KFAC's expand form on every layer, which treats each token as an example: each token has its own loss.
 # The exact Fisher would take one backward pass per token and word of the vocabulary: $16 \times 256 = 4096$ per batch here, and a real vocabulary has tens of thousands of words.
 # So the default is Monte Carlo, with four sampled labels per token and four backward passes per batch.
 
@@ -115,6 +115,6 @@ for samples in (4, 16):
 # ## When to override
 #
 # - Few answer tokens: `mc_samples=16`, say, at 16 backward passes per batch.
-# - For predictions, see [From factors to predictions](../quickstart/predictions.py): the posterior precision of each adapter from its factors, the prior precision by marginal likelihood, and the linearized predictive. $N$ there is the number of sequences, which `total_weight` counts.
-# - If the forward slices the logits (`logits[:, :-1]`) instead, the output has one position fewer than the adapters, and `plan` shows `position_mask` for them: the prompt tokens then count in each $A$, though $G$ stays the same. Shift the labels instead, as here.
-# - Full fine-tuning instead of LoRA: the defaults take every `nn.Linear`. An output layer tied to the embedding (`tie_word_embeddings=True`) shares its weight, so it is left out and listed under `uncovered`, with the embedding and Llama's norms: `LlamaRMSNorm` is a class of its own and has no rule, while an `nn.LayerNorm` or `nn.RMSNorm` would be taken. An untied `lm_head` is taken, and its $G$ is $V \times V$: about 20 GB in float64 for $V = 50{,}000$. The memory line of `plan` shows it; pass `layers=` without the head to leave it out.
+# - For predictions, see [From factors to predictions](../quickstart/predictions.py): the posterior precision of each adapter from its factors, the prior precision by marginal likelihood, and the linearized predictive. $N$ there is the number of sequences, which `total_weight` holds.
+# - If the forward slices the logits (`logits[:, :-1]`) instead, the output has one position fewer than the adapters, and `plan` shows `position_mask` for them: the prompt tokens then go into each $A$, though $G$ stays the same. Shift the labels instead, as here.
+# - Full fine-tuning instead of LoRA: `hk.kfac` takes every `nn.Linear` by default. An output layer tied to the embedding (`tie_word_embeddings=True`) shares its weight, so it is left out and listed under `uncovered`, with the embedding and Llama's norms: `LlamaRMSNorm` is a class of its own and has no rule, while an `nn.LayerNorm` or `nn.RMSNorm` would be included. An untied `lm_head` is included, and its $G$ is $V \times V$: about 20 GB in float64 for $V = 50{,}000$. The memory line of `plan` shows it; pass `layers=` without the head to leave it out.

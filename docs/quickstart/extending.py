@@ -4,10 +4,10 @@
 # jupyter: python3
 # ---
 #
-# The diagonal and KFAC are two *reductions* of the same capture: for every layer and every output factor, **hessiankit** hands each reduction the layer's inputs and output gradients, and the reduction adds them to a running sum.
+# The diagonal and KFAC are two *reductions*. For every layer and every output factor, **hessiankit** records the layer's inputs and output gradients (a *capture*), and each reduction adds what it needs from them to a running sum.
 # A new approximation is a new reduction, written the way `hk.Diagonal` and `hk.KFAC` are.
 # Here we write unit-wise blocks: for each output unit of a layer, the GGN block of its row of the weight and its bias, `[D_out, D_in + 1, D_in + 1]`.
-# The whole block of each layer is built in ([Dense blocks](dense.py)).
+# The full GGN block of each layer is built in ([Dense blocks](dense.py)).
 
 # %%
 from dataclasses import dataclass
@@ -39,25 +39,25 @@ class UnitWise:
 
 
 # %% [markdown]
-# `init` gives a layer's zero state, `update` adds one capture `c` to it, and `merge` adds the sums of two batches.
+# `init` gives a layer's zero state, `update` adds one capture `c` to it, and `merge` adds two states, such as those of two batches.
 # The capture holds the layer's inputs `c.x` as `[N, T, G, D_in + 1]`, the bias column of ones last, and the output gradients `c.d` for one output factor as `[N, T, D_out]`.
-# `N` counts the examples, `T` their positions (tokens, pixels), `G` the groups of a grouped convolution.
+# `N` is the number of examples, `T` the number of positions per example (tokens, pixels), and `G` the number of groups of a grouped convolution.
 # The first einsum is then each example's gradient of the layer's weight and bias as a matrix, summed over the positions, one row per output unit.
-# Masks and weights are already applied where they belong: a deleted position is zero in `c.x` and `c.d`, and `c.weight` is 0 for an example that doesn't count.
-# `requires` says what the reduction needs from the output factors; with the defaults, ours accepts negative signs, as the diagonal does.
+# Masks and example weights are already applied: a removed position (from `masks=` or `position_mask=`) is zero in `c.x` and `c.d`, and `c.weight` is 0 for an example with no position left.
+# `requires` says what the reduction needs from the output factors. With the defaults, ours accepts factors with negative signs (an indefinite output Hessian), as the diagonal does.
 #
 # ::: {.callout-note}
-# A state is a value. `update` and `merge` return a new one and never change their arguments: `blocks + ...`, not `blocks += ...`.
-# And `init` may get a `layer.device` that is `meta`: `hk.plan` and `hk.estimate` call it once per layer before the first batch, to size the states without allocating them.
-# An `init` that needs data fails there, which only leaves the plan's memory unknown, so `hk.estimate` goes on.
+# States are immutable. `update` and `merge` return a new one and never change their arguments: `blocks + ...`, not `blocks += ...`.
+# And `init` may get a `layer.device` that is `meta`: `hk.plan` and `hk.estimate` call it once per layer before the first batch, to work out the memory of the states without allocating them.
+# An `init` that needs real data fails there; the plan then reports its memory as unknown, and `hk.estimate` carries on.
 # :::
 #
 # Before we trust it, we check it.
-# `check_reduction` runs it on one batch and tests the laws every reduction must keep: `init` is the zero of `merge`, the batch split in two or three parts and merged gives the whole (three parts grouped either way), a weight 2 counts the example twice, and float32 agrees with float64.
-# Our reduction takes negative signs, so the laws are checked again with the factors of an indefinite output Hessian.
+# `check_reduction` runs it on one batch and tests the rules every reduction must follow: `init` is the zero of `merge`, the batch split in two or three parts and merged gives the whole (three parts grouped either way), an example weight of 2 gives the same as the example repeated, and float32 agrees with float64.
+# Our reduction accepts negative signs, so the rules are checked again with the factors of an indefinite output Hessian.
 # With `reference=`, it also compares each layer's result with a function of the dense GGN block that `torch.func` computes, without any hooks.
 # `reference(block, layer)` gets the block and the layer's `hk.Layer`, with its sizes.
-# The block has the whole weight first, then the bias, so the diagonal blocks of the block as it is aren't our unit-wise blocks, and the check says so:
+# That block lists all the weight entries first, then the bias, so its diagonal blocks are not our unit-wise blocks, and the check fails:
 
 # %%
 from hessiankit.testing import check_reduction
@@ -115,13 +115,13 @@ print("passed")
 
 # %% [markdown]
 # The check compares two sides and can't tell which one is wrong: here it was our reference.
-# The laws passed in both runs, since they check only how states compose, and the order of the parameters doesn't change that.
+# The rules passed in both runs, since they check only how states combine, and the order of the parameters doesn't change that.
 # A reduction that ignores the signs also passes them, and so does one that is off by a constant factor, one that adds a per-batch term on every output factor instead of once per batch, or one that uses the first group of a grouped convolution for all of them.
 # Only the reference catches those, so we give `reference` whenever an exact answer exists.
 #
 # Now we run it over the data.
-# `hk.estimate` gives our reduction the front door's defaults: the layers, exact or Monte Carlo factors, the masks, and a seeded generator.
-# `hk.plan` shows them first, and how much memory the blocks take:
+# `hk.estimate` runs our reduction with the same defaults as `hk.kfac`: it picks the layers, exact or Monte Carlo factors, the masks, and a seeded generator.
+# `hk.plan` prints these choices first, and how much memory the blocks take:
 
 # %%
 print(
@@ -135,8 +135,8 @@ blocks = result.extra["block"]["3"]
 print(blocks.shape)
 
 # %% [markdown]
-# The states of a reduction we name go to `result.extra[name]`, one per layer; the names `"diagonal"`, `"kron"`, `"ekfac"` and `"dense"` are kept for `hk.Diagonal`, `hk.KFAC`, `hk.EKFAC` and `hk.Dense`, whose states fill `result.diagonal`, `result.kron`, `result.ekfac` and `result.dense`.
-# Both can run in the same pass, and the diagonals of our blocks are the diagonal:
+# The states of a reduction we name go to `result.extra[name]`, one per layer; the names `"diagonal"`, `"kron"`, `"ekfac"` and `"dense"` are reserved for `hk.Diagonal`, `hk.KFAC`, `hk.EKFAC` and `hk.Dense`, whose states fill `result.diagonal`, `result.kron`, `result.ekfac` and `result.dense`.
+# Ours and a built-in one can run in the same pass, and the diagonals of our blocks match `hk.Diagonal`'s:
 
 # %%
 both = hk.estimate(
@@ -175,11 +175,11 @@ for name, blocks in both.extra["block"].items():
 # ## Several passes
 #
 # Some approximations need a result first.
-# EKFAC is one, and it is built in: `hk.EKFAC` is a reduction that holds KFAC's eigenbases from a first pass, and `hk.ekfac` runs both passes with the same choices (see [EKFAC](ekfac.py)).
+# EKFAC is one, and it is built in: `hk.EKFAC` is a reduction that holds KFAC's eigenbases from a first pass, and `hk.ekfac` runs both passes with the same layers, `fisher`, `mc_samples` and generator (see [EKFAC](ekfac.py)).
 # Here we write another one, KFOC: the Kronecker product $G \otimes A$ closest to the GGN block in Frobenius norm.
 # The closest pair is the top singular pair of a rearrangement $R$ of the block, which we find by power iteration, one pass over the data per step.
-# A step needs $R \operatorname{vec}(A)$ and $R^\top \operatorname{vec}(G)$, and both are sums over the examples, so a step is a reduction that takes the current pair as a field, and the loop is ours (see the math below).
-# A grouped convolution gets one pair per group, so we keep every factor as `[groups, ., .]`, and we cast the fields to the dtype and device that `c.x` and `c.d` arrive in:
+# A step needs $R \operatorname{vec}(A)$ and $R^\top \operatorname{vec}(G)$, and both are sums over the examples, so one step is a reduction with the current pair as a field, and we write the loop over the steps ourselves (see the math below).
+# A grouped convolution gets one pair per group, so we keep every Kronecker factor as `[groups, ., .]`, and we cast the fields to the dtype and device that `c.x` and `c.d` arrive in:
 
 
 # %%
@@ -377,7 +377,8 @@ for n, k in kron.items():
 # :::
 #
 # Both passes of a method like this must see the same output Hessian: the same `fisher=`, and with Monte Carlo the same `mc_samples=` and the same draws.
-# The defaults differ between calls: `hk.MC_SAMPLES` takes 4 samples for `hk.kfac` and 32 for `hk.estimate`.
+# The default number of samples differs between functions: `hk.MC_SAMPLES` gives 4 per example for `hk.kfac` and 32 for `hk.estimate`.
 # With `generator=None`, every call seeds a new generator with 0, so every pass draws the same labels; one generator passed to every call goes on drawing new ones, unless we save its state with `get_state()` and restore it before each pass, as `hk.ekfac` does.
 #
-# Apart from `hk.ekfac`'s two passes, the library makes one pass per call: a method with more passes, or power iterations as here, is our loop with the previous result passed in.
+# Every call makes one pass over the data, except `hk.ekfac`, which makes two.
+# A method with more passes, such as the power iteration here, is a loop we write, passing in the previous result.

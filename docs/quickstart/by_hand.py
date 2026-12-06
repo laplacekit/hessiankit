@@ -1,11 +1,11 @@
 # %% [markdown]
 # ---
-# title: By hand
+# title: Calling `hk.compute`
 # jupyter: python3
 # ---
 #
-# `hk.kfac` and `hk.diagonal` make every choice for us (see [Basics](basics.py)).
-# Underneath them is `hk.compute`, which makes none: we name the layers, build the output factors ourselves, and loop over the batches.
+# The one-call functions, such as `hk.kfac` and `hk.diagonal`, pick the layers and the output factors for us and loop over the data (see [Basics](basics.py)).
+# Underneath them is `hk.compute`, which does one batch and picks nothing: we name the layers, build the output factors ourselves, and loop over the batches.
 # Here we take a small classifier and a batch, and compute the exact diagonal of the GGN for both of its linear layers.
 
 # %%
@@ -45,8 +45,8 @@ mean_ggn = diag.weight / diag.total_weight
 print(mean_ggn[0])
 
 # %% [markdown]
-# Results add, so the result for a dataset is the sum of the results for its batches.
-# `hk.Result()` is the zero result:
+# Results add with `+`, so the result for a dataset is the sum of the results for its batches.
+# `hk.Result()` is the empty result we start the sum from:
 
 # %%
 batches = torch.randn(4, 32, 6, dtype=torch.float64)
@@ -85,7 +85,7 @@ print(variance["2"][0])
 # and its diagonal is $\sum_n \sum_e s_{n,e}\, (J_n^\top v_{n,e})^2$, squared entry by entry.
 # Each $J_n^\top v_{n,e}$ is a per-example gradient.
 # For a linear layer with input $x_n$ and output gradient $d_{n,e}$, that gradient is $d_{n,e} x_n^\top$, so its square is $d_{n,e}^2 (x_n^2)^\top$.
-# One backward pass per factor gives every $d_{n,e}$ of the batch at once, and the hooks give $x_n$.
+# One backward pass per output factor gives every $d_{n,e}$ of the batch at once, and the hooks give $x_n$.
 #
 # With a prior $\mathcal{N}(0, \tau^{-1} I)$, the Laplace posterior is $\mathcal{N}(\theta_\text{MAP}, (G + \tau I)^{-1})$.
 # Keeping only the diagonal of $G$ makes the inverse entry-wise.
@@ -149,5 +149,5 @@ print(
 
 # %% [markdown]
 # The two agree up to float32 rounding, and **hessiankit** is many times faster.
-# The Jacobian route builds a full `[10, P]` Jacobian for every example, `P` the number of parameters.
-# **hessiankit** runs one backward pass per factor for the whole batch, then one einsum per layer and factor.
+# The `torch.func` version builds a full `[10, P]` Jacobian for every example, `P` the number of parameters.
+# **hessiankit** runs one backward pass per output factor for the whole batch, then one einsum per layer and output factor.
