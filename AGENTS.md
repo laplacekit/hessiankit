@@ -107,7 +107,8 @@ Three seams take new code, each a public protocol passed as an argument.
 There is no registry and no entry point.
 
 - **`LayerRule`** (`rules={**hk.DEFAULT_RULES, MyLayer: MyRule()}`): a layer
-  type. `check` refuses inputs it can't handle, `inputs` gives
+  type, and its subclasses unless `rules` lists them too (the first class in
+  the MRO wins). `check` refuses inputs it can't handle, `inputs` gives
   `[N, T, G, D_in]`, `grads` gives `[N, T, D_out]`. `compute` checks a rule
   against autograd's gradient on the first factor (`check_reuse`). Test it
   against the dense GGN diagonal from `torch.func` (docs page "Your own

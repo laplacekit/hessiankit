@@ -149,4 +149,29 @@ def _pad_amounts(module: nn.Conv2d) -> tuple[int, int, int, int]:
 DEFAULT_RULES: Mapping[type[nn.Module], LayerRule] = MappingProxyType(
     {nn.Linear: LinearRule(), nn.Conv2d: Conv2dRule()}
 )
-"""The built-in rules by layer type. Read-only: to add a rule, pass a new mapping."""
+"""The built-in rules by layer type. Read-only: to add a rule, pass a new mapping.
+
+A module takes the rule of the first class in `type(module).__mro__` that the mapping
+lists, so a subclass of `nn.Linear` takes `LinearRule` unless the mapping lists the
+subclass itself.
+"""
+
+
+def _rule_owner(
+    module: nn.Module, rules: Mapping[type[nn.Module], LayerRule]
+) -> type[nn.Module] | None:
+    """The first class in the module's MRO that `rules` lists, or `None`."""
+
+    for cls in type(module).__mro__:
+        if cls in rules and issubclass(cls, nn.Module):
+            return cls
+
+    return None
+
+
+def _rule_for(module: nn.Module, rules: Mapping[type[nn.Module], LayerRule]) -> LayerRule | None:
+    """The rule of the first class in the module's MRO that `rules` lists, or `None`."""
+
+    owner = _rule_owner(module, rules)
+
+    return None if owner is None else rules[owner]

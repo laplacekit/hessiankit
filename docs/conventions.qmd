@@ -274,7 +274,7 @@ Curvlinops unfolds convolution inputs with zero padding whatever the padding mod
 
 Left out of the front door's defaults and listed in `result.uncovered` with the reason:
 
-- Layers without a rule: everything but `nn.Linear` and `nn.Conv2d`, so `nn.Embedding`, norms, `nn.MultiheadAttention`, `nn.ConvTranspose2d` and GPT-2's `Conv1D`. Rules are looked up by exact type, so a subclass of `nn.Linear` needs a rule too. A `LayerRule` in `rules=` covers any of them ([Your own layers](quickstart/layers.py)).
+- Layers without a rule: everything but `nn.Linear`, `nn.Conv2d` and their subclasses, so `nn.Embedding`, norms, `nn.MultiheadAttention`, `nn.ConvTranspose2d` and GPT-2's `Conv1D`. A `LayerRule` in `rules=` covers any of them ([Your own layers](quickstart/layers.py)). A subclass takes its parent's rule; if its forward computes something else in the weight, the reuse check raises `FunctionalReuseError`.
 - Frozen layers, and a layer whose bias alone is frozen (the whole layer).
 - Tied weights, and layers that run more than once in the forward pass.
 - Layers the output doesn't depend on, such as an auxiliary head.

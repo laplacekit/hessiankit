@@ -52,8 +52,9 @@ class Conv1dRule:
 
 
 # %% [markdown]
-# Rules are looked up by the exact type of the layer, in the mapping passed as `rules`.
-# We add ours to the built-in ones:
+# A layer takes the rule of the first class in its MRO that `rules` lists, so a subclass
+# of `nn.Linear` takes `LinearRule` unless we list the subclass itself. We add ours to the
+# built-in ones:
 
 # %%
 torch.manual_seed(0)

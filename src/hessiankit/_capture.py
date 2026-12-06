@@ -14,18 +14,23 @@ from hessiankit.errors import (
     FunctionalReuseError,
     UnsupportedLayerError,
 )
-from hessiankit.rules import LayerRule
+from hessiankit.rules import LayerRule, _rule_owner
 
 
 @dataclass(frozen=True)
 class Resolved:
-    """A requested layer: its path, module, rule and full parameter names."""
+    """A requested layer: its path, module, rule and full parameter names.
+
+    `rule_of` is the class whose entry in `rules` gave the rule: `type(module)` itself, or a
+    parent class.
+    """
 
     name: str
     module: nn.Module
     rule: LayerRule
     weight: str
     bias: str | None
+    rule_of: type[nn.Module]
 
 
 @dataclass(frozen=True)
@@ -57,9 +62,9 @@ def resolve(
             raise UnsupportedLayerError(f"{name}: no such module in {type(module).__name__}")
 
         sub = modules[name]
-        rule = rules.get(type(sub))
+        rule_of = _rule_owner(sub, rules)
 
-        if rule is None:
+        if rule_of is None:
             raise UnsupportedLayerError(
                 f"{name}: no rule for {type(sub).__name__}; pass one through "
                 f"rules={{**hk.DEFAULT_RULES, {type(sub).__name__}: ...}}"
@@ -83,7 +88,7 @@ def resolve(
             owner[id(p)] = full
 
         bias = _full(name, "bias") if "bias" in own else None
-        found.append(Resolved(name, sub, rule, _full(name, "weight"), bias))
+        found.append(Resolved(name, sub, rules[rule_of], _full(name, "weight"), bias, rule_of))
 
     return found
 
@@ -300,10 +305,29 @@ def check_reuse(
                 f"{full}: autograd's gradient differs from the one built from the layer's "
                 f"input and output gradient; is it used outside {layer.name}'s call "
                 f"(functional reuse or a tied weight), or does the layer's rule lay out its "
-                f"inputs or grads in another order than the weight?"
+                f"inputs or grads in another order than the weight?{_parent_hint(layer)}"
             )
 
     return seen
+
+
+def _parent_hint(layer: Resolved) -> str:
+    """What to add to the reuse error when the layer's rule came from a parent class."""
+
+    cls = type(layer.module)
+
+    if layer.rule_of is cls:
+        return ""
+
+    parent = layer.rule_of
+    shown = "nn." + parent.__name__ if parent.__module__.startswith("torch.nn") else parent.__name__
+
+    return (
+        f" The rule is the one for {shown}, a parent class of {cls.__name__}, and "
+        f"{cls.__name__}'s forward may compute something else. Leave {layer.name} out of "
+        f"layers=, or pass a rule for {cls.__name__} in "
+        f"rules={{**hk.DEFAULT_RULES, {cls.__name__}: ...}}"
+    )
 
 
 def _full(prefix: str, name: str) -> str:

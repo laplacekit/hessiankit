@@ -10,7 +10,7 @@ from torch.utils.hooks import RemovableHandle
 
 from hessiankit._capture import parameters
 from hessiankit.errors import UnsupportedLayerError
-from hessiankit.rules import LayerRule
+from hessiankit.rules import LayerRule, _rule_for
 
 Call = Callable[[Mapping[str, Tensor], Any], Any]
 
@@ -46,7 +46,7 @@ def probe(
         if key not in saved and args and isinstance(args[0], Tensor):
             saved[key] = args[0].detach()
 
-        if type(module) not in rules or not isinstance(out, Tensor):
+        if _rule_for(module, rules) is None or not isinstance(out, Tensor):
             return None
 
         if not out.is_floating_point() or key in zeros:
@@ -92,7 +92,7 @@ def check_names(
 
     for name in layers:
         if name not in modules:
-            known = [n for n, m in modules.items() if type(m) in rules]
+            known = [n for n, m in modules.items() if _rule_for(m, rules) is not None]
             shown = ", ".join(repr(n) for n in known[:8]) + (", ..." if len(known) > 8 else "")
             raise UnsupportedLayerError(
                 f"{name!r}: no such module in {type(model).__name__}; pass paths from "
@@ -164,7 +164,7 @@ def why_not(
     """Why the default leaves module `path` out, or `None` when it takes it."""
 
     own = dict(sub.named_parameters(recurse=False))
-    rule = rules.get(type(sub))
+    rule = _rule_for(sub, rules)
 
     if rule is None:
         return f"no rule for {type(sub).__name__}"

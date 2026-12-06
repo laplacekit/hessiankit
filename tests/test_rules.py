@@ -1,3 +1,5 @@
+from dataclasses import dataclass
+
 import pytest
 import torch
 from torch import nn
@@ -139,3 +141,189 @@ def test_default_rules_is_read_only():
 
     with pytest.raises(TypeError):
         hk.DEFAULT_RULES[nn.Linear] = hk.Conv2dRule()  # ty: ignore[invalid-assignment]
+
+
+class MyLinear(nn.Linear):
+    """A subclass with its own `__init__` only."""
+
+    def __init__(self, d_in: int, d_out: int) -> None:
+        super().__init__(d_in, d_out)
+        self.note = "mine"
+
+
+class MyConv(nn.Conv2d):
+    """A subclass with its own `__init__` only, as diffusers wraps convolutions."""
+
+    def __init__(self, c_in: int, c_out: int) -> None:
+        super().__init__(c_in, c_out, 3, padding=1)
+        self.note = "mine"
+
+
+class Shifted(nn.Linear):
+    """A subclass whose forward adds a term that doesn't depend on the weight."""
+
+    def forward(self, x):
+        return super().forward(x) + x.sum(-1, keepdim=True)
+
+
+class Scaled(nn.Linear):
+    """A subclass whose forward isn't the parent's computation in the weight."""
+
+    def forward(self, x):
+        return 2 * super().forward(x)
+
+
+def conv_net(linear=nn.Linear, conv=nn.Conv2d):
+    torch.manual_seed(0)
+
+    if conv is nn.Conv2d:
+        first = conv(2, 3, 3, padding=1)
+    else:
+        first = conv(2, 3)
+
+    return nn.Sequential(first, nn.Tanh(), nn.Flatten(), linear(3 * 4 * 4, 3)).to(DT).eval()
+
+
+def conv_batch():
+    torch.manual_seed(1)
+    x = torch.randn(8, 2, 4, 4, dtype=DT)
+    y = torch.randint(0, 3, (8,))
+
+    return x, y
+
+
+def tensors(result) -> dict:
+    """Every tensor of a front-door result, by layer and field."""
+
+    out = {}
+
+    for name, d in result.diagonal.items():
+        out[f"diagonal.{name}"] = (d.weight, d.bias, d.total_weight)
+
+    for name, k in result.kron.items():
+        out[f"kron.{name}"] = (k.a, k.g, k.total_weight)
+
+    return out
+
+
+@pytest.mark.parametrize("method", ["diagonal", "kfac"])
+def test_a_subclass_takes_its_parents_rule(method):
+    plain = conv_net()
+    mine = conv_net(MyLinear, MyConv)
+    mine.load_state_dict(plain.state_dict())
+    batch = conv_batch()
+    run = getattr(hk, method)
+
+    want = tensors(run(plain, [batch], hk.Categorical()))
+    got = tensors(run(mine, [batch], hk.Categorical()))
+
+    assert (
+        got.keys() == want.keys() == {f"{'kron' if method == 'kfac' else method}.{n}" for n in "03"}
+    )
+
+    for key, (a, b, c) in want.items():
+        torch.testing.assert_close(got[key][0], a)
+        torch.testing.assert_close(got[key][1], b)
+        torch.testing.assert_close(got[key][2], c)
+
+    p = hk.plan(mine, batch, hk.Categorical())
+
+    assert list(p.layers) == ["0", "3"]
+    assert dict(p.uncovered) == {}
+
+
+def test_a_layers_list_takes_a_subclass():
+    mine = conv_net(MyLinear, MyConv)
+    batch = conv_batch()
+
+    result = hk.diagonal(mine, [batch], hk.Categorical(), layers=["0", "3"])
+
+    assert set(result.diagonal) == {"0", "3"}
+
+
+def test_an_exact_entry_beats_the_parents_rule():
+    seen = []
+
+    @dataclass(frozen=True)
+    class Counting:
+        def check(self, module, x, name, /):
+            seen.append(name)
+
+        def inputs(self, module, x, /):
+            return hk.LinearRule().inputs(module, x)
+
+        def grads(self, module, g, /):
+            return hk.LinearRule().grads(module, g)
+
+    mine = conv_net(MyLinear, MyConv)
+    rules = {**hk.DEFAULT_RULES, MyLinear: Counting()}
+
+    hk.diagonal(mine, [conv_batch()], hk.Categorical(), rules=rules)
+
+    assert "3" in seen
+
+
+def test_the_first_listed_class_in_the_mro_wins():
+    class A(nn.Linear):
+        pass
+
+    class B(nn.Linear):
+        pass
+
+    class Both(A, B):
+        pass
+
+    from hessiankit.rules import _rule_for
+
+    ra, rb = hk.LinearRule(), hk.LinearRule()
+
+    assert _rule_for(Both(2, 3), {B: rb, A: ra}) is ra
+    assert _rule_for(Both(2, 3), {B: rb, nn.Linear: ra}) is rb
+    assert _rule_for(Both(2, 3), {nn.Conv2d: ra}) is None
+
+
+def test_a_forward_that_adds_a_weight_free_term_keeps_the_layers_numbers():
+    torch.manual_seed(0)
+    x = torch.randn(8, 4, dtype=DT)
+    y = torch.randint(0, 3, (8,))
+    layer = Shifted(4, 3).to(DT)
+    model = nn.Sequential(layer).eval()
+
+    got = hk.diagonal(model, [(x, y)], hk.Categorical()).diagonal["0"]
+
+    # Reference: the GGN diagonal of the softmax loss in the weight, by jacrev.
+    params = dict(layer.named_parameters())
+
+    def f(w, b):
+        return torch.func.functional_call(layer, {"weight": w, "bias": b}, (x,))
+
+    jw, jb = torch.func.jacrev(f, argnums=(0, 1))(params["weight"], params["bias"])
+    p = torch.softmax(f(params["weight"], params["bias"]), -1)
+    h = torch.diag_embed(p) - p[:, :, None] * p[:, None, :]
+    jw = jw.reshape(8, 3, -1)
+
+    torch.testing.assert_close(got.weight.reshape(-1), torch.einsum("nop,noq,nqp->p", jw, h, jw))
+    torch.testing.assert_close(got.bias, torch.einsum("nop,noq,nqp->p", jb, h, jb))
+
+
+def test_a_forward_that_changes_the_weights_computation_raises():
+    torch.manual_seed(0)
+    x = torch.randn(8, 4, dtype=DT)
+    y = torch.randint(0, 3, (8,))
+    model = nn.Sequential(Scaled(4, 3)).to(DT).eval()
+
+    with pytest.raises(hk.FunctionalReuseError, match=r"(?s)nn\.Linear.*Scaled.*layers="):
+        hk.diagonal(model, [(x, y)], hk.Categorical())
+
+
+def test_an_exact_rule_gets_no_parent_hint():
+    torch.manual_seed(0)
+    x = torch.randn(8, 4, dtype=DT)
+    y = torch.randint(0, 3, (8,))
+    model = nn.Sequential(Scaled(4, 3)).to(DT).eval()
+    rules = {**hk.DEFAULT_RULES, Scaled: hk.LinearRule()}
+
+    with pytest.raises(hk.FunctionalReuseError) as info:
+        hk.diagonal(model, [(x, y)], hk.Categorical(), rules=rules)
+
+    assert "parent" not in str(info.value)

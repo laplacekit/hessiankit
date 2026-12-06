@@ -127,7 +127,8 @@ def compute(
             output's size on the others, which are its positions; `()` makes every entry a
             position (`hk.Bernoulli`). `None` takes any mask of the form above.
         dtype: The dtype the sums accumulate in. Defaults to the output's.
-        rules: Layer rules by module type, looked up by the exact type.
+        rules: Layer rules by module type. A module takes the rule of the first class in
+            its MRO that `rules` lists.
         check_reuse: Check, for each layer on the first output factor that reaches it, that
             its autograd gradient equals the one rebuilt from its input and output gradient.
             This catches a parameter used outside its layer's call, and a rule that lays out

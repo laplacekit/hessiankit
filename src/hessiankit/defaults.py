@@ -54,7 +54,7 @@ from hessiankit.errors import CaptureError, ConfigurationError, FactorError
 from hessiankit.factors import Fisher, Grouping, OutputFactors
 from hessiankit.likelihoods import Likelihood
 from hessiankit.reductions import KFACType, Layer, Reduction
-from hessiankit.rules import LayerRule
+from hessiankit.rules import LayerRule, _rule_for
 
 Method = Literal["kfac", "ekfac", "diagonal", "estimate"]
 """What the front door computes: KFAC factors, EKFAC (two passes), the exact GGN diagonal,
@@ -512,7 +512,8 @@ def make_plan(
 
     for name in chosen:
         sub = modules[name]
-        rule = rules[type(sub)]
+        rule = _rule_for(sub, rules)
+        assert rule is not None  # resolve() refused a given layer without one
         ran = run.counts.get(id(sub), 0)
 
         if ran != 1:
