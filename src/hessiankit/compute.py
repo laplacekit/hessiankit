@@ -16,6 +16,7 @@ from hessiankit.reductions import (
     KFAC,
     APositions,
     Capture,
+    ConvGroups,
     Diagonal,
     KFACType,
     Layer,
@@ -45,6 +46,7 @@ def compute(
     create_graph: bool = False,
     chunk_bytes: int = 2**28,
     a_positions: APositions = "all",
+    conv_groups: ConvGroups = "separate",
     reductions: Mapping[str, Reduction] | None = None,
 ) -> Result:
     """The exact GGN diagonal, the KFAC factors, or any reduction, of a batch, by layer.
@@ -55,7 +57,7 @@ def compute(
     positions `t`. Each reduction folds them into its per-batch sum, layer by layer (see
     `Reduction` and `Capture`); `diagonal=True` and `kfac=` are short for the built-in ones,
     `reductions={"diagonal": hk.Diagonal(chunk_bytes)}` and
-    `reductions={"kron": hk.KFAC(kfac, a_positions=a_positions)}`.
+    `reductions={"kron": hk.KFAC(kfac, a_positions, conv_groups)}`.
 
     With output factors `v_ne` and signs `s_ne`, the diagonal of a layer's parameter is
     `sum_n w_n sum_e s_ne (J_n^T v_ne)^2`, `J_n` the Jacobian of example `n`'s output in that
@@ -135,6 +137,10 @@ def compute(
             runs on every token of which one is kept gets the kept token's `A`. Neither
             changes `G`, the diagonal or `total_weight`. The front door passes `"support"`.
             For `kfac=` only.
+        conv_groups: `"separate"` gives a grouped convolution one `A` and one `G` per
+            group, stacked on a leading axis (`LayerKron`); `"average"` averages its inputs
+            over the groups and keeps one full `G`, as Curvlinops 3.0.1 does. Layers with
+            one group are the same either way. For `kfac=` only.
         reductions: Reductions by name, each run on every layer in the same pass. The name
             `"diagonal"` takes an `hk.Diagonal` and `"kron"` an `hk.KFAC`, whose states go
             to `Result.diagonal` and `Result.kron`; any other name's states go to
@@ -160,7 +166,8 @@ def compute(
             backward pass.
         ValueError: Nothing is requested, `kfac` is not `None`, `"expand"` or `"reduce"`, a
             layer is listed twice, `params` has a name the module doesn't have,
-            `chunk_bytes` is below 1, `a_positions` is not `"all"` or `"support"`, a
+            `chunk_bytes` is below 1, `a_positions` is not `"all"` or `"support"`,
+            `conv_groups` is not `"separate"` or `"average"`, a
             shorthand is also in `reductions`, or `"diagonal"` or `"kron"` names a reduction
             of another type.
         TypeError: A value of `reductions` is not a `Reduction`.
@@ -172,6 +179,9 @@ def compute(
     if a_positions not in get_args(APositions):
         raise ValueError(f"a_positions must be 'all' or 'support'; got {a_positions!r}")
 
+    if conv_groups not in get_args(ConvGroups):
+        raise ValueError(f"conv_groups must be 'separate' or 'average'; got {conv_groups!r}")
+
     if isinstance(chunk_bytes, bool) or chunk_bytes < 1:
         raise ValueError(f"chunk_bytes must be at least 1; got {chunk_bytes}")
 
@@ -181,7 +191,12 @@ def compute(
 
     for name, wanted, flag, reduction in (
         ("diagonal", diagonal, "diagonal=True", lambda: Diagonal(chunk_bytes)),
-        ("kron", kfac is not None, "kfac=", lambda: KFAC(kfac or "expand", a_positions)),
+        (
+            "kron",
+            kfac is not None,
+            "kfac=",
+            lambda: KFAC(kfac or "expand", a_positions, conv_groups),
+        ),
     ):
         if not wanted:
             continue

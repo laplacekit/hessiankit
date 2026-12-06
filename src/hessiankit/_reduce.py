@@ -274,12 +274,14 @@ def kfac_a(
     t: Tensor,
     kfac: Literal["expand", "reduce"],
     has_bias: bool,
+    separate: bool = True,
 ) -> Tensor:
     """The input factor `A`, the bias column last.
 
     Expand: `sum_n w_n / T_n sum_t m_nt x_nt x_nt^T`. Reduce: `sum_n w_n xbar_n xbar_n^T`,
-    `xbar_n` the mean of `x_nt` over the unmasked positions. A grouped layer's input is
-    averaged over its groups first, as in Curvlinops 3.0.1.
+    `xbar_n` the mean of `x_nt` over the unmasked positions. With `G > 1` groups and
+    `separate`, one `A` per group from that group's inputs, `[G, D_in (+1), D_in (+1)]`;
+    else the input is averaged over its groups first, as in Curvlinops 3.0.1.
 
     Args:
         x: Inputs `[N, T, G, D_in]`, without a bias column.
@@ -288,14 +290,28 @@ def kfac_a(
         t: `T_n`, `[N]`.
         kfac: `"expand"` or `"reduce"`.
         has_bias: Whether to append the bias column.
+        separate: One `A` per group, rather than one of the inputs averaged over groups.
     """
+
+    per = 1 / t.clamp_min(1)
+
+    if separate and x.shape[2] > 1:
+        if has_bias:
+            x = torch.cat([x, x.new_ones(*x.shape[:-1], 1)], -1)
+
+        if kfac == "expand":
+            coef = (w * per).unsqueeze(1) * m
+
+            return torch.einsum("nt,ntgi,ntgj->gij", coef, x, x)
+
+        mean = torch.einsum("nt,ntgi->ngi", m, x) * per[:, None, None]
+
+        return torch.einsum("n,ngi,ngj->gij", w, mean, mean)
 
     x = x.mean(2)
 
     if has_bias:
         x = torch.cat([x, x.new_ones(*x.shape[:-1], 1)], -1)
-
-    per = 1 / t.clamp_min(1)
 
     if kfac == "expand":
         coef = (w * per).unsqueeze(1) * m
@@ -307,16 +323,28 @@ def kfac_a(
     return torch.einsum("n,ni,nj->ij", w, mean, mean)
 
 
-def kfac_g(d: Tensor, w: Tensor, kfac: Literal["expand", "reduce"]) -> Tensor:
+def kfac_g(d: Tensor, w: Tensor, kfac: Literal["expand", "reduce"], groups: int = 1) -> Tensor:
     """The output-gradient factor `G` of one output factor.
 
     Expand: `sum_n w_n sum_t d_nt d_nt^T`. Reduce: `sum_n w_n (sum_t d_nt)(sum_t d_nt)^T`.
+    With `groups > 1`, one `G` per group of output features, `[G, D_out / G, D_out / G]`.
 
     Args:
         d: Output gradients `[N, T, D_out]`, zero at masked positions.
         w: Weights `[N]`, 0 for the examples that don't count.
         kfac: `"expand"` or `"reduce"`.
+        groups: The groups to split `D_out` into; 1 gives the full `G`.
     """
+
+    if groups > 1:
+        dg = d.unflatten(-1, (groups, -1))
+
+        if kfac == "expand":
+            return torch.einsum("n,ntgo,ntgp->gop", w, dg, dg)
+
+        total = dg.sum(1)
+
+        return torch.einsum("n,ngo,ngp->gop", w, total, total)
 
     if kfac == "expand":
         return torch.einsum("n,nto,ntp->op", w, d, d)

@@ -75,10 +75,21 @@ class LayerKron:
     The per-example average is approximated by `(g / W) ⊗ (a / W)` with `W` the
     `total_weight`.
 
+    A grouped convolution with `G > 1` groups (`KFAC(conv_groups="separate")`, the
+    default) has one pair of factors per group, stacked on a leading axis: `a`
+    `[G, D_in (+1), D_in (+1)]` and `g` `[G, D_out / G, D_out / G]`, with `D_in` the inputs
+    of one group. Group `i` holds output channels `i * D_out / G` to
+    `(i + 1) * D_out / G - 1` and their biases, and its block is `(g[i] / W) ⊗ (a[i] / W)`;
+    the blocks between groups are zero. `torch.linalg.eigh` and the other batched linear
+    algebra take the stacked factors as they are. With `conv_groups="average"`, or one
+    group, the factors are 2-D as below.
+
     Attributes:
         a: Input factor `[D_in + 1, D_in + 1]`, the bias column last, when the layer has a
-            bias, else `[D_in, D_in]`. For a grouped Conv2d, `D_in` is per group.
-        g: Output-gradient factor `[D_out, D_out]`.
+            bias, else `[D_in, D_in]`. For a grouped Conv2d, `D_in` is per group, and with
+            separate groups `a` is `[G, ...]`.
+        g: Output-gradient factor `[D_out, D_out]`, or `[G, D_out / G, D_out / G]` for a
+            grouped Conv2d with separate groups.
         total_weight: `W`, the summed weight of the examples that counted.
         form: The KFAC form, `"expand"` or `"reduce"`, or `None` when not recorded.
         coherence: `r`, which the front door's `form="auto"` picks the form by: on the

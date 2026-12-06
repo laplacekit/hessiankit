@@ -106,8 +106,15 @@ def test_kfac_matches_curvlinops(net, lik, fisher, kfac):
     # MSELoss(sum) has Hessian 2 I, gaussian(sigma=1) has I; its gradient is twice ours.
     scale = 1.0 if lik != "gaussian" else {"exact": 0.5, "empirical": 0.25}[fisher]
 
+    # Curvlinops averages a grouped convolution's patches over the groups.
     result = hk.compute(
-        model, None, x, factors_for(lik, fisher, y, class_dim), layers=layers, kfac=kfac
+        model,
+        None,
+        x,
+        factors_for(lik, fisher, y, class_dim),
+        layers=layers,
+        kfac=kfac,
+        conv_groups="average",
     )
 
     assert set(result.kron) == set(layers) == set(a_ref)

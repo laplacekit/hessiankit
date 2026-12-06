@@ -183,6 +183,7 @@ quartodoc:
         - KFAC
         - KFACType
         - APositions
+        - ConvGroups
     - title: Testing
       desc: Checks for a reduction of one's own, and the dense GGN they compare with.
       contents:

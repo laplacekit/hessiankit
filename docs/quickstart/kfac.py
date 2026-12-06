@@ -154,3 +154,41 @@ print(samples.shape)  # 4 samples of [W, b]
 # The variance of entry $(i, j)$ of $[W, b]$ is $\sum_{k,l} (Q_G)_{ik}^2 (Q_A)_{jl}^2 / (N \lambda^G_k \lambda^A_l + \tau)$, which is the line `(q_g**2) @ precision.reciprocal() @ (q_a**2).T`.
 # A sample is $\theta_\text{MAP} + Q_G (Z \oslash \sqrt{P}) Q_A^\top$, with $Z$ standard normal and $P$ the matrix of eigenvalues.
 # :::
+#
+# ## Grouped convolutions
+#
+# A grouped convolution gives each group of channels its own weights, so **hessiankit** gives each group its own `a` and `g`, stacked on a leading axis.
+# Here a depthwise convolution, 4 groups of one input channel and two output channels each:
+
+# %%
+cnn = nn.Sequential(
+    nn.Conv2d(4, 8, 3, padding=1, groups=4),
+    nn.ReLU(),
+    nn.Flatten(),
+    nn.Linear(8 * 6 * 6, 3),
+).double()
+images = torch.randn(32, 4, 6, 6, dtype=torch.float64)
+labels = torch.randint(0, 3, (32,))
+
+conv = hk.kfac(cnn.eval(), [(images, labels)], hk.Categorical()).kron["0"]
+print(conv.a.shape, conv.g.shape)  # [G, 1 * 3 * 3 + 1, ...], [G, 8 / G, 8 / G]
+
+# %% [markdown]
+# Group `i` holds output channels `2 i` and `2 i + 1`, and its block of the GGN is `g[i] ⊗ a[i]`, zero between groups.
+# `torch.linalg.eigh` takes a stack of matrices, so the posterior is the code above, with the outer product of the eigenvalues taken per group:
+
+# %%
+lam_a, q_a = torch.linalg.eigh(conv.a / conv.total_weight)
+lam_g, q_g = torch.linalg.eigh(conv.g / conv.total_weight)
+precision = conv.total_weight * lam_g[:, :, None] * lam_a[:, None, :] + tau
+variance = (q_g**2) @ precision.reciprocal() @ (q_a**2).mT  # [G, 8 / G, 10]
+
+# The groups' rows, in order, are the rows of [W, b].
+blocks = [torch.kron(g, a) for g, a in zip(conv.g, conv.a, strict=True)]
+dense = torch.block_diag(*blocks) / conv.total_weight
+dense = dense + tau * torch.eye(dense.shape[0], dtype=dense.dtype)
+print(torch.allclose(variance.flatten(), torch.linalg.inv(dense).diagonal()))
+
+# %% [markdown]
+# Curvlinops 3.0.1 instead averages the patches over the groups and keeps one `g` for all output channels; `hk.KFAC(conv_groups="average")` gives that.
+# It is a coarser approximation, as the [conventions](../conventions.qmd#grouped-convolutions) show.

@@ -29,6 +29,10 @@ APositions = Literal["all", "support"]
 """Which positions KFAC's `A` and `T_n` count: all counted ones, or only those where the
 layer's output gradient is nonzero for some output factor."""
 
+ConvGroups = Literal["separate", "average"]
+"""KFAC on a grouped convolution: one pair of factors per group, or one pair of the inputs
+averaged over the groups (Curvlinops 3.0.1)."""
+
 
 @dataclass(frozen=True)
 class Requirements:
@@ -273,9 +277,10 @@ class KFAC:
       `G = sum_n w_n sum_e (sum_t d_nte)(sum_t d_nte)^T`.
 
     `G` adds up over the output factors; `A` is taken once per batch, on its last factor,
-    so that with `a_positions="support"` it counts the positions any factor reached. A
-    grouped layer's inputs are averaged over the groups first, as in Curvlinops 3.0.1.
-    Refuses negative signs (`requires.signs_allowed` is `False`): KFAC's factors are
+    so that with `a_positions="support"` it counts the positions any factor reached.
+    A grouped convolution (`G > 1` groups) gets one `A` and one `G` per group by default,
+    from that group's inputs and output gradients, stacked on a leading axis (see
+    `LayerKron`). Refuses negative signs (`requires.signs_allowed` is `False`): KFAC's factors are
     those of a positive semidefinite GGN or Fisher.
 
     Attributes:
@@ -285,6 +290,13 @@ class KFAC:
             for some output factor (`Capture.support` on the last factor): a head that runs
             on every token of which one is kept gets the kept token's `A`. Neither changes
             `G` or `total_weight`. The front door uses `"support"`.
+        conv_groups: For a grouped convolution, `"separate"` gives each group its own
+            factors, `A` `[G, D_in (+1), D_in (+1)]` and `G` `[G, D_out / G, D_out / G]`:
+            the GGN approximated block-diagonally over the groups, exact where KFAC is
+            exact. `"average"` averages the inputs over the groups and keeps one full `G`
+            `[D_out, D_out]`, as Curvlinops 3.0.1 does; it is a cruder approximation (see
+            Conventions). Layers with one group get the same 2-D factors either way. The
+            front door uses `"separate"`.
 
     Examples:
         >>> import torch, hessiankit as hk
@@ -301,6 +313,7 @@ class KFAC:
 
     form: KFACType | Mapping[str, KFACType] = "expand"
     a_positions: APositions = "all"
+    conv_groups: ConvGroups = "separate"
     requires: ClassVar[Requirements] = Requirements(signs_allowed=False)
 
     def __post_init__(self) -> None:
@@ -315,6 +328,11 @@ class KFAC:
 
         if self.a_positions not in get_args(APositions):
             raise ValueError(f"a_positions must be 'all' or 'support'; got {self.a_positions!r}")
+
+        if self.conv_groups not in get_args(ConvGroups):
+            raise ValueError(
+                f"conv_groups must be 'separate' or 'average'; got {self.conv_groups!r}"
+            )
 
     def form_of(self, layer: str) -> KFACType:
         """The form of `layer`."""
@@ -335,11 +353,16 @@ class KFAC:
 
         a = layer.d_in + layer.has_bias
         g = layer.d_out
+        lead: tuple[int, ...] = ()
+
+        if self._separate(layer):
+            lead, g = (layer.groups,), layer.d_out // layer.groups
+
         dtype, device = layer.dtype, layer.device
 
         return LayerKron(
-            torch.zeros(a, a, dtype=dtype, device=device),
-            torch.zeros(g, g, dtype=dtype, device=device),
+            torch.zeros(*lead, a, a, dtype=dtype, device=device),
+            torch.zeros(*lead, g, g, dtype=dtype, device=device),
             torch.zeros((), dtype=dtype, device=device),
             form=self.form_of(layer.name),
         )
@@ -349,7 +372,8 @@ class KFAC:
 
         c = capture
         form = self.form_of(c.layer.name)
-        g = state.g + kfac_g(c.d, c.weight, form)
+        separate = self._separate(c.layer)
+        g = state.g + kfac_g(c.d, c.weight, form, c.layer.groups if separate else 1)
 
         if not c.last:
             return LayerKron(state.a, g, state.total_weight, form=form)
@@ -360,10 +384,8 @@ class KFAC:
             m = m * c.support.to(m.dtype)
             t = m.sum(1)
 
-        # Per-group factors (an option for grouped convolutions) would replace this
-        # average over the groups, here and in kfac_g.
         x = c.x[..., :-1] if c.layer.has_bias else c.x
-        a = state.a + kfac_a(x, m, c.weight, t, form, c.layer.has_bias)
+        a = state.a + kfac_a(x, m, c.weight, t, form, c.layer.has_bias, separate)
 
         return LayerKron(a, g, state.total_weight + c.weight.sum(), form=form)
 
@@ -371,3 +393,8 @@ class KFAC:
         """`a + b`; the forms must agree."""
 
         return a + b
+
+    def _separate(self, layer: Layer) -> bool:
+        """Whether the layer gets one pair of factors per group."""
+
+        return self.conv_groups == "separate" and layer.groups > 1

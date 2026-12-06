@@ -107,7 +107,25 @@ The rule needs one output position, since $r$ alone can't tell pooling from upsa
 In the [segmentation](use_cases/segmentation.py) SegFormer, the decode head's logits are upsampled to the labels, so neighbouring positions push the same output pixels and `linear_projections.1` has $r = 2.4$.
 Each pixel still has its own output, though, and reduce, which sums all of an image's positions, gives that layer 0.20 of the exact trace against expand's 0.93.
 
-For a grouped convolution, $x_{n,t}$ is the patch averaged over the groups, so $A$ has `C_in / groups * kh * kw` rows and columns (plus one for the bias), as in Curvlinops 3.0.1.
+### Grouped convolutions
+
+A convolution with $G$ groups splits its channels: group $i$ has its own weights, its own output channels, and sees only its own input channels.
+By default each group gets its own pair of factors, $A_i$ from the group's patches $x_{n,t,i}$ and $G_i$ from its output gradients $d_{n,t,e,i}$, with the formulas above.
+The layer's block is then approximated by
+
+$$
+\operatorname{blockdiag}_i \Big( \frac{G_i}{W} \otimes \frac{A_i}{W} \Big) ,
+$$
+
+zero between groups, and it is exact wherever KFAC is.
+`a` is `[G, C_in / G * kh * kw + 1, C_in / G * kh * kw + 1]` and `g` is `[G, C_out / G, C_out / G]`, the bias of each group's channels in its own `a[i]`.
+This is `hk.KFAC(conv_groups="separate")`, which the front door and `compute` use.
+
+`conv_groups="average"` is Curvlinops 3.0.1's convention: $x_{n,t}$ is the patch averaged over the groups, so $A$ has `C_in / G * kh * kw` rows and columns (plus one for the bias), and $G$ is the full `[C_out, C_out]`.
+Averaging the patches is an approximation on top of KFAC's own.
+On a grouped Conv2d head with one output position (8 channels, a Gaussian likelihood, 16 examples), the separate factors match the dense GGN block to $10^{-16}$, while the average is off by 0.78, 0.86 and 0.90 (relative error) for 2, 4 and 8 groups (depthwise), with 0.51, 0.30 and 0.20 of the exact trace.
+On a small CNN with two grouped convolutions and several positions, where neither is exact, the separate factors keep 0.82 and 0.66 of the exact trace under expand and the average 0.48 and 0.48.
+With one group the two conventions are the same.
 
 ## Masks and weights
 
@@ -176,6 +194,7 @@ For the Curvlinops convention, call `compute` with factors grouped `"columns"`.
 | `gaussian(sigma=1)`, empirical | `MSELoss`, with `g` a quarter of Curvlinops' |
 | `kind="exact"`, `grouping="columns"` | `fisher_type="type-2"` |
 | `kind="empirical"` | `fisher_type="empirical"` |
+| `conv_groups="average"` | grouped convolutions |
 
 `MSELoss` with `reduction="sum"` is $\sum (f - y)^2$, whose Hessian is $2I$, while a Gaussian with $\sigma = 1$ has $I$.
 Curvlinops unfolds convolution inputs with zero padding whatever the padding mode; **hessiankit** pads as the layer does.

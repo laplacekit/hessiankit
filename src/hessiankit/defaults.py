@@ -90,8 +90,10 @@ class LayerInfo:
         positions: `T`, the positions per example of its input on the first batch (tokens,
             pixels of a convolution's output; 1 for `[N, D]`).
         parameters: The number of entries of its weight and bias.
-        a: The size of KFAC's input factor `A`, the bias column included.
-        g: The size of KFAC's output-gradient factor `G`.
+        a: The size of KFAC's input factor `A`, the bias column included; per group for a
+            grouped convolution.
+        g: The size of KFAC's output-gradient factor `G`; per group (`D_out / G`) when
+            `groups > 1`.
         mask: Which mask applies to its positions: `"position_mask"` (deletes them,
             output gradients included), `"output"` (the likelihood's output mask, which
             leaves void positions out of `A` and `T_n` but keeps their output gradients),
@@ -104,6 +106,7 @@ class LayerInfo:
         form: The KFAC form `r` implies under `form="auto"`, or the given form; `None` for
             the diagonal. `kfac` decides on the first batch's exact `r`, which can differ
             from this estimate near `REDUCE_COHERENCE`.
+        groups: `G`, KFAC's pairs of factors: a grouped convolution's `groups`, else 1.
     """
 
     type: str
@@ -114,6 +117,7 @@ class LayerInfo:
     mask: str
     coherence: float | None = None
     form: Literal["expand", "reduce"] | None = None
+    groups: int = 1
 
 
 @dataclass(frozen=True)
@@ -198,7 +202,8 @@ class Plan:
 
             if kfac:
                 r = "-" if info.coherence is None else f"{info.coherence:.2f}"
-                row += [str(info.a), str(info.g), r, info.form or "-"]
+                times = f" x{info.groups}" if info.groups > 1 else ""
+                row += [f"{info.a}{times}", f"{info.g}{times}", r, info.form or "-"]
 
             rows.append(row + [info.mask])
 
@@ -454,14 +459,17 @@ def make_plan(
         t = x.shape[1]
         kind = _mask_kind(t, p, pm_t, has_om)
         d_out = weight.numel() // d_in
-        infos[name] = LayerInfo(type(sub).__name__, t, count, a, d_out, kind)
+        groups = x.shape[2]
+        infos[name] = LayerInfo(
+            type(sub).__name__, t, count, a, d_out // groups, kind, groups=groups
+        )
         specs[name] = Layer(
             name=name,
             module=sub,
             weight_shape=tuple(weight.shape),
             d_in=d_in,
             d_out=d_out,
-            groups=x.shape[2],
+            groups=groups,
             has_bias=bias is not None,
             dtype=dtype,
             device=torch.device("meta"),
@@ -508,7 +516,7 @@ def make_plan(
     memory: int | None = None
 
     if method == "kfac":
-        memory = sum(i.a**2 + i.g**2 for i in infos.values()) * dtype.itemsize
+        memory = sum(i.groups * (i.a**2 + i.g**2) for i in infos.values()) * dtype.itemsize
     elif method == "diagonal":
         memory = sum(i.parameters for i in infos.values()) * dtype.itemsize
     elif reductions is not None:
