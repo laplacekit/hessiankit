@@ -1,4 +1,5 @@
 import math
+import warnings
 
 import pytest
 import torch
@@ -249,11 +250,31 @@ def test_a_loss_vmap_cannot_run_raises(loss, fisher):
     assert str(error.value.__cause__) in str(error.value)
 
 
-def test_a_loss_that_does_not_return_a_scalar_raises():
+@pytest.mark.parametrize("fisher", ["exact", "empirical"])
+def test_a_loss_that_does_not_return_a_scalar_raises(fisher):
     lik = hk.FromLoss(lambda f, y: (y - f) ** 2)
 
-    with pytest.raises(hk.FactorError, match="scalar"):
-        lik.factors(torch.randn(3, 2), torch.randn(3, 2), fisher="exact")
+    with pytest.raises(hk.FactorError, match="must return a scalar"):
+        lik.factors(torch.randn(3, 2), torch.randn(3, 2), fisher=fisher)
+
+
+@pytest.mark.parametrize("fisher", ["exact", "empirical"])
+def test_a_warning_from_the_loss_is_not_wrapped(fisher):
+    calls = []
+
+    def loss(f, y):
+        calls.append(1)
+
+        if len(calls) > 1:
+            warnings.warn("from the loss", UserWarning, stacklevel=1)
+
+        return ((y - f) ** 2).sum()
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+
+        with pytest.raises(UserWarning, match="from the loss"):
+            hk.FromLoss(loss).factors(torch.randn(3, 2), torch.randn(3, 2), fisher=fisher)
 
 
 # Through the front door ------------------------------------------------------------------
@@ -295,8 +316,10 @@ def test_cauchy_runs_with_the_diagonal_and_kfac_refuses_it():
     for name in ("0", "2"):
         torch.testing.assert_close(result.diagonal[name].weight, want[f"{name}.weight"])
 
-    with pytest.raises(hk.FactorError, match="positive signs"):
+    with pytest.raises(hk.FactorError, match="(?s)positive signs.*fisher='empirical'"):
         hk.kfac(model, [(x, y)], lik)
+
+    assert set(hk.kfac(model, [(x, y)], lik, fisher="empirical").kron) == {"0", "2"}
 
 
 def test_empirical_through_the_front_door():
@@ -345,3 +368,77 @@ def test_auto_with_many_classes_behaves_as_from_hessian():
     want = hk.diagonal(model, [(x, y)], hk.Categorical(), fisher="exact")
 
     torch.testing.assert_close(got.diagonal["2"].weight, want.diagonal["2"].weight)
+
+
+class SequenceNet(nn.Module):
+    """Logits `[N, T, C]` from inputs `[N, T, 4]`, with a LayerNorm on each position."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.fc = nn.Linear(4, 6)
+        self.norm = nn.LayerNorm(6)
+        self.head = nn.Linear(6, 3)
+
+    def forward(self, x):
+        return self.head(torch.tanh(self.norm(self.fc(x))))
+
+
+def sequence_data():
+    torch.manual_seed(0)
+    model = SequenceNet().to(DT).eval()
+
+    return model, torch.randn(5, 4, 4, dtype=DT), torch.randint(0, 3, (5, 4))
+
+
+@pytest.mark.parametrize("fisher", ["exact", "empirical"])
+def test_cross_entropy_equals_categorical_on_positions_through_the_front_door(fisher):
+    model, x, y = sequence_data()
+    lik = hk.FromLoss(nn.CrossEntropyLoss(reduction="sum"))
+
+    for method in (hk.kfac, hk.diagonal):
+        got = method(model, [(x, y)], lik, fisher=fisher)
+        want = method(model, [(x, y)], hk.Categorical(), fisher=fisher)
+
+        for name in ("fc", "norm", "head"):
+            if method is hk.kfac:
+                torch.testing.assert_close(got.kron[name].a, want.kron[name].a)
+                torch.testing.assert_close(got.kron[name].g, want.kron[name].g)
+                assert got.kron[name].total_weight == want.kron[name].total_weight
+            else:
+                torch.testing.assert_close(got.diagonal[name].flat(), want.diagonal[name].flat())
+
+
+def test_plan_with_from_loss_on_positions():
+    model, x, y = sequence_data()
+
+    got = hk.plan(model, (x, y), hk.FromLoss(nn.CrossEntropyLoss(reduction="sum")))
+    want = hk.plan(model, (x, y), hk.Categorical())
+
+    assert list(got.layers) == ["fc", "norm", "head"]
+    assert got.output_positions == 4
+    assert got.event_axes == want.event_axes
+    assert got.backward_passes == want.backward_passes
+    assert "hk.kfac" not in str(got)
+
+
+def test_plan_says_kfac_refuses_signed_factors():
+    model = mlp()
+    x = torch.randn(8, 4, dtype=DT)
+    y = model(x).detach() + 3 * torch.randn(8, 3, dtype=DT)
+
+    text = str(hk.plan(model, (x, y), hk.FromLoss(cauchy)))
+
+    assert "negative signs" in text
+    assert "hk.kfac" in text
+
+    # With several positions there is no coherence pass; the plan builds the factors once.
+    seq, xs, _ = sequence_data()
+    ys = 3 * torch.randn(5, 4, 3, dtype=DT)
+
+    assert "negative signs" in str(hk.plan(seq, (xs, ys), hk.FromLoss(cauchy), method="ekfac"))
+    assert "negative signs" not in str(
+        hk.plan(model, (x, y), hk.FromLoss(cauchy), method="diagonal")
+    )
+    assert "negative signs" not in str(
+        hk.plan(model, (x, y), hk.FromLoss(cauchy), fisher="empirical")
+    )

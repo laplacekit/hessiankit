@@ -35,7 +35,7 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   (`hk.HessiankitWarning`) when some module is in training mode, and `hk.plan`
   adds a note.
 - **Print `hk.plan` first.** It runs one forward pass, and one backward pass
-  of the output's sum to find the layers the output depends on (for KFAC on a
+  to find the layers the output depends on (for KFAC on a
   one-position output, one more to estimate each layer's form), and lists
   the layers, every trainable parameter left out (`uncovered`, with the
   reason), the Fisher, and each layer's KFAC form and mask. It computes no
@@ -46,8 +46,9 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   `hk.Gaussian(sigma, event_dim)`. Anything else: `hk.FromLoss`, or
   `hk.FromHessian`. `hk.FromLoss(loss)` takes the loss of one example (a
   torch loss module with `reduction="sum"`), gets the Hessian from
-  `torch.func` and gives `fisher="exact"` and `"empirical"`; a loss that isn't
-  convex gives signed factors, which KFAC refuses.
+  `torch.func` and gives `fisher="exact"` and `"empirical"`. For a loss that
+  isn't convex, `fisher="exact"` gives signed factors, which KFAC refuses;
+  `fisher="empirical"` has no signs, and KFAC takes it.
 - **Hugging Face models** take `forward=lambda m, x: m(**x).logits` (the
   call must return one tensor, batch first), and padded batches take
   `position_mask=lambda x: x["attention_mask"]`, which deletes the padded
@@ -83,13 +84,15 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   which differs when positions interact (attention).
 - **Norms:** the weight and bias of `nn.LayerNorm`, `nn.RMSNorm`,
   `nn.GroupNorm` and `nn.BatchNorm1d/2d/3d` have rules, one group per
-  channel: KFAC's `a` is `[C, 2, 2]` and `g` is `[C, 1, 1]`. A BatchNorm in
+  channel: KFAC's `a` is `[C, 2, 2]` with a bias and `[C, 1, 1]` without
+  (`nn.RMSNorm`, `nn.LayerNorm(bias=False)`), and `g` is `[C, 1, 1]`. A BatchNorm in
   training mode or without running statistics is refused by its rule. A norm
   without affine parameters has nothing to compute and is not a layer.
 - **Uncovered:** layers without a rule (anything but `nn.Linear`,
   `nn.Conv1d`, `nn.Conv2d`, the norms above and their subclasses:
   `nn.Embedding`, `nn.MultiheadAttention`, GPT-2's `Conv1D`, a model's own
-  norm class such as Llama's `LlamaRMSNorm`), frozen layers, tied weights,
+  norm class such as Llama's `LlamaRMSNorm`), subclasses whose output isn't
+  their parent's (a norm with a fused activation), frozen layers, tied weights,
   layers that run more than once and layers the output doesn't depend on (an
   auxiliary head). Trainable ones are reported, never dropped
   silently. A `LayerRule` passed through `rules=` covers a new layer type.

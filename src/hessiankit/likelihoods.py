@@ -545,21 +545,23 @@ class FromHessian:
 
 @dataclass(frozen=True)
 class FromLoss:
-    """Any loss of one example, its Hessian in the output from `torch.func`.
+    """Any loss of one example; its Hessian in the output comes from `torch.func`.
 
     `loss(f_i, y_i)` returns the loss of one example, or of one position when `f` has
     position axes between the batch and the event. `f_i` is the last `event_dims` axes of
     `f`; `y_i` is the targets at the same batch and position indices, with the targets'
     remaining axes as they are (`[N, T]` class indices for `[N, T, C]` logits). The loss
     returns a scalar, and **hessiankit** sums over the examples and positions. A torch loss
-    module works with `reduction="sum"`.
+    module works with `reduction="sum"`. A functional loss defaults to `"mean"` too
+    (`F.mse_loss`, `F.cross_entropy`), which divides the Hessian by the event size: pass
+    `reduction="sum"` to it, as in `lambda f, y: F.mse_loss(f, y, reduction="sum")`.
 
     The Hessian in `f_i` is `torch.func.vmap` of `torch.func.hessian(loss)` over the batch
     and position axes, and the factors are `FromHessian`'s: signed when the loss is not
     convex in `f`. The loss must run under `vmap`: no `.item()`, and no Python `if` on a
     tensor's value (`torch.where` works). Nothing is void: a void label that the loss
-    ignores gives a zero Hessian, but still counts in KFAC's `A`. Use `hk.Categorical`'s
-    `ignore_index` or `position_mask` to drop such positions.
+    ignores gives a zero Hessian, but still counts in KFAC's `A` and in `total_weight`. Pass
+    `position_mask` to drop such positions, or use `hk.Categorical`'s `ignore_index`.
 
     Attributes:
         loss: The loss of one example (position), a function of `f_i` and `y_i`, or a
@@ -675,8 +677,25 @@ class FromLoss:
         exact = fisher == "exact"
         inner = torch.func.hessian(self.loss) if exact else torch.func.grad(self.loss)
 
+        # One call outside vmap, so both Fishers name a loss that isn't scalar.
+        with torch.no_grad():
+            first = self.loss(f_rows[0].detach(), y_rows[0]) if rows else torch.zeros(())
+
+        if not isinstance(first, Tensor) or first.ndim != 0:
+            got = type(first).__name__
+
+            if isinstance(first, Tensor):
+                got = f"a tensor of shape {tuple(first.shape)}"
+
+            raise FactorError(
+                f"loss(f_i, y_i) must return a scalar tensor; on the first example (f_i of "
+                f"shape {event}) it returned {got}"
+            )
+
         try:
             out = torch.func.vmap(inner)(f_rows, y_rows)
+        except Warning:
+            raise
         except Exception as error:
             raise FactorError(
                 f"FromLoss runs loss(f_i, y_i) under torch.func.vmap, with "
@@ -688,12 +707,6 @@ class FromLoss:
 
         if not exact:
             return OutputFactors(-out.reshape(f.shape).unsqueeze(0))
-
-        if tuple(out.shape) != (rows, *event, *event):
-            raise FactorError(
-                f"loss(f_i, y_i) must return a scalar; its Hessian in f_i of shape {event} "
-                f"has shape {tuple(out.shape[1:])}, not {event + event}"
-            )
 
         k = math.prod(event)
 

@@ -794,7 +794,8 @@ def plan(
     check on the layers whose rule came from a parent class. For KFAC with one output
     position per example, one more forward and backward pass, of a random combination of
     the output factors, estimates each layer's coherence `r` and the form it implies; no
-    Hessian of the model is computed. The options are those
+    Hessian of the model is computed. For KFAC with the exact Fisher, the plan notes output
+    factors with negative signs, which `kfac` and `ekfac` refuse. The options are those
     of `kfac` (`form` only with `method="kfac"` or `"ekfac"`); `generator` and
     `create_graph` don't change the plan and are taken so the same keywords work for all.
     `method` is `"kfac"`, `"ekfac"` (KFAC's choices with `MC_SAMPLES["ekfac"]`, for its two

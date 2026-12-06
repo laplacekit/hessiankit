@@ -146,6 +146,7 @@ With one group the two conventions are the same.
 `nn.LayerNorm`, `nn.RMSNorm`, `nn.GroupNorm` and `nn.BatchNorm1d`, `2d` and `3d` end in an affine map per channel, $y_{n,t,c} = w_c \hat x_{n,t,c} + b_c$, with $\hat x$ the normalized input.
 Their rules treat each channel as a group of its own ($G = C$, `D_in = 1`), so the input of channel $c$ is $(\hat x_{n,t,c}, 1)$ and its output gradient is $d_{n,t,c}$.
 KFAC then has a $2 \times 2$ $A$ and a scalar $G$ per channel: `a` is `[C, 2, 2]` and `g` is `[C, 1, 1]`.
+Without a bias (`nn.RMSNorm`, `nn.LayerNorm(bias=False)`) the input is $\hat x_{n,t,c}$ alone and `a` is `[C, 1, 1]`.
 The diagonal is exact, as for every layer.
 For LayerNorm and RMSNorm the channels are the entries of `normalized_shape`, row-major, and the positions are the axes before them; for GroupNorm and BatchNorm the channels are axis 1, and the positions the spatial axes.
 
@@ -286,7 +287,9 @@ Curvlinops unfolds convolution inputs with zero padding whatever the padding mod
 
 Left out of the front door's defaults and listed in `result.uncovered` with the reason:
 
-- Layers without a rule: everything but `nn.Linear`, `nn.Conv1d`, `nn.Conv2d`, the norms of [Norm layers](#norm-layers) and their subclasses, so `nn.Embedding`, `nn.MultiheadAttention`, `nn.Conv3d`, `nn.ConvTranspose2d`, GPT-2's `Conv1D` and a model's own norm class, such as Llama's `LlamaRMSNorm`. A `LayerRule` in `rules=` covers any of them ([Your own layers](quickstart/layers.py)). A subclass takes its parent's rule; if its forward computes something else in the weight, the reuse check raises `FunctionalReuseError`.
+- Layers without a rule: everything but `nn.Linear`, `nn.Conv1d`, `nn.Conv2d`, the norms of [Norm layers](#norm-layers) and their subclasses, so `nn.Embedding`, `nn.MultiheadAttention`, `nn.Conv3d`, `nn.ConvTranspose2d`, GPT-2's `Conv1D` and a model's own norm class, such as Llama's `LlamaRMSNorm`. A `LayerRule` in `rules=` covers any of them ([Your own layers](quickstart/layers.py)). A subclass takes its parent's rule.
+- Subclasses whose output isn't their parent's, such as a norm with a fused activation (timm's `BatchNormAct2d`): the reuse check finds them on the first batch. Named in `layers=`, they raise `FunctionalReuseError`.
+- A BatchNorm in training mode or without running statistics, which its rule refuses.
 - Frozen layers, and a layer whose bias alone is frozen (the whole layer).
 - Tied weights, and layers that run more than once in the forward pass.
 - Layers the output doesn't depend on, such as an auxiliary head.
@@ -301,7 +304,7 @@ Refused with an error that says what to pass instead:
 - A parameter that is also used outside its layer's call (`FunctionalReuseError`): the layer's formulas would miss that use.
 - Negative signs in KFAC (`FactorError`): KFAC needs a GGN or a Fisher.
 - Targets out of range for the likelihood, also with the exact Fisher (`FactorError`): a void label such as 255 or -100 needs `ignore_index=`.
-- A Fisher the likelihood can't give, such as `fisher="mc"` with `hk.FromHessian`, or `"empirical"` without targets (`FactorError`).
+- A Fisher the likelihood can't give, such as `fisher="mc"` with `hk.FromHessian` or `hk.FromLoss`, or `"empirical"` without targets (`FactorError`).
 - Results computed with different choices, added with `+` (`FactorError`).
 - An option where it has no effect, such as `compute(a_positions=...)` or `conv_groups=` without `kfac=`, or `mc_samples=` with `fisher="exact"` or `"empirical"` (`ConfigurationError`).
 

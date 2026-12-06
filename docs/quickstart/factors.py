@@ -170,9 +170,10 @@ print(huber.factors(pred, obs, fisher="exact").dense()[0])
 # Huber's Hessian is 1 where the residual is within `delta` and 0 beyond it.
 # The third output is an outlier, so it adds nothing to the GGN.
 #
-# The Student-t above is not convex, and `hk.FromLoss(student_t)` gives the same signed factors as `hk.from_dense`.
+# The Student-t above is not convex, and `hk.FromLoss(student_t)` with `fisher="exact"` gives the same signed factors as `hk.from_dense`.
 # `hk.diagonal` takes them, but `hk.kfac` refuses them.
-# For KFAC we use the Fisher instead, which is positive semidefinite.
+# With `fisher="empirical"`, `FromLoss` gives the loss gradient, which has no signs, and `hk.kfac` takes it.
+# We can also use the Fisher, which is positive semidefinite.
 # For the Student-t it is $(\nu + 1) / ((\nu + 3) \sigma^2)$ on the diagonal, here with $\sigma = 1$, and `hk.FromHessian` takes it:
 
 # %%

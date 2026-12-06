@@ -131,8 +131,10 @@ def compute(
             its MRO that `rules` lists.
         check_reuse: Check, for each layer on the first output factor that reaches it, that
             its autograd gradient equals the one rebuilt from its input and output gradient.
-            This catches a parameter used outside its layer's call, and a rule that lays out
-            a layer's input or output gradient in another order than its weight.
+            This catches a parameter used outside its layer's call, a rule that lays out
+            a layer's input or output gradient in another order than its weight, and a
+            subclass whose output isn't that of the parent class whose rule it takes.
+            `False` turns off all three checks.
         create_graph: Make the results differentiable in the parameters: in `params`, or
             in the module's own when `params` is `None`, for every parameter that requires
             grad. `factors` then gets the outputs with their graph, so the output Hessian's
@@ -505,7 +507,8 @@ def _check_signs(reductions: Mapping[str, Reduction]) -> None:
             f"reductions[{name!r}] ({type(red).__name__}) takes output factors with positive "
             f"signs only (a GGN or a Fisher); these have negative signs, as from an indefinite "
             f"Hessian. Pass factors of a positive semidefinite Hessian (fisher='exact' of a "
-            f"likelihood, or from_dense of a PSD matrix), or leave {name!r} out"
+            f"likelihood, or from_dense of a PSD matrix) or fisher='empirical', or leave "
+            f"{name!r} out"
         )
 
 

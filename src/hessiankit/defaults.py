@@ -202,6 +202,9 @@ class Plan:
         reductions: The names of the reductions, for `"estimate"`; else empty.
         grouping: How exact factors of several positions are grouped: `"full"`, or
             `"columns"` when the reductions ask for it (`Requirements.grouping`).
+        signed: Whether the exact factors on the batch have negative signs (the Hessian of
+            a loss that isn't convex), which `hk.kfac` and `hk.ekfac` refuse; `str(plan)`
+            then adds a note. Checked by `hk.plan` for `"kfac"` and `"ekfac"` only.
 
     Examples:
         >>> import torch, hessiankit as hk
@@ -231,6 +234,7 @@ class Plan:
     training: bool = False
     reductions: tuple[str, ...] = ()
     grouping: Grouping = "full"
+    signed: bool = False
 
     def __str__(self) -> str:
         p = self.output_positions
@@ -315,6 +319,12 @@ class Plan:
             lines.append(
                 "note: the model is in training mode, so batch statistics couple the examples "
                 "and dropout is random; call model.eval() first"
+            )
+
+        if self.signed:
+            lines.append(
+                f"note: the exact factors have negative signs, which hk.{self.method} refuses; "
+                f'pass fisher="empirical", or a Fisher through hk.FromHessian'
             )
 
         return "\n".join(lines)
@@ -568,6 +578,7 @@ def make_plan(
 
     chosen_form: Literal["auto", "expand", "reduce"] | None = None
     form_reason = None
+    signed = False
 
     if method in KFAC_METHODS:
         given = given_forms(form, infos)
@@ -590,7 +601,7 @@ def make_plan(
             form_reason = f"{form_reason}; given for {len(form)} by layer"
 
         if p == 1 and coherence:
-            r = _coherence(
+            r, signed = _coherence(
                 model,
                 call,
                 inputs,
@@ -602,6 +613,11 @@ def make_plan(
                 dtype,
                 rules,
             )
+
+        # Only hk.plan looks: the front door's first batch raises on negative signs.
+        if p != 1 and coherence and kind == "exact":
+            fac = likelihood.factors(f, targets, fisher="exact", grouping=grouping)
+            signed = fac.signs is not None and bool((fac.signs < 0).any())
 
         for name, info in infos.items():
             implied = given.get(name) or form_for(r.get(name), p)
@@ -641,6 +657,7 @@ def make_plan(
         training=any(m.training for m in model.modules()),
         reductions=tuple(reductions or ()),
         grouping=grouping,
+        signed=signed,
     )
 
 
@@ -778,8 +795,8 @@ def _coherence(
     position_mask: Callable[[Any], Tensor] | None,
     dtype: torch.dtype,
     rules: Mapping[type[nn.Module], LayerRule],
-) -> dict[str, float]:
-    """Each layer's coherence `r`, estimated from one backward pass.
+) -> tuple[dict[str, float], bool]:
+    """Each layer's coherence `r` from one backward pass, and whether the factors are signed.
 
     The pass backpropagates `sum_e xi_ne v_ne` with random signs `xi_ne`: in expectation its
     `||sum_t d||^2` and `sum_t ||d_t||^2` are those summed over the factors, so the ratio
@@ -787,7 +804,7 @@ def _coherence(
     """
 
     if not layers:
-        return {}
+        return {}, False
 
     negative = False
 
@@ -830,9 +847,9 @@ def _coherence(
     )
 
     if negative:
-        return {}
+        return {}, True
 
-    return {name: ratio(*sums) for name, sums in result.extra["coherence"].items()}
+    return {name: ratio(*sums) for name, sums in result.extra["coherence"].items()}, False
 
 
 def _kinds(kinds: frozenset[Fisher]) -> str:

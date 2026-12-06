@@ -1,7 +1,6 @@
 """Rules for the affine parameters of LayerNorm, RMSNorm, GroupNorm and BatchNorm."""
 
 import math
-import warnings
 from collections import OrderedDict
 from copy import deepcopy
 from dataclasses import dataclass
@@ -218,13 +217,9 @@ def test_front_door_in_train_mode_warns_then_raises_for_a_named_batchnorm():
     model = net(case).train()
     data = batch(case)
 
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
-
+    with pytest.warns(hk.HessiankitWarning, match=r"training mode.*model\.eval\(\)"):
         with pytest.raises(hk.UnsupportedLayerError, match=r"0: .*model\.eval\(\)"):
             hk.kfac(model, [data], hk.Categorical(), layers=["0", "3"])
-
-    assert any(issubclass(w.category, hk.HessiankitWarning) for w in caught)
 
 
 def test_front_door_in_train_mode_lists_the_batchnorm_as_uncovered_with_the_cause():
@@ -416,7 +411,11 @@ def test_float32_model_with_float64_sums():
     x, y = batch(case)
 
     want = hk.diagonal(model, [(x, y)], hk.Categorical(), fisher="exact")
-    got = hk.diagonal(deepcopy(model).float(), [(x.float(), y)], hk.Categorical(), fisher="exact")
+    small = deepcopy(model).float()
+    got = hk.diagonal(small, [(x.float(), y)], hk.Categorical(), fisher="exact")
+
+    # The rule recomputes x_hat in the input's dtype; the sums are cast after it.
+    assert hk.LayerNormRule().inputs(small[0], x.float()).dtype == torch.float32
 
     assert got.diagonal["0"].weight.dtype == DT
     torch.testing.assert_close(
