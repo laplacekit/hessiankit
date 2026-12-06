@@ -60,7 +60,7 @@ from hessiankit.reductions import (
     Requirements,
 )
 from hessiankit.results import LayerDiagonal, LayerEKFAC, LayerKron, Result
-from hessiankit.rules import DEFAULT_RULES, Conv2dRule, LayerRule, LinearRule
+from hessiankit.rules import DEFAULT_RULES, Conv1dRule, Conv2dRule, LayerRule, LinearRule
 
 __version__ = version("hessiankit")
 """The installed version of hessiankit."""
@@ -74,6 +74,7 @@ __all__ = [
     "CaptureError",
     "Categorical",
     "ConfigurationError",
+    "Conv1dRule",
     "Conv2dRule",
     "ConvGroups",
     "DEFAULT_RULES",

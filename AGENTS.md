@@ -77,7 +77,8 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   Both target the same matrix.
   `hk.compute` with factors grouped `"columns"` gives Curvlinops' exact KFAC,
   which differs when positions interact (attention).
-- **Uncovered:** layers without a rule (`nn.Embedding`, norms,
+- **Uncovered:** layers without a rule (anything but `nn.Linear`,
+  `nn.Conv1d`, `nn.Conv2d` and their subclasses: `nn.Embedding`, norms,
   `nn.MultiheadAttention`, GPT-2's `Conv1D`), frozen layers, tied weights,
   layers that run more than once and layers the output doesn't depend on (an
   auxiliary head). Trainable ones are reported, never dropped

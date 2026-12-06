@@ -4,14 +4,15 @@
 # jupyter: python3
 # ---
 #
-# **hessiankit** knows `nn.Linear` and `nn.Conv2d`.
-# Any other layer whose own parameters are a weight and an optional bias takes a rule, and we write one here for `nn.Conv1d`.
+# **hessiankit** knows `nn.Linear`, `nn.Conv1d` and `nn.Conv2d`.
+# Any other layer whose own parameters are a weight and an optional bias takes a rule, and we write one here for `nn.Conv3d`.
 #
 # A rule has three methods.
 # `check` refuses what the rule can't handle, `inputs` gives the layer's input as `[N, T, G, D_in]`, and `grads` gives the gradient at its output as `[N, T, D_out]`.
 # `T` counts the positions of an example, and `G` the groups of output channels.
 # The weight gradient of one position is then the outer product of the two, so the weight must flatten to `[D_out, D_in]` in the same order as the input.
-# For a convolution, `D_in` is a patch of the input: `C_in / G` channels times `k` taps, channel-major, which is how `weight.flatten(1)` lays out a `[C_out, C_in / G, k]` kernel.
+# For a convolution, `D_in` is a patch of the input: `C_in / G` channels times `kd * kh * kw` taps, channel-major, which is how `weight.flatten(1)` lays out a `[C_out, C_in / G, kd, kh, kw]` kernel.
+# `F.unfold` only cuts patches from images, so we slide a window along each of the three axes with `Tensor.unfold`.
 
 # %%
 from dataclasses import dataclass
@@ -24,31 +25,41 @@ import hessiankit as hk
 
 
 @dataclass(frozen=True)
-class Conv1dRule:
+class Conv3dRule:
     def check(self, module, x, name):
-        if not isinstance(module, nn.Conv1d) or x.ndim != 3:
+        if not isinstance(module, nn.Conv3d) or x.ndim != 5:
             raise hk.UnsupportedLayerError(
-                f"{name}: needs an nn.Conv1d on [N, C, L]"
+                f"{name}: needs an nn.Conv3d on [N, C, D, H, W]"
             )
 
-        if isinstance(module.padding, str) or module.padding_mode != "zeros":
-            raise hk.UnsupportedLayerError(f"{name}: only integer zero padding")
+        if (
+            isinstance(module.padding, str)
+            or module.padding_mode != "zeros"
+            or module.dilation != (1, 1, 1)
+        ):
+            raise hk.UnsupportedLayerError(
+                f"{name}: only integer zero padding and no dilation"
+            )
 
     def inputs(self, module, x):
-        # [N, C, L] as an image of height 1, so F.unfold cuts the patches.
-        patches = F.unfold(
-            x.unsqueeze(2),
-            (1, module.kernel_size[0]),
-            dilation=(1, module.dilation[0]),
-            padding=(0, module.padding[0]),
-            stride=(1, module.stride[0]),
-        )  # [N, C * k, L_out], channel-major
-        n, _, t = patches.shape
+        pd, ph, pw = module.padding
+        x = F.pad(x, (pw, pw, ph, ph, pd, pd))
 
-        return patches.reshape(n, module.groups, -1, t).permute(0, 3, 1, 2)
+        # A window along each spatial axis: [N, C, D', H', W', kd, kh, kw].
+        for axis, (k, s) in enumerate(
+            zip(module.kernel_size, module.stride, strict=True)
+        ):
+            x = x.unfold(2 + axis, k, s)
+
+        # The positions first, then each patch channel-major: [N, T, C, kd, kh, kw].
+        x = x.permute(0, 2, 3, 4, 1, 5, 6, 7).flatten(1, 3)
+
+        return x.reshape(*x.shape[:2], module.groups, -1)
 
     def grads(self, module, g):
-        return g.transpose(1, 2)  # [N, C_out, L_out] -> [N, L_out, C_out]
+        return g.flatten(2).transpose(
+            1, 2
+        )  # [N, C_out, D', H', W'] -> [N, T, C_out]
 
 
 # %% [markdown]
@@ -60,17 +71,17 @@ class Conv1dRule:
 torch.manual_seed(0)
 model = (
     nn.Sequential(
-        nn.Conv1d(2, 4, 3, padding=1, stride=2, groups=2),
+        nn.Conv3d(2, 4, 3, padding=1, stride=2, groups=2),
         nn.Tanh(),
         nn.Flatten(),
-        nn.Linear(4 * 5, 3),
+        nn.Linear(4 * 3 * 3 * 3, 3),
     )
     .double()
     .eval()
 )
-x = torch.randn(16, 2, 10, dtype=torch.float64)  # [N, C, L]
+x = torch.randn(16, 2, 5, 5, 5, dtype=torch.float64)  # [N, C, D, H, W]
 
-rules = {**hk.DEFAULT_RULES, nn.Conv1d: Conv1dRule()}
+rules = {**hk.DEFAULT_RULES, nn.Conv3d: Conv3dRule()}
 
 
 def factors(f):
@@ -124,9 +135,9 @@ print(torch.allclose(result.diagonal["0"].bias, dense["0.bias"]))
 
 
 # %%
-class Flipped(Conv1dRule):
+class Flipped(Conv3dRule):
     def grads(self, module, g):
-        return g.transpose(1, 2).flip(1)  # the positions reversed
+        return g.flatten(2).transpose(1, 2).flip(1)  # the positions reversed
 
 
 try:
@@ -137,7 +148,7 @@ try:
         factors,
         layers=["0"],
         diagonal=True,
-        rules={**hk.DEFAULT_RULES, nn.Conv1d: Flipped()},
+        rules={**hk.DEFAULT_RULES, nn.Conv3d: Flipped()},
     )
 except hk.FunctionalReuseError as error:
     print(error)

@@ -233,6 +233,7 @@ quartodoc:
       contents:
         - LayerRule
         - LinearRule
+        - Conv1dRule
         - Conv2dRule
         - DEFAULT_RULES
     - title: Errors and warnings

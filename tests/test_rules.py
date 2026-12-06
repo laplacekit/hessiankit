@@ -5,6 +5,7 @@ import torch
 from torch import nn
 
 import hessiankit as hk
+from hessiankit.testing import dense_ggn
 
 DT = torch.float64
 
@@ -132,11 +133,13 @@ def test_refusals():
 def test_rules_satisfy_the_protocol():
     assert isinstance(hk.LinearRule(), hk.LayerRule)
     assert isinstance(hk.Conv2dRule(), hk.LayerRule)
+    assert isinstance(hk.Conv1dRule(), hk.LayerRule)
 
 
 def test_default_rules_is_read_only():
-    assert set(hk.DEFAULT_RULES) == {nn.Linear, nn.Conv2d}
+    assert set(hk.DEFAULT_RULES) == {nn.Linear, nn.Conv1d, nn.Conv2d}
     assert isinstance(hk.DEFAULT_RULES[nn.Linear], hk.LinearRule)
+    assert isinstance(hk.DEFAULT_RULES[nn.Conv1d], hk.Conv1dRule)
     assert isinstance(hk.DEFAULT_RULES[nn.Conv2d], hk.Conv2dRule)
 
     with pytest.raises(TypeError):
@@ -327,3 +330,209 @@ def test_an_exact_rule_gets_no_parent_hint():
         hk.diagonal(model, [(x, y)], hk.Categorical(), rules=rules)
 
     assert "parent" not in str(info.value)
+
+
+# Conv1d -------------------------------------------------------------------------------------
+
+CONV1D_CASES = [
+    dict(),
+    dict(padding=1),
+    # Even kernel with "same": torch pads one less on the left than on the right.
+    dict(padding="same", kernel_size=4, dilation=2),
+    dict(padding=2, padding_mode="reflect"),
+    dict(padding=1, padding_mode="replicate"),
+    dict(padding=2, padding_mode="circular", dilation=2),
+    dict(groups=4),  # depthwise
+    dict(padding="same", padding_mode="reflect", groups=2),
+    # Stride 2 on length 10 with kernel 3: the last input sample is never used.
+    dict(stride=2),
+]
+
+
+def conv1d_kw(case: dict) -> dict:
+    return dict(kernel_size=3) | case
+
+
+@pytest.mark.filterwarnings("ignore:Using padding='same' with even kernel")
+@pytest.mark.parametrize("case", CONV1D_CASES)
+def test_conv1d_rebuilds_weight_gradient(case):
+    torch.manual_seed(0)
+    module = nn.Conv1d(4, 8, **conv1d_kw(case)).to(DT)
+    x = torch.randn(3, 4, 10, dtype=DT)
+    g = torch.randn_like(module(x))
+
+    rule = hk.Conv1dRule()
+    rule.check(module, x, "conv")
+    inputs = rule.inputs(module, x)
+    grads = rule.grads(module, g)
+
+    groups = module.groups
+    t = g.shape[2]
+    d_in = (4 // groups) * module.kernel_size[0]
+
+    assert inputs.shape == (3, t, groups, d_in)
+    assert grads.shape == (3, t, 8)
+
+    expected = autograd_weight_grad(module, x, g)
+    torch.testing.assert_close(
+        rebuilt_weight_grad(rule, module, x, g), expected, atol=1e-12, rtol=0
+    )
+
+
+def test_conv1d_refusals():
+    conv = nn.Conv1d(2, 3, 3)
+
+    with pytest.raises(hk.UnsupportedLayerError, match="features.0"):
+        hk.Conv1dRule().check(conv, torch.randn(2, 5), "features.0")  # unbatched [C, L]
+
+    with pytest.raises(hk.UnsupportedLayerError, match="features.0"):
+        hk.Conv1dRule().check(conv, torch.randn(2, 2, 5, 5), "features.0")
+
+    with pytest.raises(hk.UnsupportedLayerError, match="features.1"):
+        hk.Conv1dRule().check(nn.Conv2d(2, 3, 3), torch.randn(2, 2, 5), "features.1")
+
+    with pytest.raises(hk.UnsupportedLayerError, match="features.2"):
+        hk.Conv2dRule().check(conv, torch.randn(2, 2, 5, 5), "features.2")
+
+
+def conv1d_net(case: dict) -> nn.Module:
+    """Conv1d(4, 8) on `[N, 4, 10]`, tanh, then a linear head to 3 classes."""
+
+    torch.manual_seed(0)
+    conv = nn.Conv1d(4, 8, **conv1d_kw(case))
+    l_out = conv(torch.randn(1, 4, 10)).shape[-1]
+
+    return nn.Sequential(conv, nn.Tanh(), nn.Flatten(), nn.Linear(8 * l_out, 3)).to(DT).eval()
+
+
+def conv1d_batch():
+    torch.manual_seed(1)
+
+    return torch.randn(5, 4, 10, dtype=DT), torch.randint(0, 3, (5,))
+
+
+@pytest.mark.filterwarnings("ignore:Using padding='same' with even kernel")
+@pytest.mark.parametrize("case", CONV1D_CASES)
+def test_conv1d_diagonal_equals_dense_ggn(case):
+    model = conv1d_net(case)
+    x, y = conv1d_batch()
+
+    got = hk.diagonal(model, [(x, y)], hk.Categorical(), fisher="exact").diagonal["0"]
+    dense = dense_ggn(
+        model,
+        None,
+        x,
+        lambda f: hk.Categorical().factors(f, y, fisher="exact"),
+        layers=["0"],
+    )["0"]
+
+    torch.testing.assert_close(got.flat(), dense.diagonal(), rtol=1e-10, atol=1e-14)
+
+
+def dense_kfac(model: nn.Module, x: torch.Tensor, y: torch.Tensor, form: str):
+    """KFAC of layer "0" by hand, one `A` and `G` per group, without the layer rule.
+
+    The patches are rows of the Jacobian of the conv output in its weight (output channel
+    `o` at position `t` has the patch of `o`'s group as its derivative in row `o`); the
+    output gradients come from autograd through the rest of the model.
+    """
+
+    conv, rest = model[0], model[1:]
+    out_ch, groups = conv.out_channels, conv.groups
+    per = out_ch // groups
+
+    jac = torch.func.jacrev(lambda w: torch.func.functional_call(conv, {"weight": w}, (x,)))(
+        conv.weight.detach()
+    )  # [N, O, T, O, C / G, k]
+    n, _, t = jac.shape[:3]
+
+    a, g = [], []
+
+    for gi in range(groups):
+        o = gi * per
+        p = jac[:, o, :, o].flatten(2)  # [N, T, C / G * k]
+        p = torch.cat([p, torch.ones(n, t, 1, dtype=DT)], -1)
+
+        if form == "expand":
+            a.append(torch.einsum("nti,ntj->ij", p, p) / t)
+        else:
+            a.append(torch.einsum("ni,nj->ij", p.mean(1), p.mean(1)))
+
+    out = conv(x).detach().requires_grad_()
+    f = rest(out)
+    vectors = hk.Categorical().factors(f.detach(), y, fisher="exact").vectors  # [E, N, K]
+    ds = [torch.autograd.grad(f, out, v, retain_graph=True)[0] for v in vectors]  # [N, O, T]
+
+    for gi in range(groups):
+        block = [d[:, gi * per : (gi + 1) * per] for d in ds]
+
+        if form == "expand":
+            g.append(sum(torch.einsum("not,npt->op", d, d) for d in block))
+        else:
+            g.append(sum(torch.einsum("no,np->op", d.sum(2), d.sum(2)) for d in block))
+
+    if groups == 1:
+        return a[0], g[0]
+
+    return torch.stack(a), torch.stack(g)
+
+
+@pytest.mark.filterwarnings("ignore:Using padding='same' with even kernel")
+@pytest.mark.parametrize("form", ["expand", "reduce"])
+@pytest.mark.parametrize("case", CONV1D_CASES)
+def test_conv1d_kfac_equals_kfac_by_hand(case, form):
+    model = conv1d_net(case)
+    x, y = conv1d_batch()
+
+    got = hk.kfac(model, [(x, y)], hk.Categorical(), fisher="exact", form=form).kron["0"]
+    a, g = dense_kfac(model, x, y, form)
+
+    torch.testing.assert_close(got.a, a, rtol=1e-10, atol=1e-14)
+    torch.testing.assert_close(got.g, g, rtol=1e-10, atol=1e-14)
+    assert got.total_weight.item() == x.shape[0]
+
+
+@pytest.mark.parametrize("groups", [1, 4])
+def test_conv1d_kfac_is_the_dense_block_with_one_example_and_position(groups):
+    # One example, one output position: KFAC's G ⊗ A is the exact GGN block, per group.
+    torch.manual_seed(0)
+    model = nn.Sequential(nn.Conv1d(4, 4, 3, groups=groups), nn.Flatten(), nn.Linear(4, 3))
+    model = model.to(DT).eval()
+    x = torch.randn(1, 4, 3, dtype=DT)
+    y = torch.tensor([2])
+
+    k = hk.kfac(model, [(x, y)], hk.Categorical(), fisher="exact", layers=["0"]).kron["0"]
+    dense = dense_ggn(
+        model,
+        None,
+        x,
+        lambda f: hk.Categorical().factors(f, y, fisher="exact"),
+        layers=["0"],
+    )["0"]
+
+    # dense_ggn orders the weight row-major, then the bias; KFAC's rows are per output
+    # channel, its weights then its bias.
+    d_in = 4 // groups * 3
+    order = torch.cat(
+        [
+            torch.cat([torch.arange(o * d_in, (o + 1) * d_in), torch.tensor([4 * d_in + o])])
+            for o in range(4)
+        ]
+    )
+    dense = dense[order][:, order]
+
+    if groups == 1:
+        torch.testing.assert_close(torch.kron(k.g, k.a), dense, rtol=1e-10, atol=1e-14)
+    else:
+        size = d_in + 1
+        for gi in range(groups):
+            block = dense[gi * size : (gi + 1) * size, gi * size : (gi + 1) * size]
+            torch.testing.assert_close(torch.kron(k.g[gi], k.a[gi]), block, rtol=1e-10, atol=1e-14)
+
+
+def test_conv1d_is_covered_by_default():
+    model = conv1d_net(dict(padding=1))
+    p = hk.plan(model, conv1d_batch(), hk.Categorical())
+
+    assert list(p.layers) == ["0", "3"]
+    assert dict(p.uncovered) == {}
