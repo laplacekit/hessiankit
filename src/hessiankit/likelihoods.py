@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from typing import Protocol, get_args, runtime_checkable
 
 import torch
-from torch import Tensor
+from torch import Tensor, nn
 
 from hessiankit.errors import ConfigurationError, FactorError
 from hessiankit.factors import (
@@ -386,6 +386,68 @@ class Gaussian:
         return _ALL
 
 
+def _last_axes(f: Tensor, event_dims: int) -> tuple[int, ...]:
+    """The last `event_dims` axes of `f`, after checking they leave the batch axis out."""
+
+    if not 1 <= event_dims < f.ndim:
+        raise FactorError(
+            f"event_dims must be from 1 to {f.ndim - 1} for f of shape {tuple(f.shape)}; "
+            f"got {event_dims}"
+        )
+
+    return tuple(range(f.ndim - event_dims, f.ndim))
+
+
+def _check_grouping(grouping: str) -> None:
+    """Raise on an unknown `grouping`."""
+
+    if grouping not in get_args(Grouping):
+        raise ConfigurationError(f"grouping must be one of {get_args(Grouping)}; got {grouping!r}")
+
+
+def _hessian_factors(h: Tensor, f: Tensor, start: int, grouping: Grouping) -> OutputFactors:
+    """Signed factors of the per-position Hessians `h`, `[N, *positions, K, K]`.
+
+    Args:
+        h: The Hessian at each position, of the event `f.shape[start:]` flattened to `K`.
+        f: The model output; its axes from `start` on form one event.
+        start: The first event axis of `f`.
+        grouping: How the factors of several positions are grouped.
+    """
+
+    n, event = f.shape[0], f.shape[start:]
+    pos = f.shape[1:start]
+    k, p = math.prod(event), math.prod(pos)
+
+    if p == 1:
+        return from_dense(h.reshape(n, k, k), tuple(f.shape[1:]))
+
+    # One eigendecomposition per position: vectors [K, N P, K], signs [K, N P].
+    dense = from_dense(h.reshape(n * p, k, k), (k,))
+    s = dense.vectors.reshape(k, n, *pos, k).movedim(0, -1)  # [N, *pos, entry, column]
+    signs = torch.ones(k, n * p, dtype=s.dtype, device=s.device)
+
+    if dense.signs is not None:
+        signs = dense.signs
+
+    signs = signs.reshape(k, n, *pos).movedim(0, -1)  # [N, *pos, column]
+
+    if grouping == "full":
+        v = _from_sqrt(s, "full")  # [P K, N, *pos, K], position-major
+        e = signs.reshape(n, p * k).T.contiguous()
+    elif bool((signs < 0).any()):
+        plus = s * (signs > 0).unsqueeze(-2)
+        minus = s * (signs < 0).unsqueeze(-2)
+        v = _from_sqrt(torch.cat([plus, minus], -1), "columns")
+        ones = torch.ones(k, n, dtype=s.dtype, device=s.device)
+        e = torch.cat([ones, -ones])
+    else:
+        v = _from_sqrt(s, "columns")
+        e = None
+
+    return OutputFactors(v.reshape(v.shape[0], n, *pos, *event), e)
+
+
 @dataclass(frozen=True)
 class FromHessian:
     """Any likelihood, given its Hessian in the output.
@@ -417,13 +479,7 @@ class FromHessian:
     def event_axes(self, f: Tensor, /) -> tuple[int, ...]:
         """The last `event_dims` axes of `f`."""
 
-        if not 1 <= self.event_dims < f.ndim:
-            raise FactorError(
-                f"event_dims must be from 1 to {f.ndim - 1} for f of shape {tuple(f.shape)}; "
-                f"got {self.event_dims}"
-            )
-
-        return tuple(range(f.ndim - self.event_dims, f.ndim))
+        return _last_axes(f, self.event_dims)
 
     def output_mask(self, f: Tensor, targets: Tensor | None, /) -> Tensor | None:
         """Always `None`: nothing is void."""
@@ -458,10 +514,7 @@ class FromHessian:
             FactorError: `fisher` is not `"exact"`, or the Hessian has the wrong shape.
         """
 
-        if grouping not in get_args(Grouping):
-            raise ConfigurationError(
-                f"grouping must be one of {get_args(Grouping)}; got {grouping!r}"
-            )
+        _check_grouping(grouping)
 
         if fisher != "exact":
             raise FactorError(
@@ -470,12 +523,10 @@ class FromHessian:
             )
 
         axes = self.event_axes(f)
-        n, event = f.shape[0], f.shape[axes[0] :]
-        pos = f.shape[1 : axes[0]]
-        k, p = math.prod(event), math.prod(pos)
+        k = math.prod(f.shape[axes[0] :])
+        want = (*f.shape[: axes[0]], k, k)
 
         h = self.hessian(f, targets)
-        want = (n, *pos, k, k)
 
         if tuple(h.shape) != want:
             raise FactorError(
@@ -484,35 +535,171 @@ class FromHessian:
                 f"got shape {tuple(h.shape)}"
             )
 
-        if p == 1:
-            return from_dense(h.reshape(n, k, k), tuple(f.shape[1:]))
-
-        # One eigendecomposition per position: vectors [K, N P, K], signs [K, N P].
-        dense = from_dense(h.reshape(n * p, k, k), (k,))
-        s = dense.vectors.reshape(k, n, *pos, k).movedim(0, -1)  # [N, *pos, entry, column]
-        signs = torch.ones(k, n * p, dtype=s.dtype, device=s.device)
-
-        if dense.signs is not None:
-            signs = dense.signs
-
-        signs = signs.reshape(k, n, *pos).movedim(0, -1)  # [N, *pos, column]
-
-        if grouping == "full":
-            v = _from_sqrt(s, "full")  # [P K, N, *pos, K], position-major
-            e = signs.reshape(n, p * k).T.contiguous()
-        elif bool((signs < 0).any()):
-            plus = s * (signs > 0).unsqueeze(-2)
-            minus = s * (signs < 0).unsqueeze(-2)
-            v = _from_sqrt(torch.cat([plus, minus], -1), "columns")
-            ones = torch.ones(k, n, dtype=s.dtype, device=s.device)
-            e = torch.cat([ones, -ones])
-        else:
-            v = _from_sqrt(s, "columns")
-            e = None
-
-        return OutputFactors(v.reshape(v.shape[0], n, *pos, *event), e)
+        return _hessian_factors(h, f, axes[0], grouping)
 
     def fishers(self) -> frozenset[Fisher]:
         """Only `"exact"`."""
 
         return frozenset({"exact"})
+
+
+@dataclass(frozen=True)
+class FromLoss:
+    """Any loss of one example, its Hessian in the output from `torch.func`.
+
+    `loss(f_i, y_i)` returns the loss of one example, or of one position when `f` has
+    position axes between the batch and the event. `f_i` is the last `event_dims` axes of
+    `f`; `y_i` is the targets at the same batch and position indices, with the targets'
+    remaining axes as they are (`[N, T]` class indices for `[N, T, C]` logits). The loss
+    returns a scalar, and **hessiankit** sums over the examples and positions. A torch loss
+    module works with `reduction="sum"`.
+
+    The Hessian in `f_i` is `torch.func.vmap` of `torch.func.hessian(loss)` over the batch
+    and position axes, and the factors are `FromHessian`'s: signed when the loss is not
+    convex in `f`. The loss must run under `vmap`: no `.item()`, and no Python `if` on a
+    tensor's value (`torch.where` works). Nothing is void: a void label that the loss
+    ignores gives a zero Hessian, but still counts in KFAC's `A`. Use `hk.Categorical`'s
+    `ignore_index` or `position_mask` to drop such positions.
+
+    Attributes:
+        loss: The loss of one example (position), a function of `f_i` and `y_i`, or a
+            torch loss module with `reduction="sum"`.
+        event_dims: How many trailing axes of `f` form one event.
+
+    Raises:
+        ConfigurationError: `loss` is a module whose `reduction` is not `"sum"`.
+
+    Examples:
+        >>> import torch, hessiankit as hk
+        >>> lik = hk.FromLoss(torch.nn.HuberLoss(reduction="sum"))  # delta = 1
+        >>> f = torch.zeros(4, 3)
+        >>> y = torch.tensor([0.5, -0.2, 3.0]).expand(4, 3)  # the last beyond delta
+        >>> lik.factors(f, y, fisher="exact").dense()[0].diagonal()
+        tensor([1., 1., 0.])
+    """
+
+    loss: Callable[[Tensor, Tensor], Tensor]
+    event_dims: int = 1
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.loss, nn.Module):
+            return
+
+        # torch's loss modules keep the reduction in the public attribute `reduction`.
+        reduction = getattr(self.loss, "reduction", "sum")
+
+        if reduction != "sum":
+            name = type(self.loss).__name__
+            why = {
+                "mean": ", which divides each example's Hessian by the size of its event",
+                "none": ", which returns no scalar",
+            }.get(reduction, "")
+
+            raise ConfigurationError(
+                f"FromLoss takes the loss of one example and sums it, so the loss must sum: "
+                f'pass {name}(reduction="sum"); got reduction={reduction!r}{why}'
+            )
+
+    def event_axes(self, f: Tensor, /) -> tuple[int, ...]:
+        """The last `event_dims` axes of `f`."""
+
+        return _last_axes(f, self.event_dims)
+
+    def output_mask(self, f: Tensor, targets: Tensor | None, /) -> Tensor | None:
+        """Always `None`: nothing is void."""
+
+        return None
+
+    def factors(
+        self,
+        f: Tensor,
+        targets: Tensor | None,
+        /,
+        *,
+        fisher: Fisher,
+        mc_samples: int = 1,
+        generator: torch.Generator | None = None,
+        grouping: Grouping = "full",
+    ) -> OutputFactors:
+        """Factors of the loss's Hessian (`"exact"`) or of its gradient (`"empirical"`).
+
+        Args:
+            f: The model output `[N, ...]`.
+            targets: `[N, *positions, ...]`, the batch and position axes of `f` first.
+            fisher: `"exact"` or `"empirical"`. The empirical factor is the negative
+                gradient of the loss in `f`, one factor per example, as for the other
+                likelihoods.
+            mc_samples: Unused.
+            generator: Unused.
+            grouping: How the exact factors of several positions are grouped, as for
+                `FromHessian`.
+
+        Raises:
+            ConfigurationError: Unknown `fisher` or `grouping`.
+            FactorError: `fisher="mc"`, no targets, targets without the batch and position
+                axes of `f`, a loss that does not return a scalar, or a loss that fails
+                under `torch.func.vmap`.
+        """
+
+        _check_grouping(grouping)
+
+        if fisher not in get_args(Fisher):
+            raise ConfigurationError(f"fisher must be one of {get_args(Fisher)}; got {fisher!r}")
+
+        if fisher == "mc":
+            raise FactorError(
+                'FromLoss has no sampler for fisher="mc": a loss gives no distribution to draw '
+                'targets from. Pass fisher="exact" or "empirical"'
+            )
+
+        if targets is None:
+            raise FactorError(
+                "FromLoss needs targets: loss(f_i, y_i) takes each example's target. Pass "
+                "batches of (inputs, targets)"
+            )
+
+        start = self.event_axes(f)[0]
+        lead, event = tuple(f.shape[:start]), tuple(f.shape[start:])
+
+        if tuple(targets.shape[:start]) != lead:
+            raise FactorError(
+                f"targets must start with the batch and position axes of f, {lead}, for f of "
+                f"shape {tuple(f.shape)} and event_dims={self.event_dims}; got shape "
+                f"{tuple(targets.shape)}"
+            )
+
+        # One row per example and position.
+        rows = math.prod(lead)
+        f_rows = f.reshape(rows, *event)
+        y_rows = targets.reshape(rows, *targets.shape[start:])
+        exact = fisher == "exact"
+        inner = torch.func.hessian(self.loss) if exact else torch.func.grad(self.loss)
+
+        try:
+            out = torch.func.vmap(inner)(f_rows, y_rows)
+        except Exception as error:
+            raise FactorError(
+                f"FromLoss runs loss(f_i, y_i) under torch.func.vmap, with "
+                f"torch.func.{'hessian' if exact else 'grad'}, and it failed with "
+                f"{type(error).__name__}: {error}. The loss must run on one example's tensors "
+                f"under vmap: no .item(), and no Python if on a tensor's value (torch.where "
+                f"works)"
+            ) from error
+
+        if not exact:
+            return OutputFactors(-out.reshape(f.shape).unsqueeze(0))
+
+        if tuple(out.shape) != (rows, *event, *event):
+            raise FactorError(
+                f"loss(f_i, y_i) must return a scalar; its Hessian in f_i of shape {event} "
+                f"has shape {tuple(out.shape[1:])}, not {event + event}"
+            )
+
+        k = math.prod(event)
+
+        return _hessian_factors(out.reshape(*lead, k, k), f, start, grouping)
+
+    def fishers(self) -> frozenset[Fisher]:
+        """`"exact"` and `"empirical"`."""
+
+        return frozenset({"exact", "empirical"})

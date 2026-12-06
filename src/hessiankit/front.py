@@ -99,7 +99,8 @@ def _check_likelihood(likelihood: Any) -> None:
     if not isinstance(likelihood, Likelihood):
         raise ArgumentTypeError(
             f"likelihood must be a Likelihood, such as hk.Categorical(), hk.Bernoulli(), "
-            f"hk.Gaussian() or hk.FromHessian(...); got {type(likelihood).__name__}"
+            f"hk.Gaussian(), hk.FromHessian(...) or hk.FromLoss(...); "
+            f"got {type(likelihood).__name__}"
         )
 
 
@@ -394,9 +395,9 @@ def kfac(
         model: The model.
         batches: An iterable of `(inputs, targets)` or `(inputs, targets, weights)`, a
             `DataLoader` say. `targets` may be `None` unless `fisher="empirical"` or the
-            likelihood needs them for void labels.
-        likelihood: `hk.Categorical`, `hk.Bernoulli`, `hk.Gaussian`, `hk.FromHessian`, or
-            any `Likelihood`.
+            likelihood needs them (void labels, `hk.FromLoss`).
+        likelihood: `hk.Categorical`, `hk.Bernoulli`, `hk.Gaussian`, `hk.FromHessian`,
+            `hk.FromLoss`, or any `Likelihood`.
         layers: Module paths to compute for. `None` picks every module whose type has a
             rule, whose own parameters all require grad, which ran once on the first batch,
             which the output depends on, and which shares no parameter. Given, the list goes

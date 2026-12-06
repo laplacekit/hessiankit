@@ -152,3 +152,36 @@ print(bool((emp.vectors[:, 0, :, :2] == 0).all()))
 # The factors are zero on the void rows.
 # The label 255 never reaches the helper, so `fisher="empirical"` doesn't raise on a label out of range.
 # For a likelihood of your own, `hk.FromHessian` takes a function that returns its Hessian, as we passed to `hk.from_dense` above, and gives the exact factors.
+#
+# ## Any loss
+#
+# `hk.FromLoss` takes the loss of one example and gets its Hessian from `torch.func`.
+# A torch loss module works, with `reduction="sum"`:
+
+# %%
+huber = hk.FromLoss(torch.nn.HuberLoss(reduction="sum"))  # delta = 1
+
+pred = torch.zeros(4, 3, dtype=torch.float64)
+obs = torch.tensor([[0.5, -0.2, 3.0]], dtype=torch.float64).expand(4, 3)
+
+print(huber.factors(pred, obs, fisher="exact").dense()[0])
+
+# %% [markdown]
+# Huber's Hessian is 1 where the residual is within `delta` and 0 beyond it.
+# The third output is an outlier, so it adds nothing to the GGN.
+#
+# The Student-t above is not convex, and `hk.FromLoss(student_t)` gives the same signed factors as `hk.from_dense`.
+# `hk.diagonal` takes them, but `hk.kfac` refuses them.
+# For KFAC we use the Fisher instead, which is positive semidefinite.
+# For the Student-t it is $(\nu + 1) / ((\nu + 3) \sigma^2)$ on the diagonal, here with $\sigma = 1$, and `hk.FromHessian` takes it:
+
+# %%
+print(hk.FromLoss(student_t).factors(mean, target, fisher="exact").signs)
+
+
+def student_t_fisher(f, y):
+    return torch.diag_embed(torch.full_like(f, (nu + 1) / (nu + 3)))
+
+
+fisher_t = hk.FromHessian(student_t_fisher)
+print(fisher_t.factors(mean, target, fisher="exact").signs)

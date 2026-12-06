@@ -60,7 +60,7 @@ Call `model.eval()` first: in training mode, batch norm couples the examples and
 ## What is supported
 
 - **Approximations:** the exact GGN diagonal, KFAC (expand and reduce) and EKFAC, from the exact, Monte Carlo or empirical Fisher. See the [Quickstart](https://hessiankit.laplacekit.org/quickstart/basics.html).
-- **Likelihoods:** `hk.Categorical`, `hk.Bernoulli`, `hk.Gaussian`, and `hk.FromHessian` for any other loss.
+- **Likelihoods:** `hk.Categorical`, `hk.Bernoulli` and `hk.Gaussian`. For any other loss, `hk.FromLoss` takes the loss of one example (a torch loss with `reduction="sum"` works), and `hk.FromHessian` takes its Hessian.
 - **Layers:** `nn.Linear`, `nn.Conv1d` and `nn.Conv2d` (any stride, dilation, groups and padding), and the weight and bias of `nn.LayerNorm`, `nn.RMSNorm`, `nn.GroupNorm` and `nn.BatchNorm1d`, `2d` and `3d` (in eval mode). Activations, pooling and attention between them need nothing.
 - **Models:** classifiers, Hugging Face models with LoRA, LLMs, segmentation, diffusion and reward models. See the [Use cases](https://hessiankit.laplacekit.org/use_cases/classifier.html).
 - **Masks and per-example weights**, for padding and void labels.

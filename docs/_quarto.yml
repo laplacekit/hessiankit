@@ -221,13 +221,14 @@ quartodoc:
         - kind: page
           path: likelihoods
           summary:
-            name: Categorical, Bernoulli, Gaussian, FromHessian
+            name: Categorical, Bernoulli, Gaussian, FromHessian, FromLoss
             desc: The built-in likelihoods.
           contents:
             - Categorical
             - Bernoulli
             - Gaussian
             - FromHessian
+            - FromLoss
     - title: Layer rules
       desc: A layer's input and output gradient in the canonical form the reductions use.
       contents:

@@ -8,11 +8,12 @@ sums together with the total weight of the examples that counted. Masks and per-
 weights are supported. The model runs once through forward hooks; the gradients come from
 plain autograd.
 
-The front door is `kfac`, `ekfac` and `diagonal`: the model, an iterable of batches and a likelihood
-(`Categorical`, `Bernoulli`, `Gaussian`, `FromHessian`), with the layers, the Fisher and the
-KFAC form picked from the likelihood and the output's shape. `plan` states those choices
-without computing. Underneath is `compute`, one batch with every choice made by hand; its
-output factors come from `categorical`, `bernoulli`, `gaussian` or `from_dense`.
+The front door is `kfac`, `ekfac` and `diagonal`: the model, an iterable of batches and a
+likelihood (`Categorical`, `Bernoulli`, `Gaussian`, `FromHessian`, `FromLoss`), with the
+layers, the Fisher and the KFAC form picked from the likelihood and the output's shape.
+`plan` states those choices without computing. Underneath is `compute`, one batch with
+every choice made by hand; its output factors come from `categorical`, `bernoulli`,
+`gaussian` or `from_dense`.
 
 Three seams take new code, each a protocol passed as an argument: a `LayerRule` for a layer
 type without a built-in rule, a `Likelihood` for another loss, and a `Reduction` for
@@ -46,7 +47,14 @@ from hessiankit.factors import (
     gaussian,
 )
 from hessiankit.front import Batch, diagonal, ekfac, estimate, kfac, plan
-from hessiankit.likelihoods import Bernoulli, Categorical, FromHessian, Gaussian, Likelihood
+from hessiankit.likelihoods import (
+    Bernoulli,
+    Categorical,
+    FromHessian,
+    FromLoss,
+    Gaussian,
+    Likelihood,
+)
 from hessiankit.reductions import (
     EKFAC,
     KFAC,
@@ -95,6 +103,7 @@ __all__ = [
     "FactorError",
     "Fisher",
     "FromHessian",
+    "FromLoss",
     "FunctionalReuseError",
     "Gaussian",
     "GroupNormRule",

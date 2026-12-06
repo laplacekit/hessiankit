@@ -138,7 +138,7 @@ REFERENCE_PAGES = {
     "front_door": "`kfac`, `ekfac`, `diagonal`, `estimate` and `plan`: one"
     " call over the batches, with defaults.",
     "likelihoods": "The built-in likelihoods: `Categorical`, `Bernoulli`,"
-    " `Gaussian`, `FromHessian`.",
+    " `Gaussian`, `FromHessian`, `FromLoss`.",
 }
 
 

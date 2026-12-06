@@ -23,7 +23,7 @@ One call per approximation, over an iterable of `(inputs, targets)` batches:
 import hessiankit as hk
 
 model.eval()  # batch statistics and dropout would make the result wrong
-likelihood = hk.Categorical()  # or Bernoulli, Gaussian, FromHessian
+likelihood = hk.Categorical()  # or Bernoulli, Gaussian, FromLoss, FromHessian
 print(hk.plan(model, next(iter(batches)), likelihood))  # first: what it will do
 result = hk.kfac(model, batches, likelihood)  # or hk.diagonal(...), hk.ekfac(...)
 kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
@@ -43,7 +43,11 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
 - **Pick the likelihood from the loss.** Cross-entropy: `hk.Categorical`, with
   `class_dim=1` for `[N, C, H, W]` logits and `ignore_index` for void labels
   (`-100` tokens, `255` pixels). Binary: `hk.Bernoulli`. Squared error:
-  `hk.Gaussian(sigma, event_dim)`. Anything else: `hk.FromHessian`.
+  `hk.Gaussian(sigma, event_dim)`. Anything else: `hk.FromLoss`, or
+  `hk.FromHessian`. `hk.FromLoss(loss)` takes the loss of one example (a
+  torch loss module with `reduction="sum"`), gets the Hessian from
+  `torch.func` and gives `fisher="exact"` and `"empirical"`; a loss that isn't
+  convex gives signed factors, which KFAC refuses.
 - **Hugging Face models** take `forward=lambda m, x: m(**x).logits` (the
   call must return one tensor, batch first), and padded batches take
   `position_mask=lambda x: x["attention_mask"]`, which deletes the padded
@@ -123,7 +127,8 @@ There is no registry and no entry point.
 - **`Likelihood`**: a loss. `event_axes`, `output_mask` (void labels),
   `factors` (output factors, honouring `fisher`, `mc_samples`, `generator`,
   `grouping`) and `fishers`. `hk.FromHessian` covers any loss with a dense
-  per-example output Hessian. Test its factors' `dense()` against
+  per-example output Hessian, `hk.FromLoss` any loss `torch.func` can
+  differentiate. Test its factors' `dense()` against
   `torch.func.hessian` of the loss.
 - **`Reduction`** (`compute(reductions={name: r})`, `hk.estimate(model,
   batches, likelihood, {name: r})`): an approximation. `requires`
