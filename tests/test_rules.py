@@ -337,7 +337,12 @@ def test_an_exact_rule_gets_no_parent_hint():
 CONV1D_CASES = [
     dict(),
     dict(padding=1),
+    dict(padding=(2,)),
+    dict(padding="valid", stride=3),
     # Even kernel with "same": torch pads one less on the left than on the right.
+    dict(padding="same", kernel_size=4),
+    dict(padding="same", kernel_size=4, padding_mode="reflect"),
+    # Kernel 4 with dilation 2: "same" pads 3 on each side.
     dict(padding="same", kernel_size=4, dilation=2),
     dict(padding=2, padding_mode="reflect"),
     dict(padding=1, padding_mode="replicate"),

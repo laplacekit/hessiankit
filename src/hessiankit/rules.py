@@ -203,7 +203,10 @@ def _patches(
     stride: tuple[int, ...],
     groups: int,
 ) -> Tensor:
-    """The patches of a padded `[N, C, H, W]` as `[N, H_out * W_out, G, C / G * kh * kw]`."""
+    """The patches of a padded `[N, C, H, W]` as `[N, H_out * W_out, G, C / G * kh * kw]`.
+
+    Conv1d passes its `[N, C, L]` as an image of height 1, with a `1 x k` kernel.
+    """
 
     # [N, C * kh * kw, T], channel-major, so the channels of group g are contiguous.
     patches = F.unfold(padded, kernel, dilation=dilation, stride=stride)
