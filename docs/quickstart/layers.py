@@ -62,7 +62,7 @@ model = nn.Sequential(
     nn.Tanh(),
     nn.Flatten(),
     nn.Linear(4 * 5, 3),
-).double()
+).double().eval()
 x = torch.randn(16, 2, 10, dtype=torch.float64)  # [N, C, L]
 
 rules = {**hk.DEFAULT_RULES, nn.Conv1d: Conv1dRule()}

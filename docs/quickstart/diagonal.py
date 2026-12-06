@@ -19,7 +19,7 @@ from torch import nn
 import hessiankit as hk
 
 torch.manual_seed(0)
-model = nn.Sequential(nn.Linear(8, 16), nn.Tanh(), nn.Linear(16, 5)).double()
+model = nn.Sequential(nn.Linear(8, 16), nn.Tanh(), nn.Linear(16, 5)).double().eval()
 x = torch.randn(64, 12, 8, dtype=torch.float64)  # [N, T, D]
 
 
@@ -71,7 +71,7 @@ print(torch.allclose(small.diagonal["0"].weight, result.diagonal["0"].weight))
 
 # %%
 nu = 3.0
-reg = nn.Sequential(nn.Linear(4, 16), nn.Tanh(), nn.Linear(16, 2)).double()
+reg = nn.Sequential(nn.Linear(4, 16), nn.Tanh(), nn.Linear(16, 2)).double().eval()
 xr = torch.randn(64, 4, dtype=torch.float64)
 yr = 3 * torch.randn(64, 2, dtype=torch.float64)
 
@@ -108,7 +108,7 @@ class Classifier(nn.Module):
         return {"logits": self.body(x)}
 
 
-clf = Classifier().double()
+clf = Classifier().double().eval()
 xc = torch.randn(16, 6, dtype=torch.float64)
 
 try:

@@ -34,6 +34,8 @@ for _ in range(1000):
     loss.backward()
     opt.step()
 
+model.eval()
+
 # %% [markdown]
 # The log marginal likelihood of a diagonal Laplace posterior, with a Gaussian likelihood and the prior $\mathcal{N}(0, \delta^{-1} I)$.
 # We write the GGN diagonal and the rest apart, so the diagonal can be computed once and reused:

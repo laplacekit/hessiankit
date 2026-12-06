@@ -17,7 +17,7 @@ import hessiankit as hk
 torch.manual_seed(0)
 seg = nn.Sequential(
     nn.Conv2d(3, 8, 3, padding=1), nn.ReLU(), nn.Conv2d(8, 4, 1)
-).double()
+).double().eval()
 x = torch.randn(6, 3, 8, 8, dtype=torch.float64)
 y = torch.randint(0, 4, (6, 8, 8))
 y[:, :2] = 255  # the top two rows are void
@@ -67,7 +67,7 @@ alone = hk.Result()
 for n in range(5):
     pixels = features[n, keep[n].flatten()][None]  # [1, kept pixels, 8]
     alone = alone + hk.compute(
-        nn.Sequential(head),
+        nn.Sequential(head).eval(),
         None,
         pixels,
         token_factors,
@@ -86,7 +86,7 @@ print(torch.allclose(alone.kron["0"].g, result.kron["2"].g))
 
 # %%
 torch.manual_seed(0)
-lm = nn.Sequential(nn.Linear(8, 16), nn.Tanh(), nn.Linear(16, 5)).double()
+lm = nn.Sequential(nn.Linear(8, 16), nn.Tanh(), nn.Linear(16, 5)).double().eval()
 lengths = torch.tensor([12, 3, 7, 12, 1])
 tokens = torch.randn(5, 12, 8, dtype=torch.float64)  # [N, T, D], padded
 real = torch.arange(12) < lengths[:, None]  # [N, T]
@@ -187,7 +187,7 @@ class UNetish(nn.Module):
         return self.head(h)
 
 
-unet = UNetish().double()
+unet = UNetish().double().eval()
 
 try:
     hk.compute(

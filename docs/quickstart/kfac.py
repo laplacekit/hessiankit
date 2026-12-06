@@ -14,7 +14,7 @@ from torch import nn
 import hessiankit as hk
 
 torch.manual_seed(0)
-model = nn.Sequential(nn.Linear(8, 16), nn.Tanh(), nn.Linear(16, 5)).double()
+model = nn.Sequential(nn.Linear(8, 16), nn.Tanh(), nn.Linear(16, 5)).double().eval()
 x = torch.randn(64, 12, 8, dtype=torch.float64)  # [N, T, D]
 
 

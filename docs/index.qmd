@@ -15,7 +15,7 @@ from torch import nn
 
 import hessiankit as hk
 
-model = nn.Sequential(nn.Linear(10, 32), nn.ReLU(), nn.Linear(32, 3))
+model = nn.Sequential(nn.Linear(10, 32), nn.ReLU(), nn.Linear(32, 3)).eval()
 batches = [(torch.randn(64, 10), torch.randint(0, 3, (64,))) for _ in range(4)]
 
 likelihood = hk.Categorical()

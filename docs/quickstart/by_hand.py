@@ -15,7 +15,7 @@ from torch import nn
 import hessiankit as hk
 
 torch.manual_seed(0)
-model = nn.Sequential(nn.Linear(6, 16), nn.ReLU(), nn.Linear(16, 3)).double()
+model = nn.Sequential(nn.Linear(6, 16), nn.ReLU(), nn.Linear(16, 3)).double().eval()
 x = torch.randn(32, 6, dtype=torch.float64)
 
 
@@ -104,7 +104,7 @@ mlp = nn.Sequential(
     nn.Linear(256, 128),
     nn.ReLU(),
     nn.Linear(128, 10),
-)
+).eval()
 X = torch.randn(256, 784)
 layers = ["0", "2", "4"]
 
