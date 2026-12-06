@@ -279,7 +279,9 @@ Curvlinops unfolds convolution inputs with zero padding whatever the padding mod
 A bfloat16 or float16 model works with every front door as it is, and so does a float32 model under `torch.autocast`.
 The forward and backward passes run in the model's dtype, and so do the norm rules' recomputed $\hat x$.
 The output factors are computed in at least float32 from the model's output and rounded once to its dtype; `from_dense` decomposes the Hessian in at least float32 too, and `hk.FromLoss` and `hk.FromHessian` form it there.
+`hk.FromHessian`'s `hessian` function therefore gets `f` in at least float32, so it should cast any tensor it builds or takes from the model to `f.dtype`; a bfloat16 tensor in a matmul with `f` raises torch's dtype error.
 A Hessian passed to `from_dense` in bfloat16 or float16 keeps its negative eigenvalues: one counts as zero only within $\epsilon \sqrt{K} \max|\lambda|$, the most that rounding the entries can move it.
+A Hessian computed in half precision, such as one built by hand from confident logits and passed to `from_dense`, can pick up negative eigenvalues from its own cancellation; KFAC then refuses it, and building it in float32 avoids that.
 Each layer's inputs and output gradients are then cast to `dtype=` (float64 by default, or float32), and the products and sums run in that dtype.
 `hk.compute` without `dtype=` sums in the output's dtype promoted to at least float32, so a bfloat16 or float16 model gives float32 results there: with an 8-bit mantissa, a long bfloat16 sum of small products drops terms.
 **hessiankit** returns the sums and inverts nothing.

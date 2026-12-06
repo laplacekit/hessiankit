@@ -460,7 +460,8 @@ class FromHessian:
 
     Attributes:
         hessian: The per-example (per-position) Hessian, a function of `f` and the targets.
-            It gets `f` promoted to at least float32 (float32 for a bfloat16 model).
+            It gets `f` promoted to at least float32 (float32 for a bfloat16 model), so cast
+            any tensor it builds or takes from the model to `f.dtype`.
         event_dims: How many trailing axes of `f` form one event.
 
     Examples:
