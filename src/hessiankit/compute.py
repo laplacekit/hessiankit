@@ -133,7 +133,8 @@ def compute(
             gives them. Given, `output_mask` must be size 1 exactly on these axes and of the
             output's size on the others, which are its positions; `()` makes every entry a
             position (`hk.Bernoulli`). `None` takes any mask of the form above.
-        dtype: The dtype the sums accumulate in. Defaults to the output's.
+        dtype: The dtype the sums accumulate in. Defaults to the output's, promoted to at
+            least float32: float32 for a bfloat16 or float16 output.
         rules: Layer rules by module type. A module takes the rule of the first class in
             its MRO that `rules` lists.
         check_reuse: Check, for each layer on the first output factor that reaches it, that
@@ -314,7 +315,9 @@ def _run(
         if n == 0:
             raise FactorError(f"the batch is empty (output of shape {tuple(f.shape)})")
 
-        dt = dtype or f.dtype
+        # bfloat16 and float16 drop small terms from a long sum, so the sums take at least
+        # float32 unless asked otherwise.
+        dt = dtype or torch.promote_types(f.dtype, torch.float32)
         raw: dict[str, Tensor] = {}
 
         for layer in found:

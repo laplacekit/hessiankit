@@ -259,6 +259,102 @@ def test_plan_covers_every_parameter(name, low):
     assert set(plan.layers) == {n.rpartition(".")[0] for n, _ in lowered.model.named_parameters()}
 
 
+def dense_ekfac(e: hk.LayerEKFAC) -> Tensor:
+    """`(Q_G ⊗ Q_A) diag(scale) (Q_G ⊗ Q_A)^T` in float64, which doesn't depend on the bases.
+
+    Stacked bases (a norm layer, one group per channel) give one block per group.
+    """
+
+    if e.qa.ndim == 2:
+        q = torch.kron(e.qg.to(DT), e.qa.to(DT))
+
+        return q @ torch.diag(e.scale.to(DT).flatten()) @ q.T
+
+    blocks = [
+        dense_ekfac(hk.LayerEKFAC(qa, qg, scale, e.total_weight))
+        for qa, qg, scale in zip(e.qa, e.qg, e.scale, strict=True)
+    ]
+
+    return torch.block_diag(*blocks)
+
+
+@pytest.mark.parametrize("name", list(CASES))
+def test_ekfac_matches_a_float64_ekfac(name):
+    lowered, reference = pair(name, torch.bfloat16)
+
+    got = run("ekfac", lowered, dtype=torch.float32)
+    want = run("ekfac", reference)
+
+    assert got.ekfac.keys() == want.ekfac.keys()
+
+    errors = {
+        n: relative(dense_ekfac(got.ekfac[n]), dense_ekfac(want.ekfac[n])) for n in want.ekfac
+    }
+    print(f"bf16 dense EKFAC worst: {max(errors.values()):.2e}")
+
+    assert max(errors.values()) < TOLERANCE[torch.bfloat16], errors
+
+
+class Upcast(nn.Module):
+    """A bfloat16 body whose forward casts the logits to float32, as many LMs do."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.body = nn.Sequential(nn.Linear(6, 16), nn.Tanh(), nn.Linear(16, 16), nn.Tanh())
+        self.head = nn.Linear(16, 5)
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.head(self.body(x)).float()
+
+
+@pytest.mark.parametrize("method", ["diagonal", "kfac"])
+def test_logits_cast_to_float32(method):
+    torch.manual_seed(0)
+    model = Upcast().to(torch.bfloat16).eval()
+    batches = [(torch.randn(8, 6, dtype=torch.bfloat16), torch.randint(0, 5, (8,)))]
+    lowered = Case(model, batches)
+    reference = Case(deepcopy(model).to(DT), [(x.to(DT), y) for x, y in batches])
+
+    got = run(method, lowered)
+    want = run(method, reference)
+
+    assert not got.uncovered
+    compare(got, want, torch.bfloat16)
+
+
+def test_compute_sums_a_low_precision_model_in_float32():
+    lowered, reference = pair("mlp", torch.bfloat16)
+    layers = ["0", "2", "4"]
+    xs = [cast(x, torch.bfloat16) for x, _ in mlp().batches * 8]
+
+    def total(model, dtype):
+        out = hk.Result()
+
+        for x in xs:
+            out = out + hk.compute(
+                model,
+                None,
+                x.to(next(model.parameters()).dtype),
+                lambda f: hk.categorical(f, kind="exact"),
+                layers=layers,
+                diagonal=True,
+                kfac="expand",
+                dtype=dtype,
+            )
+
+        return out
+
+    got = total(lowered.model, None)
+    same = total(lowered.model, torch.float32)
+
+    for key, t in tensors(got).items():
+        assert t.dtype == torch.float32
+        torch.testing.assert_close(t, tensors(same)[key], rtol=0, atol=0)
+
+    want = total(reference.model, None)
+    compare(got, want, torch.bfloat16)
+
+
 def test_mc_fisher_with_a_generator():
     lowered, reference = pair("mlp", torch.bfloat16)
     # The same generator draws nearly the same labels in both dtypes: a draw differs only

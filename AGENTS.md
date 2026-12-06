@@ -101,7 +101,8 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   `dtype=`. The reuse check's tolerance comes from the dtype the layer ran
   in (`_reuse_tolerance` in `_capture.py`): `1e-8` for float64, else
   `max(1e-3, 16 * eps)`, so 0.125 for bfloat16. `hk.compute` without
-  `dtype=` sums in the model's dtype. `tests/test_low_precision.py` checks
+  `dtype=` sums in the output's dtype promoted to at least float32, so
+  never in bfloat16 or float16. `tests/test_low_precision.py` checks
   each front door against float64 with the same rounded weights.
 - **Results are sums, not posteriors.** Divide by `total_weight` for the
   per-example average. A Laplace posterior's precision is

@@ -294,7 +294,8 @@ That is $10^{-3}$ in float32, 0.0156 in float16 and 0.125 in bfloat16.
 A weight used again outside its layer (`F.linear(h, fc.weight)`) doubles its gradient, and so does a subclass that returns `2 * super().forward(x)`; the check raises on both in bfloat16.
 A reuse that changes the gradient by less than the tolerance passes.
 
-`hk.compute` without `dtype=` sums in the output's dtype, so pass `dtype=torch.float32` there for a bfloat16 model.
+`hk.compute` without `dtype=` sums in the output's dtype promoted to at least float32, so a bfloat16 or float16 model gives float32 results there.
+In bfloat16, with an 8-bit mantissa, a long running sum of small products would drop terms.
 
 ## Per-step use
 
@@ -303,7 +304,7 @@ A reuse that changes the gradient by less than the tolerance passes.
 
 - Monte Carlo labels: create one `torch.Generator` and pass it on every step, to `hk.kfac(generator=...)` in the front door, or to the factor helpers (`hk.categorical(f, kind="mc", generator=...)`) under `hk.compute`. Without one, the front door seeds a new generator with 0 on each call, so every step draws the same labels.
 - The reuse check: `hk.compute(check_reuse=False)` skips it after the first step on a fixed architecture. It makes each call about 20% slower, and its answer doesn't change between steps. `hk.kfac` and `hk.diagonal` always run it.
-- Precision: `hk.compute` accumulates in the output's dtype unless given `dtype=`, while the front door accumulates in float64. On a float32 model, that makes the front door's exact diagonal about 1.7 times slower; pass `dtype=torch.float32` to it.
+- Precision: `hk.compute` accumulates in the output's dtype (at least float32) unless given `dtype=`, while the front door accumulates in float64. On a float32 model, that makes the front door's exact diagonal about 1.7 times slower; pass `dtype=torch.float32` to it.
 
 ## What isn't covered or is refused
 
