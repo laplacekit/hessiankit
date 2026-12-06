@@ -242,7 +242,8 @@ def _front(
 
         total = total + part
 
-    krons = {name: replace(k, coherence=r[name]) for name, k in total.kron.items()}
+    # Only kfac measures r; a KFAC given to estimate keeps what it computed.
+    krons = {name: replace(k, coherence=r[name]) if r else k for name, k in total.kron.items()}
 
     return Result(total.diagonal, krons, dict(plan.uncovered), total.extra, total.reductions)
 

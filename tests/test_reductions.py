@@ -557,3 +557,40 @@ def test_docstring_examples_run():
 
     assert result.attempted >= 2
     assert result.failed == 0
+
+
+@pytest.mark.parametrize("form", ["expand", "reduce", "mapping"])
+def test_estimate_with_kfac_equals_compute(form):
+    # The built-in KFAC through hk.estimate: the front door's layers and factors, KFAC as
+    # given (no form rule, A over every counted position).
+    case = use_cases.pooled_cnn()
+    lik = case.likelihood
+    plan = hk.plan(case.model, case.batches[0], lik, method="diagonal")
+    layers = list(plan.layers)
+    forms = {n: ("reduce" if i % 2 else "expand") for i, n in enumerate(layers)}
+    kfac = hk.KFAC(forms if form == "mapping" else form)
+    got = hk.estimate(
+        case.model, case.batches, lik, {"kron": kfac, "diagonal": hk.Diagonal()}, fisher="exact"
+    )
+    want = hk.Result()
+
+    for x, y in case.batches:
+        want = want + hk.compute(
+            case.model,
+            None,
+            x,
+            lambda f, y=y: lik.factors(f, y, fisher="exact", grouping="full"),
+            layers=layers,
+            reductions={"kron": kfac, "diagonal": hk.Diagonal()},
+        )
+
+    assert list(got.kron) == layers and list(got.diagonal) == layers
+
+    for name in layers:
+        a, b = got.kron[name], want.kron[name]
+
+        assert (a.form, a.coherence) == (b.form, None)
+        torch.testing.assert_close(a.a, b.a)
+        torch.testing.assert_close(a.g, b.g)
+        torch.testing.assert_close(a.total_weight, b.total_weight)
+        torch.testing.assert_close(got.diagonal[name].flat(), want.diagonal[name].flat())
