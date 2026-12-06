@@ -27,30 +27,36 @@ gradients on the first batch, never at what the model is for:
 """
 
 import math
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, fields, is_dataclass, replace
 from types import MappingProxyType
 from typing import Any, Literal, get_args
 
 import torch
 from torch import Tensor, nn
-from torch.utils.hooks import RemovableHandle
 
-from hessiankit._capture import parameters, resolve
-from hessiankit.compute import Masks, _run
-from hessiankit.errors import CaptureError, FactorError, UnsupportedLayerError
-from hessiankit.factors import Fisher, OutputFactors
+from hessiankit._capture import resolve
+from hessiankit._form import AUTO_REASON, SEVERAL_REASON, Coherence, form_for, ratio
+from hessiankit._layers import Call, check_names, choose, probe
+from hessiankit.compute import Masks, _run, check_reductions
+from hessiankit.errors import CaptureError, FactorError
+from hessiankit.factors import Fisher, Grouping, OutputFactors
 from hessiankit.likelihoods import Likelihood
+from hessiankit.reductions import Layer, Reduction
 from hessiankit.rules import LayerRule
 
-Method = Literal["kfac", "diagonal"]
-"""What the front door computes: KFAC factors or the exact GGN diagonal."""
+Method = Literal["kfac", "diagonal", "estimate"]
+"""What the front door computes: KFAC factors, the exact GGN diagonal, or the reductions
+given to `hk.estimate`."""
 
 EXACT_MAX_PASSES = 64
 """Exact factors when they take at most this many backward passes per batch, else MC."""
 
-MC_SAMPLES: Mapping[str, int] = MappingProxyType({"kfac": 4, "diagonal": 32})
+MC_SAMPLES: Mapping[str, int] = MappingProxyType({"kfac": 4, "diagonal": 32, "estimate": 32})
 """Monte Carlo samples per example by method, unless `mc_samples` is given.
+
+`hk.estimate` takes the diagonal's count: it can't know what a reduction needs, and a
+per-parameter quantity needs the most.
 
 Measured against the exact factors on small stand-ins (a conv denoiser, a segmentation
 net), over 5 seeds: KFAC's diagonal correlates 0.99 with the exact one at 4 samples, and
@@ -59,32 +65,11 @@ samples on these and a small causal LM (without its output layer), against 0.79 
 at 8.
 """
 
-REDUCE_COHERENCE = 2.0
-"""With one output position per example, `form="auto"` takes reduce for a layer whose
-coherence `r` on the first batch is above this, else expand. `r` is the trace of reduce's
-`G` over expand's: `T` when the output gradients agree at all `T` positions, 1 when one
-position has them, near 0 when they cancel.
-
-Measured against the trace of the exact GGN block (dense `torch.func`), KFAC's trace over
-the exact one: a convolution before a global average pool, expand 0.06, reduce 0.96 to
-1.00; a head averaged over 16 tokens, expand 0.17, reduce 1.00; attention keys, expand 0.54
-to 0.93, reduce 0 (their gradients sum to zero over the positions). With several output
-positions the form is expand regardless: a SegFormer head's projection upsampled to the
-labels has `r` 2.4, and reduce 0.20 against expand's 0.93.
-"""
-
-REDUCE_CANCEL_RATIO = 0.1
-"""With `form="reduce"` given, `kfac` warns for a layer whose coherence `r` is below this on
-the first batch: its output gradients cancel over the positions, and reduce's `G` with them.
-"""
-
 FisherOption = Literal["auto", "exact", "mc", "empirical"]
 """The front door's `fisher`: `"auto"` picks exact or MC by the passes it takes."""
 
 FormOption = Literal["auto", "expand", "reduce"]
 """The front door's `form`: `"auto"` picks expand or reduce per layer by its coherence."""
-
-Call = Callable[[Mapping[str, Tensor], Any], Any]
 
 
 def _one_of(name: str, value: object, options: Any) -> None:
@@ -138,7 +123,8 @@ class Plan:
     `str(plan)` gives a short table.
 
     Attributes:
-        method: `"kfac"` or `"diagonal"`.
+        method: `"kfac"`, `"diagonal"`, or `"estimate"` for the reductions of
+            `hk.estimate` (`plan(reductions=...)`).
         layers: The layers, by path, in the model's order.
         uncovered: Trainable parameters no layer covers, by name, each with the reason.
         output_shape: The output's shape on the batch.
@@ -152,10 +138,15 @@ class Plan:
             `None` for the diagonal.
         form_reason: The rule, or `"given"`; `None` for the diagonal.
         backward_passes: Backward passes of the batch, one per output factor.
-        memory: Bytes of the result in `dtype`.
+        memory: Bytes of the result in `dtype`. For `"estimate"`, the bytes of the tensors
+            in the states `init` returns (on the meta device, so nothing is allocated);
+            `None` when an `init` doesn't run there.
         dtype: The dtype the sums accumulate in.
         training: Whether some module of the model is in training mode. The front door
             runs the model as it is; `str(plan)` then adds a note to call `model.eval()`.
+        reductions: The names of the reductions, for `"estimate"`; else empty.
+        grouping: How exact factors of several positions are grouped: `"full"`, or
+            `"columns"` when the reductions ask for it (`Requirements.grouping`).
 
     Examples:
         >>> import torch, hessiankit as hk
@@ -179,14 +170,21 @@ class Plan:
     form: Literal["auto", "expand", "reduce"] | None
     form_reason: str | None
     backward_passes: int
-    memory: int
+    memory: int | None
     dtype: torch.dtype
     training: bool = False
+    reductions: tuple[str, ...] = ()
+    grouping: Grouping = "full"
 
     def __str__(self) -> str:
         p = self.output_positions
+        method = self.method
+
+        if self.reductions:
+            method += f" ({', '.join(self.reductions)})"
+
         lines = [
-            f"hk.plan: {self.method} on output {list(self.output_shape)}, event axes "
+            f"hk.plan: {method} on output {list(self.output_shape)}, event axes "
             f"{self.event_axes}, {p} position{'s' if p != 1 else ''} per example"
         ]
 
@@ -223,7 +221,8 @@ class Plan:
         if self.mc_samples is not None:
             samples = f", {self.mc_samples} sample{'s' if self.mc_samples != 1 else ''}"
 
-        lines.append(f"fisher: {self.fisher}{samples} ({self.fisher_reason})")
+        grouping = f", grouped {self.grouping}" if self.grouping != "full" else ""
+        lines.append(f"fisher: {self.fisher}{samples}{grouping} ({self.fisher_reason})")
 
         if self.form is not None:
             lines.append(f"form: {self.form} ({self.form_reason})")
@@ -234,7 +233,13 @@ class Plan:
             )
 
         lines.append(f"backward passes per batch: {self.backward_passes}")
-        lines.append(f"memory: {_bytes(self.memory)} in {str(self.dtype).removeprefix('torch.')}")
+        dtype = str(self.dtype).removeprefix("torch.")
+        size = "unknown (an init doesn't run on the meta device)"
+
+        if self.memory is not None:
+            size = _bytes(self.memory)
+
+        lines.append(f"memory: {size} in {dtype}")
 
         if self.training:
             lines.append(
@@ -260,73 +265,6 @@ def _bytes(n: int) -> str:
         size /= 1024
 
     return f"{size:.1f} GiB"
-
-
-@dataclass(frozen=True)
-class _Probe:
-    output: Any
-    counts: Mapping[int, int]
-    inputs: Mapping[int, Tensor]
-    reached: frozenset[int]
-
-
-def _probe(
-    model: nn.Module, call: Call, inputs: Any, rules: Mapping[type[nn.Module], LayerRule]
-) -> _Probe:
-    """Run the model once, counting each module's calls and finding the layers the output uses.
-
-    The parameters are detached and the buffers cloned, as in `compute`, so a forward that
-    updates buffers leaves the model alone. The output of each module with a rule gets a
-    zero added that requires grad; one backward pass of the output's sum then tells which of
-    those modules the output depends on. Hooks are removed before this returns.
-    """
-
-    counts: dict[int, int] = {}
-    saved: dict[int, Tensor] = {}
-    zeros: dict[int, Tensor] = {}
-    handles: list[RemovableHandle] = []
-
-    def hook(module: nn.Module, args: tuple[Any, ...], out: Any) -> Any:
-        key = id(module)
-        counts[key] = counts.get(key, 0) + 1
-
-        if key not in saved and args and isinstance(args[0], Tensor):
-            saved[key] = args[0].detach()
-
-        if type(module) not in rules or not isinstance(out, Tensor):
-            return None
-
-        if not out.is_floating_point() or key in zeros:
-            return None
-
-        zero = torch.zeros((), dtype=out.dtype, device=out.device, requires_grad=True)
-        zeros[key] = zero
-
-        return out + zero
-
-    call_params, _ = parameters(model, None, [])
-
-    try:
-        for module in model.modules():
-            handles.append(module.register_forward_hook(hook))
-
-        with torch.enable_grad():
-            output = call(call_params, inputs)
-    finally:
-        for handle in handles:
-            handle.remove()
-
-    reached: set[int] = set()
-
-    if isinstance(output, Tensor) and output.requires_grad and zeros:
-        keys = list(zeros)
-        grads = torch.autograd.grad(output.sum(), [zeros[k] for k in keys], allow_unused=True)
-        reached = {k for k, g in zip(keys, grads, strict=True) if g is not None}
-
-    if isinstance(output, Tensor):
-        output = output.detach()
-
-    return _Probe(output, counts, saved, frozenset(reached))
 
 
 def output_layout(f: Tensor, likelihood: Likelihood) -> tuple[tuple[int, ...], list[int], int]:
@@ -427,15 +365,34 @@ def make_plan(
     position_mask: Callable[[Any], Tensor] | None,
     dtype: torch.dtype,
     rules: Mapping[type[nn.Module], LayerRule],
+    reductions: Mapping[str, Reduction] | None = None,
+    coherence: bool = True,
 ) -> Plan:
-    """The plan for `model` on one batch; see the module docstring for the rule."""
+    """The plan for `model` on one batch; see the module docstring for the rule.
+
+    `reductions` are those of `hk.estimate`, with `method="estimate"`. `coherence=False`
+    skips the backward pass that estimates KFAC's `r`: the front door measures it on the
+    first batch anyway.
+    """
 
     _one_of("method", method, Method)
     _one_of("fisher", fisher, FisherOption)
     _one_of("form", form, FormOption)
 
-    if method == "diagonal" and form != "auto":
+    if method != "kfac" and form != "auto":
         raise ValueError(f'form applies to method="kfac" only; got form={form!r}')
+
+    if (method == "estimate") != (reductions is not None):
+        raise ValueError(
+            'method="estimate" goes with reductions=, and reductions= with no other method; '
+            f"got method={method!r} and reductions={reductions!r}"
+        )
+
+    grouping: Grouping = "full"
+
+    if reductions is not None:
+        check_reductions(reductions)
+        grouping = _grouping(reductions)
 
     if mc_samples is not None and mc_samples < 1:
         raise ValueError(f"mc_samples must be at least 1; got {mc_samples}")
@@ -443,10 +400,10 @@ def make_plan(
     modules = dict(model.named_modules(remove_duplicate=False))
 
     if layers is not None:
-        _check_names(model, modules, layers, rules)
+        check_names(model, modules, layers, rules)
         resolve(model, layers, rules)
 
-    run = _probe(model, call, inputs, rules)
+    run = probe(model, call, inputs, rules)
     f = run.output
 
     if not isinstance(f, Tensor):
@@ -459,7 +416,7 @@ def make_plan(
     axes, _, p = output_layout(f, likelihood)
     k = math.prod(f.shape[a] for a in axes)
 
-    chosen, uncovered = _layers(model, modules, run, layers, rules)
+    chosen, uncovered = choose(model, modules, run, layers, rules)
 
     pm_t = None
 
@@ -468,6 +425,7 @@ def make_plan(
 
     has_om = likelihood.output_mask(f, targets) is not None
     infos: dict[str, LayerInfo] = {}
+    specs: dict[str, Layer] = {}
 
     for name in chosen:
         sub = modules[name]
@@ -495,9 +453,23 @@ def make_plan(
         a = d_in + (bias is not None)
         t = x.shape[1]
         kind = _mask_kind(t, p, pm_t, has_om)
-        infos[name] = LayerInfo(type(sub).__name__, t, count, a, weight.numel() // d_in, kind)
+        d_out = weight.numel() // d_in
+        infos[name] = LayerInfo(type(sub).__name__, t, count, a, d_out, kind)
+        specs[name] = Layer(
+            name=name,
+            module=sub,
+            weight_shape=tuple(weight.shape),
+            d_in=d_in,
+            d_out=d_out,
+            groups=x.shape[2],
+            has_bias=bias is not None,
+            dtype=dtype,
+            device=torch.device("meta"),
+        )
 
-    kind, reason, samples, passes = _fisher(method, fisher, mc_samples, k, p, likelihood)
+    kind, reason, samples, passes = _fisher(
+        method, fisher, mc_samples, k, p if grouping == "full" else 1, likelihood
+    )
 
     if kind == "empirical" and targets is None:
         raise FactorError(
@@ -513,9 +485,9 @@ def make_plan(
         r: dict[str, float] = {}
 
         if form == "auto":
-            form_reason = _AUTO if p == 1 else _SEVERAL.format(p=p)
+            form_reason = AUTO_REASON if p == 1 else SEVERAL_REASON.format(p=p)
 
-        if p == 1:
+        if p == 1 and coherence:
             r = _coherence(
                 model,
                 call,
@@ -533,10 +505,14 @@ def make_plan(
             implied = form if form != "auto" else form_for(r.get(name), p)
             infos[name] = replace(info, coherence=r.get(name), form=implied)
 
+    memory: int | None = None
+
     if method == "kfac":
-        entries = sum(i.a**2 + i.g**2 for i in infos.values())
-    else:
-        entries = sum(i.parameters for i in infos.values())
+        memory = sum(i.a**2 + i.g**2 for i in infos.values()) * dtype.itemsize
+    elif method == "diagonal":
+        memory = sum(i.parameters for i in infos.values()) * dtype.itemsize
+    elif reductions is not None:
+        memory = _memory(reductions, specs.values())
 
     return Plan(
         method=method,
@@ -551,10 +527,66 @@ def make_plan(
         form=chosen_form,
         form_reason=form_reason,
         backward_passes=passes,
-        memory=entries * dtype.itemsize,
+        memory=memory,
         dtype=dtype,
         training=any(m.training for m in model.modules()),
+        reductions=tuple(reductions or ()),
+        grouping=grouping,
     )
+
+
+def _grouping(reductions: Mapping[str, Reduction]) -> Grouping:
+    """The grouping the reductions ask for; `"full"` when none does.
+
+    Raises:
+        ValueError: Two reductions ask for different groupings.
+    """
+
+    asked = {name: r.requires.grouping for name, r in reductions.items()}
+    kinds = {g for g in asked.values() if g is not None}
+
+    if len(kinds) > 1:
+        raise ValueError(
+            f"the reductions ask for different groupings of the exact factors: "
+            f"{ {n: g for n, g in asked.items() if g is not None} }; run them in separate calls"
+        )
+
+    return kinds.pop() if kinds else "full"
+
+
+def _memory(reductions: Mapping[str, Reduction], layers: Iterable[Layer]) -> int | None:
+    """The bytes of the tensors in the states `init` gives, run on the meta device."""
+
+    total = 0
+
+    for layer in layers:
+        for r in reductions.values():
+            try:
+                state = r.init(layer)
+            except Exception:  # noqa: BLE001 (a report only; compute runs init for real)
+                return None
+
+            total += _nbytes(state)
+
+    return total
+
+
+def _nbytes(state: Any) -> int:
+    """The bytes of the tensors in a state: a tensor, a dataclass, a mapping or a sequence."""
+
+    if isinstance(state, Tensor):
+        return state.numel() * state.element_size()
+
+    if is_dataclass(state) and not isinstance(state, type):
+        return sum(_nbytes(getattr(state, f.name)) for f in fields(state))
+
+    if isinstance(state, Mapping):
+        return sum(_nbytes(v) for v in state.values())
+
+    if isinstance(state, list | tuple):
+        return sum(_nbytes(v) for v in state)
+
+    return 0
 
 
 def _fisher(
@@ -567,7 +599,7 @@ def _fisher(
 ) -> tuple[Fisher, str, int | None, int]:
     """The Fisher, why, its MC samples, and the backward passes per batch."""
 
-    exact = p * k
+    exact = p * k  # grouped "full"; the caller passes p = 1 for "columns"
     kinds = likelihood.fishers()
     name = type(likelihood).__name__
     passes = f"{exact} backward pass{'es' if exact != 1 else ''} per batch"
@@ -603,28 +635,6 @@ def _fisher(
         return kind, reason, samples, samples
 
     return kind, reason, None, 1
-
-
-_AUTO = f"one output position: reduce where r > REDUCE_COHERENCE = {REDUCE_COHERENCE}, else expand"
-_SEVERAL = "expand: several output positions per example ({p})"
-
-
-def form_for(r: float | None, p: int) -> Literal["expand", "reduce"] | None:
-    """The form `form="auto"` takes for coherence `r` with `p` output positions per example.
-
-    Reduce only for an output with one position and `r > REDUCE_COHERENCE`. With several
-    output positions, upsampling makes neighbouring positions coherent (`r` 2 to 3 in a
-    SegFormer head) while each still has its own output, and reduce, which sums over all of
-    an example's positions, can make `G` 5 times too small.
-    """
-
-    if p != 1:
-        return "expand"
-
-    if r is None:
-        return None
-
-    return "reduce" if r > REDUCE_COHERENCE else "expand"
 
 
 def _coherence(
@@ -673,36 +683,26 @@ def _coherence(
     def masks_for(f: Tensor, positions: Mapping[str, int]) -> Masks:
         return build_masks(f, positions, likelihood, targets, pm)
 
-    stats: dict[str, tuple[Tensor, Tensor]] = {}
-    _run(
+    result = _run(
         model,
         None,
         inputs,
         factors,
         layers=layers,
         call=call,
-        diagonal=False,
-        kfac="expand",
+        reductions={"coherence": Coherence()},
         weights=None,
         masks_for=masks_for,
         dtype=dtype,
         rules=rules,
         check_reuse=False,
         create_graph=False,
-        chunk_bytes=2**28,
-        coherence=stats,
     )
 
     if negative:
         return {}
 
-    return {name: ratio(summed, squares) for name, (summed, squares) in stats.items()}
-
-
-def ratio(summed: Tensor, squares: Tensor) -> float:
-    """`summed / squares` as a float; 1 when `squares` is 0 (no gradient reached the layer)."""
-
-    return (summed / squares).item() if squares > 0 else 1.0
+    return {name: ratio(*sums) for name, sums in result.extra["coherence"].items()}
 
 
 def _kinds(kinds: frozenset[Fisher]) -> str:
@@ -711,125 +711,3 @@ def _kinds(kinds: frozenset[Fisher]) -> str:
 
 def _pass(kinds: frozenset[Fisher]) -> str:
     return " or ".join(f'fisher="{k}"' for k in sorted(kinds))
-
-
-def _check_names(
-    model: nn.Module,
-    modules: Mapping[str, nn.Module],
-    layers: Sequence[str],
-    rules: Mapping[type[nn.Module], LayerRule],
-) -> None:
-    """Refuse a layer path that names no module, listing the paths that have a rule."""
-
-    for name in layers:
-        if name not in modules:
-            known = [n for n, m in modules.items() if type(m) in rules]
-            shown = ", ".join(repr(n) for n in known[:8]) + (", ..." if len(known) > 8 else "")
-            raise UnsupportedLayerError(
-                f"{name!r}: no such module in {type(model).__name__}; pass paths from "
-                f"model.named_modules() with a rule: {shown or 'none'}. Leave layers=None "
-                f"for the default, which hk.plan lists"
-            )
-
-
-def _layers(
-    model: nn.Module,
-    modules: Mapping[str, nn.Module],
-    run: _Probe,
-    layers: Sequence[str] | None,
-    rules: Mapping[type[nn.Module], LayerRule],
-) -> tuple[list[str], dict[str, str]]:
-    """The layers to compute for, and every trainable parameter they leave, with the reason."""
-
-    named = dict(model.named_parameters(remove_duplicate=False))
-    names_of: dict[int, list[str]] = {}
-
-    for pname, param in named.items():
-        names_of.setdefault(id(param), []).append(pname)
-
-    why: dict[str, str | None] = {}
-
-    for path, sub in modules.items():
-        why[path] = _why_not(path, sub, run, rules, names_of)
-
-    chosen = list(layers) if layers is not None else [n for n, w in why.items() if w is None]
-    covered = {_join(n, p) for n in chosen for p, _ in modules[n].named_parameters(recurse=False)}
-    uncovered: dict[str, str] = {}
-
-    for pname, param in named.items():
-        if not param.requires_grad or pname in covered:
-            continue
-
-        owner = pname.rpartition(".")[0]
-        reason = why[owner]
-
-        if reason is None:
-            reason = "not in layers"
-
-        elif reason.startswith("frozen"):
-            own = pname.rpartition(".")[2]
-            frozen = [n for n, q in modules[owner].named_parameters(recurse=False)]
-            frozen = [n for n in frozen if not modules[owner].get_parameter(n).requires_grad]
-            reason = (
-                f"frozen layer, trainable {own}"
-                if "weight" in frozen
-                else f"frozen {', '.join(frozen)}, trainable {own}"
-            )
-
-        elif reason.startswith("tied"):
-            others = [n for n in names_of[id(param)] if n != pname]
-            reason = f"tied to {others[0]}" if others else reason
-
-        uncovered[pname] = reason
-
-    return chosen, uncovered
-
-
-def _why_not(
-    path: str,
-    sub: nn.Module,
-    run: _Probe,
-    rules: Mapping[type[nn.Module], LayerRule],
-    names_of: Mapping[int, list[str]],
-) -> str | None:
-    """Why the default leaves module `path` out, or `None` when it takes it."""
-
-    own = dict(sub.named_parameters(recurse=False))
-    rule = rules.get(type(sub))
-
-    if rule is None:
-        return f"no rule for {type(sub).__name__}"
-
-    if "weight" not in own or set(own) - {"weight", "bias"}:
-        return f"a layer needs a weight and at most a bias; {path or 'the model'} has {sorted(own)}"
-
-    if not all(p.requires_grad for p in own.values()):
-        return "frozen"
-
-    for p in own.values():
-        others = [n for n in names_of[id(p)] if n.rpartition(".")[0] != path]
-
-        if others:
-            return f"tied: {sorted(names_of[id(p)])}"
-
-    count = run.counts.get(id(sub), 0)
-
-    if count != 1:
-        return f"ran {count} times"
-
-    if id(sub) not in run.inputs:
-        return "its input is not the first positional tensor"
-
-    if id(sub) not in run.reached:
-        return "the output doesn't depend on it"
-
-    try:
-        rule.check(sub, run.inputs[id(sub)], path)
-    except UnsupportedLayerError as error:
-        return f"its rule refuses its input: {error}"
-
-    return None
-
-
-def _join(prefix: str, name: str) -> str:
-    return f"{prefix}.{name}" if prefix else name

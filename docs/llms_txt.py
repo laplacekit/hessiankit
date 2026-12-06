@@ -23,7 +23,8 @@ START = [
     "Start with Basics: `print(hk.plan(model, batch, likelihood))` shows what",
     "`hk.kfac(model, batches, likelihood)` or `hk.diagonal(...)` will compute,",
     "and why. Use cases has one page per kind of model (classifier, encoder",
-    "with LoRA, LLM, segmentation, diffusion, reward model).",
+    "with LoRA, LLM, segmentation, diffusion, reward model). A new",
+    "approximation is a `Reduction`: see Your own approximation.",
 ]
 
 

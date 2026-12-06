@@ -79,6 +79,38 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
 - The docs' "Use cases" pages (classifier, encoder with LoRA, LLM,
   segmentation, diffusion, reward model) show each case end to end.
 
+## Extending hessiankit
+
+Three seams take new code, each a public protocol passed as an argument.
+There is no registry and no entry point.
+
+- **`LayerRule`** (`rules={**hk.DEFAULT_RULES, MyLayer: MyRule()}`): a layer
+  type. `check` refuses inputs it can't handle, `inputs` gives
+  `[N, T, G, D_in]`, `grads` gives `[N, T, D_out]`. `compute` checks a rule
+  against autograd's gradient on the first factor (`check_reuse`). Test it
+  against the dense GGN diagonal from `torch.func` (docs page "Your own
+  layers").
+- **`Likelihood`**: a loss. `event_axes`, `output_mask` (void labels),
+  `factors` (output factors, honouring `fisher`, `mc_samples`, `generator`,
+  `grouping`) and `fishers`. `hk.FromHessian` covers any loss with a dense
+  per-example output Hessian. Test its factors' `dense()` against
+  `torch.func.hessian` of the loss.
+- **`Reduction`** (`compute(reductions={name: r})`, `hk.estimate(model,
+  batches, likelihood, {name: r})`): an approximation. `requires`
+  (`hk.Requirements`: `signs_allowed`, `grouping`), `init(layer)` (the zero
+  for an `hk.Layer`), `update(state, capture)` (one `hk.Capture`: one layer,
+  one output factor, one batch) and `merge(a, b)`. States are per-batch sums
+  that form a monoid; `Result.__add__` merges them. `"diagonal"` and `"kron"`
+  are kept for `hk.Diagonal` and `hk.KFAC`; other names land in
+  `Result.extra`. A multi-pass method takes the previous result as a field,
+  and the caller loops. Test it with
+  `hessiankit.testing.check_reduction(r, model, batch, likelihood,
+  reference=...)`: identity, monoid over two halves, float32 against float64,
+  and, with `reference`, a function of the dense GGN block of each layer
+  (`hessiankit.testing.dense_ggn`). The built-ins are written against the same
+  protocol, so new behaviour of the diagonal or KFAC goes into their
+  reduction, not into the engine.
+
 ## Where things are
 
 - The design, the plan and the execution ledger live outside this repo, in the
@@ -87,12 +119,17 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   the repo.
 - `src/hessiankit/`: `errors.py` (exception types), `factors.py` (output
   factors), `rules.py` (layer rules and `DEFAULT_RULES`), `results.py`
-  (result types), `likelihoods.py` (likelihood objects), `compute.py`
-  (`compute`, one batch by hand), `defaults.py` (the default rule and `Plan`),
-  `front.py` (`kfac`, `diagonal`, `plan`, the front door). Modules with a
-  leading `_` hold internals: `_capture.py` (forward with hooks, backward per
-  factor), `_reduce.py` (diagonal and KFAC reductions). `__init__.py` holds
-  the docstring, the re-exports and `__all__`.
+  (result types), `likelihoods.py` (likelihood objects), `reductions.py` (the
+  `Reduction` protocol, `Capture`, `Layer`, `Requirements`, and the built-in
+  `Diagonal` and `KFAC`), `compute.py` (`compute`, one batch by hand, and the
+  engine that feeds the reductions), `defaults.py` (the default rule and
+  `Plan`), `front.py` (`kfac`, `diagonal`, `estimate`, `plan`, the front
+  door), `testing.py` (`check_reduction`, `dense_ggn`). Modules with a leading
+  `_` hold internals: `_capture.py` (forward with hooks, backward per factor),
+  `_reduce.py` (the diagonal's and KFAC's math, masks and weights),
+  `_layers.py` (the front door's default layers), `_form.py` (KFAC's form
+  under `form="auto"`). `__init__.py` holds the docstring, the re-exports and
+  `__all__`.
 - `tests/`: one file per topic. `tests/reference.py` builds dense references
   with `torch.func`, independent of the package. `tests/use_cases.py` holds
   pure-torch stand-ins for the use cases (classifiers, LoRA, encoder, LM,

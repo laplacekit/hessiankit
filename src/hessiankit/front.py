@@ -1,37 +1,28 @@
-"""The front door: `kfac`, `diagonal` and `plan`, with defaults from the likelihood.
+"""The front door: `kfac`, `diagonal`, `estimate` and `plan`, with defaults from the likelihood.
 
 Each call takes the model, an iterable of batches and a likelihood, picks the layers, the
 Fisher and the KFAC form by the rule in `hessiankit.defaults` on the first batch, runs
-`compute` on every batch with those choices, and returns the sum. `plan` states the
-choices without computing.
+`compute` on every batch with those choices, and returns the sum. `estimate` does the same
+for any reductions. `plan` states the choices without computing.
 """
 
-import warnings
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import replace
 from itertools import chain
-from typing import Any, Literal
+from typing import Any
 
 import torch
 from torch import Tensor, nn
 from torch.func import functional_call
 
-from hessiankit.compute import KFACType, Masks, _run
-from hessiankit.defaults import (
-    REDUCE_CANCEL_RATIO,
-    FisherOption,
-    FormOption,
-    Method,
-    Plan,
-    build_masks,
-    form_for,
-    make_plan,
-    ratio,
-)
-from hessiankit.errors import FactorError, HessiankitWarning
+from hessiankit._form import Coherence, pick, ratio
+from hessiankit.compute import Masks, _run, check_reductions
+from hessiankit.defaults import FisherOption, FormOption, Method, Plan, build_masks, make_plan
+from hessiankit.errors import FactorError
 from hessiankit.factors import OutputFactors
 from hessiankit.likelihoods import Likelihood
-from hessiankit.results import LayerKron, Result
+from hessiankit.reductions import KFAC, Diagonal, KFACType, Reduction
+from hessiankit.results import Result
 from hessiankit.rules import DEFAULT_RULES, LayerRule
 
 Batch = tuple[Any, Tensor | None] | tuple[Any, Tensor | None, Tensor]
@@ -138,6 +129,7 @@ def _front(
     batches: Iterable[Batch],
     likelihood: Likelihood,
     *,
+    reductions: Mapping[str, Reduction] | None = None,
     layers: Sequence[str] | None,
     fisher: FisherOption,
     mc_samples: int | None,
@@ -152,6 +144,10 @@ def _front(
     """Plan on the first batch, then `compute` on every batch with the plan's choices."""
 
     _check_likelihood(likelihood)
+
+    if method == "estimate":
+        check_reductions(reductions or {})
+
     it = iter(batches)
     first = next(it, None)
 
@@ -174,6 +170,9 @@ def _front(
         position_mask=position_mask,
         dtype=dtype,
         rules=rules,
+        reductions=reductions,
+        # KFAC's forms come from the first batch's own backward passes, below.
+        coherence=False,
     )
 
     if not plan.layers and not plan.uncovered:
@@ -190,7 +189,7 @@ def _front(
 
     gens: list[torch.Generator] = [] if generator is None else [generator]
     total = Result()
-    forms: dict[str, KFACType] = {}
+    todo = _first_reductions(method, plan, reductions)
     r: dict[str, float] = {}
 
     for i, batch in enumerate(chain([first], it)):
@@ -212,7 +211,7 @@ def _front(
                 fisher=plan.fisher,
                 mc_samples=plan.mc_samples or 1,
                 generator=gens[0],
-                grouping="full",
+                grouping=plan.grouping,
             )
 
         pm = None if position_mask is None else position_mask(x)
@@ -222,20 +221,6 @@ def _front(
         ) -> Masks:
             return build_masks(f, positions, likelihood, y, pm)
 
-        kfac: KFACType | Mapping[str, KFACType] | Literal["both"] | None = None
-        stats: dict[str, tuple[Tensor, Tensor]] | None = None
-        both: dict[str, dict[KFACType, LayerKron]] = {}
-
-        if method == "kfac" and i == 0:
-            stats = {}
-
-            if plan.form == "auto":
-                kfac = "both" if plan.output_positions == 1 else "expand"
-            else:
-                kfac = plan.form
-        elif method == "kfac":
-            kfac = forms
-
         part = _run(
             model,
             None,
@@ -243,62 +228,72 @@ def _front(
             factors,
             layers=list(plan.layers),
             call=call,
-            diagonal=method == "diagonal",
-            kfac=kfac,
+            reductions=todo,
             weights=w,
             masks_for=masks_for,
             dtype=dtype,
             rules=rules,
             check_reuse=True,
             create_graph=create_graph,
-            chunk_bytes=2**28,
-            a_positions="support",
-            coherence=stats,
-            both=both,
         )
 
-        if stats is not None:
-            r = {name: ratio(*stats[name]) for name in plan.layers}
-            forms = _pick(plan, r)
-
-            if both:
-                part = Result(part.diagonal, {n: both[n][f] for n, f in forms.items()})
+        if method == "kfac" and i == 0:
+            part, r, todo = _choose_forms(plan, form, part)
 
         total = total + part
 
     krons = {name: replace(k, coherence=r[name]) for name, k in total.kron.items()}
 
-    return Result(total.diagonal, krons, dict(plan.uncovered))
+    return Result(total.diagonal, krons, dict(plan.uncovered), total.extra, total.reductions)
 
 
-def _pick(plan: Plan, r: Mapping[str, float]) -> dict[str, KFACType]:
-    """The form of each layer: by `form_for` under `"auto"`, else the given one.
+def _first_reductions(
+    method: Method, plan: Plan, reductions: Mapping[str, Reduction] | None
+) -> dict[str, Reduction]:
+    """The reductions of the first batch.
 
-    A given `"reduce"` warns for each layer whose output gradients cancel.
+    For KFAC the first batch also gives each layer's coherence `r`, and with one output
+    position under `form="auto"` both forms, so `_choose_forms` keeps either without
+    another backward pass.
     """
 
-    if plan.form == "auto":
-        p = plan.output_positions
+    if method == "diagonal":
+        return {"diagonal": Diagonal()}
 
-        return {name: form_for(v, p) or "expand" for name, v in r.items()}
+    if method == "estimate":
+        return dict(reductions or {})
 
-    if plan.form == "reduce":
-        for name, v in r.items():
-            if v >= REDUCE_CANCEL_RATIO:
-                continue
+    first: KFACType = "reduce" if plan.form == "reduce" else "expand"
+    todo: dict[str, Reduction] = {
+        "kron": KFAC(first, a_positions="support"),
+        "coherence": Coherence(),
+    }
 
-            warnings.warn(
-                f"{name}: its output gradients cancel over its {plan.layers[name].positions} "
-                f"positions on the first batch, so the reduce form's G is close to zero "
-                f"(coherence r = {v:.3f}, below REDUCE_CANCEL_RATIO = {REDUCE_CANCEL_RATIO}). "
-                f'Pass form="auto", which takes expand for such a layer, or form="expand"',
-                HessiankitWarning,
-                stacklevel=4,
-            )
+    if plan.form == "auto" and plan.output_positions == 1:
+        todo["reduce"] = KFAC("reduce", a_positions="support")
 
-    form: KFACType = "reduce" if plan.form == "reduce" else "expand"
+    return todo
 
-    return dict.fromkeys(r, form)
+
+def _choose_forms(
+    plan: Plan, form: FormOption, part: Result
+) -> tuple[Result, dict[str, float], dict[str, Reduction]]:
+    """Each layer's form, from the first batch.
+
+    Returns:
+        The first batch's `LayerKron` of each layer in its form, each layer's `r`, and the
+        reductions of the later batches.
+    """
+
+    r = {name: ratio(*sums) for name, sums in part.extra["coherence"].items()}
+    positions = {name: info.positions for name, info in plan.layers.items()}
+    forms = pick(form, plan.output_positions, r, positions)
+    reduced = part.extra.get("reduce", {})
+    kron = {
+        n: reduced[n] if f == "reduce" and n in reduced else part.kron[n] for n, f in forms.items()
+    }
+
+    return Result(kron=kron), r, {"kron": KFAC(forms, a_positions="support")}
 
 
 def kfac(
@@ -505,12 +500,95 @@ def diagonal(
     )
 
 
+def estimate(
+    model: nn.Module,
+    batches: Iterable[Batch],
+    likelihood: Likelihood,
+    reductions: Mapping[str, Reduction],
+    *,
+    layers: Sequence[str] | None = None,
+    fisher: FisherOption = "auto",
+    mc_samples: int | None = None,
+    forward: Forward | None = None,
+    position_mask: Callable[[Any], Tensor] | None = None,
+    dtype: torch.dtype = torch.float64,
+    generator: torch.Generator | None = None,
+    create_graph: bool = False,
+    rules: Mapping[type[nn.Module], LayerRule] = DEFAULT_RULES,
+) -> Result:
+    """Any reductions of the model's layers, summed over the batches, with the defaults.
+
+    The front door for a reduction of one's own (see `Reduction`): `kfac` and `diagonal`'s
+    defaults, from the first batch, for whatever `reductions` computes. The layers, the
+    Fisher (exact or Monte Carlo with `MC_SAMPLES["estimate"]` samples, by the number of
+    backward passes), the factors' grouping (`"full"`, unless the reductions ask for
+    `"columns"` in `requires`), the masks (void labels count, `position_mask` deletes), the
+    example weights and the seeded generator are those of `kfac`. Every batch goes through
+    `compute` with the reductions, and the results are added with their `merge`. Call
+    `model.eval()` first; `plan(..., reductions=...)` shows the choices.
+
+    Args:
+        model: The model.
+        batches: An iterable of `(inputs, targets)` or `(inputs, targets, weights)`.
+        likelihood: The likelihood.
+        reductions: Reductions by name, run in one pass per batch. `"diagonal"` takes an
+            `hk.Diagonal` and `"kron"` an `hk.KFAC`; any other name's states go to
+            `Result.extra[name]`. KFAC's front door with its form rule is `kfac`.
+        layers: Module paths, or `None` for the default (see `kfac`).
+        fisher: `"auto"`, or `"exact"`, `"mc"` or `"empirical"`.
+        mc_samples: Samples per example for `"mc"`; `None` takes `MC_SAMPLES["estimate"]`.
+        forward: `forward(model, inputs)` returns the output tensor.
+        position_mask: `position_mask(inputs)` returns a mask `[N, T]` of positions to
+            keep. See `kfac`.
+        dtype: The dtype the sums accumulate in.
+        generator: Random generator for `"mc"`; `None` seeds a new one with 0.
+        create_graph: Make the results differentiable in the model's parameters.
+        rules: Layer rules by module type.
+
+    Returns:
+        A `Result` with the states of each reduction by layer, and `uncovered`.
+
+    Raises:
+        FactorError: As for `kfac`, and when a reduction refuses the factors' signs.
+        ValueError: As for `kfac`; the reductions ask for different groupings.
+        TypeError: As for `kfac`; `reductions` is not a mapping of reductions.
+
+    Examples:
+        >>> import torch, hessiankit as hk
+        >>> from torch import nn
+        >>> model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 3)).eval()
+        >>> batches = [(torch.randn(16, 4), torch.randint(0, 3, (16,))) for _ in range(2)]
+        >>> result = hk.estimate(model, batches, hk.Categorical(), {"d": hk.Diagonal()})
+        >>> result.extra["d"]["2"].weight.shape
+        torch.Size([3, 8])
+    """
+
+    return _front(
+        "estimate",
+        model,
+        batches,
+        likelihood,
+        reductions=reductions,
+        layers=layers,
+        fisher=fisher,
+        mc_samples=mc_samples,
+        form="auto",
+        forward=forward,
+        position_mask=position_mask,
+        dtype=dtype,
+        generator=generator,
+        create_graph=create_graph,
+        rules=rules,
+    )
+
+
 def plan(
     model: nn.Module,
     batch: Batch,
     likelihood: Likelihood,
     *,
-    method: Method = "kfac",
+    method: Method | None = None,
+    reductions: Mapping[str, Reduction] | None = None,
     layers: Sequence[str] | None = None,
     fisher: FisherOption = "auto",
     mc_samples: int | None = None,
@@ -522,7 +600,7 @@ def plan(
     create_graph: bool = False,
     rules: Mapping[type[nn.Module], LayerRule] = DEFAULT_RULES,
 ) -> Plan:
-    """What `kfac` or `diagonal` would do on this batch, and why, without computing it.
+    """What `kfac`, `diagonal` or `estimate` would do on this batch, and why, without computing.
 
     The model runs forward once, with its buffers cloned, to find the layers and the
     output's shape, and one backward pass of the output's sum finds the layers it depends
@@ -530,7 +608,10 @@ def plan(
     of a random combination of the output factors, estimates each layer's coherence `r`
     and the form it implies; no Hessian of the model is computed. The options are those
     of `kfac` (`form` only with `method="kfac"`); `generator` and `create_graph` don't
-    change the plan and are taken so the same keywords work for both.
+    change the plan and are taken so the same keywords work for all three. `method` is
+    `"kfac"` or `"diagonal"`; `None` takes `"kfac"`, or `"estimate"` when `reductions` (those
+    of `estimate`, by name) is given: the plan is then `estimate`'s, with the Fisher and the
+    grouping they ask for and the memory of their states.
 
     Returns:
         A `Plan`; `print` it for a table of the layers, the uncovered parameters and the
@@ -540,6 +621,7 @@ def plan(
         FactorError: As for `kfac`.
         UnsupportedLayerError: `layers` names a module the model doesn't have, or one
             `compute` would refuse.
+        ValueError: `reductions` with a `method` other than `"estimate"`.
 
     Examples:
         >>> import torch, hessiankit as hk
@@ -565,6 +647,9 @@ def plan(
     _check_likelihood(likelihood)
     inputs, targets, _ = _unpack(batch, 0)
 
+    if method is None:
+        method = "kfac" if reductions is None else "estimate"
+
     return make_plan(
         model,
         _caller(model, forward),
@@ -579,4 +664,5 @@ def plan(
         position_mask=position_mask,
         dtype=dtype,
         rules=rules,
+        reductions=reductions,
     )

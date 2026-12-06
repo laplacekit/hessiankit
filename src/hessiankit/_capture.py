@@ -13,7 +13,7 @@ from hessiankit.rules import LayerRule
 
 
 @dataclass(frozen=True)
-class Layer:
+class Resolved:
     """A requested layer: its path, module, rule and full parameter names."""
 
     name: str
@@ -37,11 +37,11 @@ class Forward:
 
 def resolve(
     module: nn.Module, layers: Sequence[str], rules: Mapping[type[nn.Module], LayerRule]
-) -> list[Layer]:
+) -> list[Resolved]:
     """Look up the requested layers and their rules; refuse what can't be captured."""
 
     modules = dict(module.named_modules(remove_duplicate=False))
-    found: list[Layer] = []
+    found: list[Resolved] = []
     owner: dict[int, str] = {}
 
     for name in layers:
@@ -78,7 +78,7 @@ def resolve(
             owner[id(p)] = full
 
         bias = _full(name, "bias") if "bias" in own else None
-        found.append(Layer(name, sub, rule, _full(name, "weight"), bias))
+        found.append(Resolved(name, sub, rule, _full(name, "weight"), bias))
 
     return found
 
@@ -86,7 +86,7 @@ def resolve(
 def parameters(
     module: nn.Module,
     params: Mapping[str, Tensor] | None,
-    layers: Sequence[Layer],
+    layers: Sequence[Resolved],
     keep_graph: bool = False,
 ) -> tuple[dict[str, Tensor], dict[str, Tensor]]:
     """Every parameter and buffer for the call, and the requested parameters as copies.
@@ -152,7 +152,7 @@ def forward(
     call: Callable[[Mapping[str, Tensor], Any], Any],
     params: Mapping[str, Tensor],
     inputs: Any,
-    layers: Sequence[Layer],
+    layers: Sequence[Resolved],
     keep_graph: bool = False,
 ) -> Forward:
     """Run `call` once with forward hooks on the requested layers.
@@ -218,7 +218,7 @@ def backward(
     run: Forward,
     vector: Tensor,
     copies: Mapping[str, Tensor],
-    layers: Sequence[Layer],
+    layers: Sequence[Resolved],
     last: bool,
     create_graph: bool = False,
 ) -> dict[str, Tensor | None]:
@@ -251,7 +251,7 @@ def backward(
 
 
 def check_reuse(
-    layer: Layer, d: Tensor, x: Tensor, grads: Mapping[str, Tensor | None], tol: float
+    layer: Resolved, d: Tensor, x: Tensor, grads: Mapping[str, Tensor | None], tol: float
 ) -> bool:
     """Refuse a layer whose autograd gradient differs from the one rebuilt from the capture.
 

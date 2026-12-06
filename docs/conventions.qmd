@@ -28,6 +28,9 @@ $$
 
 so it is $N$ without masks and weights.
 
+A reduction sees these for one layer and one output factor $e$ at a time, as a `hk.Capture`: $x_{n,t}$ is `x`, $d_{n,t,e}$ is `d`, $s_{n,e}$ is `sign`, $w_n$ is `weight` (already 0 when $T_n = 0$), $m_{n,t}$ is `count_mask` and $T_n$ is `positions`.
+The diagonal and KFAC below are the built-in reductions, `hk.Diagonal` and `hk.KFAC`; [Your own approximation](quickstart/extending.py) writes another.
+
 ## Exact diagonal
 
 For each parameter of the layer,

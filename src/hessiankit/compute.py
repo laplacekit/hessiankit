@@ -1,35 +1,28 @@
 """`compute`: one forward, one backward pass per output factor, and the reductions."""
 
 from collections.abc import Callable, Mapping, Sequence
-from typing import Any, Literal, get_args
+from typing import Any, get_args
 
 import torch
 from torch import Tensor, nn
 from torch.func import functional_call
 
-from hessiankit._capture import backward, forward, parameters, resolve
+from hessiankit._capture import Resolved, backward, forward, parameters, resolve
 from hessiankit._capture import check_reuse as reuse_check
-from hessiankit._reduce import (
-    check_output_mask,
-    check_weights,
-    coherent,
-    counted,
-    diagonal_sum,
-    kfac_a,
-    kfac_g,
-    layer_masks,
-)
+from hessiankit._reduce import check_output_mask, check_weights, counted, layer_masks
 from hessiankit.errors import CaptureError, FactorError
 from hessiankit.factors import OutputFactors
-from hessiankit.results import LayerDiagonal, LayerKron, Result
+from hessiankit.reductions import (
+    KFAC,
+    APositions,
+    Capture,
+    Diagonal,
+    KFACType,
+    Layer,
+    Reduction,
+)
+from hessiankit.results import Result
 from hessiankit.rules import DEFAULT_RULES, LayerRule
-
-KFACType = Literal["expand", "reduce"]
-"""How KFAC treats several positions per example: expand them as examples, or sum them."""
-
-APositions = Literal["all", "support"]
-"""Which positions KFAC's `A` and `T_n` count: all unmasked ones, or only those where the
-layer's output gradient is nonzero for some output factor."""
 
 
 def compute(
@@ -52,15 +45,21 @@ def compute(
     create_graph: bool = False,
     chunk_bytes: int = 2**28,
     a_positions: APositions = "all",
+    reductions: Mapping[str, Reduction] | None = None,
 ) -> Result:
-    """The exact GGN diagonal and the KFAC factors of the requested layers, summed over a batch.
+    """The exact GGN diagonal, the KFAC factors, or any reduction, of a batch, by layer.
 
     The model runs once, with forward hooks on the requested layers. Each output factor is
     then backpropagated, and each layer's rule turns its input and output gradient into the
     canonical form the reductions use: inputs `x_nt` and output gradients `d_nte` at
-    positions `t`. With output factors `v_ne` and signs `s_ne`, the diagonal of a layer's
-    parameter is `sum_n w_n sum_e s_ne (J_n^T v_ne)^2`, `J_n` the Jacobian of example `n`'s
-    output in that parameter. The KFAC factors are, with `T_n` the unmasked positions of
+    positions `t`. Each reduction folds them into its per-batch sum, layer by layer (see
+    `Reduction` and `Capture`); `diagonal=True` and `kfac=` are short for the built-in ones,
+    `reductions={"diagonal": hk.Diagonal(chunk_bytes)}` and
+    `reductions={"kron": hk.KFAC(kfac, a_positions=a_positions)}`.
+
+    With output factors `v_ne` and signs `s_ne`, the diagonal of a layer's parameter is
+    `sum_n w_n sum_e s_ne (J_n^T v_ne)^2`, `J_n` the Jacobian of example `n`'s output in that
+    parameter. The KFAC factors are, with `T_n` the unmasked positions of
     example `n` and `xbar_n` the mean of its unmasked inputs,
 
     - expand: `A = sum_n w_n / T_n sum_t m_nt x_nt x_nt^T`,
@@ -91,8 +90,9 @@ def compute(
             uses the module's own buffers can update them (a BatchNorm in train mode). It
             must return one Tensor with the batch on dim 0. The default is
             `torch.func.functional_call(module, params, (inputs,))`.
-        diagonal: Compute the exact GGN diagonal.
-        kfac: Compute the KFAC factors, `"expand"` or `"reduce"`. Takes positive signs only.
+        diagonal: Compute the exact GGN diagonal (`hk.Diagonal`).
+        kfac: Compute the KFAC factors (`hk.KFAC`), `"expand"` or `"reduce"`. Takes positive
+            signs only.
         weights: Example weights `[N]`, not negative. `None` weighs every example 1.
         masks: Position masks by layer path, `[N, T]` of bool or 0 and 1 at the layer's
             positions (1 keeps). A masked position is deleted, as padding should be: it adds
@@ -128,16 +128,21 @@ def compute(
             graph (the built-in helpers do). `weights`, `masks` and `output_mask` are
             constants. Without it, the results carry no graph.
         chunk_bytes: Upper bound on the bytes of per-example gradients held at once, for
-            the diagonal of layers with several positions per example.
+            the diagonal of layers with several positions per example (`diagonal=True`).
         a_positions: `"all"` counts every unmasked position in `A` and `T_n`, as Curvlinops
             does. `"support"` counts, per example, only the unmasked positions where the
             layer's output gradient is nonzero for at least one output factor: a head that
             runs on every token of which one is kept gets the kept token's `A`. Neither
             changes `G`, the diagonal or `total_weight`. The front door passes `"support"`.
+            For `kfac=` only.
+        reductions: Reductions by name, each run on every layer in the same pass. The name
+            `"diagonal"` takes an `hk.Diagonal` and `"kron"` an `hk.KFAC`, whose states go
+            to `Result.diagonal` and `Result.kron`; any other name's states go to
+            `Result.extra[name]`.
 
     Returns:
         A `Result` with a `LayerDiagonal` (if `diagonal`) and a `LayerKron` (if `kfac`) for
-        each requested layer.
+        each requested layer, and the states of the other reductions in `extra`.
 
     Raises:
         UnsupportedLayerError: A path names no module, a layer has no rule, or its rule
@@ -147,14 +152,18 @@ def compute(
             different batch size than the output; or the model returns something other
             than a Tensor.
         FunctionalReuseError: A layer's parameter is also used outside its call.
-        FactorError: The batch is empty; the factors don't fit the output; KFAC got a
-            negative sign; the weights are not `[N]` or are negative; a mask has the wrong
-            shape or values, or names a layer not requested; or `output_mask` is given and
+        FactorError: The batch is empty; the factors don't fit the output; KFAC, or a
+            reduction whose `requires.signs_allowed` is `False`, got a negative sign; the
+            weights are not `[N]` or are negative; a mask has the wrong shape or values, or
+            names a layer not requested; or `output_mask` is given and
             a layer with neither `T = P` nor `T = 1` has no entry in `masks`. All before any
             backward pass.
         ValueError: Nothing is requested, `kfac` is not `None`, `"expand"` or `"reduce"`, a
             layer is listed twice, `params` has a name the module doesn't have,
-            `chunk_bytes` is below 1, or `a_positions` is not `"all"` or `"support"`.
+            `chunk_bytes` is below 1, `a_positions` is not `"all"` or `"support"`, a
+            shorthand is also in `reductions`, or `"diagonal"` or `"kron"` names a reduction
+            of another type.
+        TypeError: A value of `reductions` is not a `Reduction`.
     """
 
     if kfac is not None and (isinstance(kfac, bool) or kfac not in get_args(KFACType)):
@@ -162,6 +171,27 @@ def compute(
 
     if a_positions not in get_args(APositions):
         raise ValueError(f"a_positions must be 'all' or 'support'; got {a_positions!r}")
+
+    if isinstance(chunk_bytes, bool) or chunk_bytes < 1:
+        raise ValueError(f"chunk_bytes must be at least 1; got {chunk_bytes}")
+
+    given_reductions = {} if reductions is None else reductions
+    _check_mapping(given_reductions)
+    todo: dict[str, Reduction] = dict(given_reductions)
+
+    for name, wanted, flag, reduction in (
+        ("diagonal", diagonal, "diagonal=True", lambda: Diagonal(chunk_bytes)),
+        ("kron", kfac is not None, "kfac=", lambda: KFAC(kfac or "expand", a_positions)),
+    ):
+        if not wanted:
+            continue
+
+        if name in todo:
+            raise ValueError(
+                f"{flag} is short for reductions[{name!r}], which is given too; pass one of them"
+            )
+
+        todo[name] = reduction()
 
     def given(f: Tensor, positions: Mapping[str, int]) -> Masks:
         return masks, output_mask, event_axes, None
@@ -173,16 +203,13 @@ def compute(
         factors,
         layers=layers,
         call=call,
-        diagonal=diagonal,
-        kfac=kfac,
+        reductions=todo,
         weights=weights,
         masks_for=given,
         dtype=dtype,
         rules=rules,
         check_reuse=check_reuse,
         create_graph=create_graph,
-        chunk_bytes=chunk_bytes,
-        a_positions=a_positions,
     )
 
 
@@ -207,39 +234,23 @@ def _run(
     *,
     layers: Sequence[str],
     call: Callable[[Mapping[str, Tensor], Any], Tensor] | None,
-    diagonal: bool,
-    kfac: KFACType | Mapping[str, KFACType] | Literal["both"] | None,
+    reductions: Mapping[str, Reduction],
     weights: Tensor | None,
     masks_for: Callable[[Tensor, Mapping[str, int]], Masks],
     dtype: torch.dtype | None,
     rules: Mapping[type[nn.Module], LayerRule],
     check_reuse: bool,
     create_graph: bool,
-    chunk_bytes: int,
-    a_positions: APositions = "all",
-    coherence: dict[str, tuple[Tensor, Tensor]] | None = None,
-    both: dict[str, dict[KFACType, LayerKron]] | None = None,
 ) -> Result:
-    """`compute`, with the masks built from the output and each layer's positions `T`.
+    """`compute` with the reductions given, and the masks built from the output.
 
     `masks_for(f, positions)` gets the output, detached, and `T` by layer path, and returns
     what `compute` takes as `masks`, `output_mask` and `event_axes`, and masks that only
     count (see `Masks`). The front door uses it to build masks that depend on the output's
     shape.
-
-    `kfac` is one form for every layer, a form by layer path, or `"both"`, which computes
-    both forms of every layer: the result holds expand's, and `both` (a dict) receives
-    each layer's `LayerKron` by form. A dict `coherence` receives, by layer, the traces of
-    reduce's and expand's `G` on this batch (see `_reduce.coherent`), from the output gradients
-    KFAC uses anyway.
     """
 
-    if not diagonal and kfac is None:
-        raise ValueError("nothing to compute; pass diagonal=True or kfac=...")
-
-    if chunk_bytes < 1:
-        raise ValueError(f"chunk_bytes must be at least 1; got {chunk_bytes}")
-
+    check_reductions(reductions)
     found = resolve(module, layers, rules)
     call_params, copies = parameters(module, params, found, create_graph)
 
@@ -255,7 +266,7 @@ def _run(
             raise FactorError(f"the batch is empty (output of shape {tuple(f.shape)})")
 
         dt = dtype or f.dtype
-        xs: dict[str, Tensor] = {}
+        raw: dict[str, Tensor] = {}
 
         for layer in found:
             layer.rule.check(layer.module, run.inputs[layer.name], layer.name)
@@ -269,19 +280,19 @@ def _run(
                     f"{n}; the layer must see the batch on dim 0"
                 )
 
-            xs[layer.name] = x
+            raw[layer.name] = x
 
         # Masks and weights, then the factors: everything is checked before any backward.
         w = check_weights(weights, n, dt, f.device)
         masks, output_mask, event_axes, counting = masks_for(
-            f.detach(), {name: x.shape[1] for name, x in xs.items()}
+            f.detach(), {name: x.shape[1] for name, x in raw.items()}
         )
         om, positions = (None, 0)
 
         if output_mask is not None:
             om, positions = check_output_mask(output_mask, f, event_axes)
 
-        shapes = {name: (n, x.shape[1]) for name, x in xs.items()}
+        shapes = {name: (n, x.shape[1]) for name, x in raw.items()}
         ms, deleted = layer_masks(masks, om, positions, shapes, dt, f.device, counting)
         counts = {name: counted(m, w) for name, m in ms.items()}
 
@@ -291,36 +302,34 @@ def _run(
         if om is not None:
             fac = fac.masked(om)
 
-        forms: dict[str, tuple[KFACType, ...]] = {}
+        if fac.signs is not None and bool((fac.signs < 0).any()):
+            _check_signs(reductions)
 
-        for layer in found:
-            if kfac == "both":
-                forms[layer.name] = ("expand", "reduce")
-            elif isinstance(kfac, Mapping):
-                forms[layer.name] = (kfac[layer.name],)
-            elif kfac is not None:
-                forms[layer.name] = (kfac,)
+        unchecked = {layer.name for layer in found} if check_reuse else set()
+        specs = {
+            layer.name: _layer(layer, copies, raw[layer.name], dt, f.device) for layer in found
+        }
+        xs = {layer.name: _with_bias(raw[layer.name], layer.bias is not None) for layer in found}
 
-        if kfac is not None and fac.signs is not None and bool((fac.signs < 0).any()):
-            raise FactorError(
-                "KFAC takes factors with positive signs only (a GGN or a Fisher); these have "
-                "negative signs, as from an indefinite Hessian"
-            )
+        for name, keep in deleted.items():
+            xs[name] = xs[name] * keep[:, :, None, None]
 
-        weight: dict[str, Tensor] = {}
-        bias: dict[str, Tensor] = {}
-        g: dict[tuple[str, KFACType], Tensor] = {}
-        stats: dict[str, tuple[Tensor, Tensor]] = {}
+        # Only the layers still to check keep their input without the masks and bias column.
+        raw = {name: x for name, x in raw.items() if name in unchecked}
+        states = {
+            r: {name: red.init(spec) for name, spec in specs.items()}
+            for r, red in reductions.items()
+        }
         support = {
             name: torch.zeros(m.shape, dtype=torch.bool, device=m.device) for name, m in ms.items()
         }
-        unchecked = {layer.name for layer in found} if check_reuse else set()
         tol = 1e-8 if f.dtype == torch.float64 else 1e-3
+        ones = torch.ones(n, dtype=dt, device=f.device)
 
         for e in range(fac.num):
             vector = fac.vectors[e].to(f.dtype)
             grads = backward(run, vector, copies, found, e == fac.num - 1, create_graph)
-            s = torch.ones(n, dtype=dt, device=f.device)
+            s = ones
 
             if fac.signs is not None:
                 s = fac.signs[e].detach().to(device=f.device, dtype=dt)
@@ -328,78 +337,134 @@ def _run(
             for layer in found:
                 name = layer.name
                 d = layer.rule.grads(layer.module, run.grads[name]).to(dt)
-                x = xs[name]
 
-                if name in unchecked and reuse_check(layer, d, x, grads, tol):
+                # The check compares with autograd's gradient, so it takes the layer's input
+                # and output gradient as they were, before any mask.
+                if name in unchecked and reuse_check(layer, d, raw[name], grads, tol):
                     unchecked.discard(name)
+                    del raw[name]
 
                 if name in deleted:
                     d = d * deleted[name].unsqueeze(-1)
 
-                wc = counts[name][1]
+                support[name] = support[name] | (d.detach() != 0).any(-1)
+                t, wc = counts[name]
+                capture = Capture(
+                    layer=specs[name],
+                    x=xs[name],
+                    d=d,
+                    sign=s,
+                    weight=wc,
+                    count_mask=ms[name],
+                    positions=t,
+                    support=support[name],
+                    factor=e,
+                    num_factors=fac.num,
+                )
 
-                if diagonal:
-                    has_bias = layer.bias is not None
-                    wd, bd = diagonal_sum(d, x, wc * s, x.shape[2], has_bias, chunk_bytes)
-                    weight[name] = weight[name] + wd if name in weight else wd
+                for r, red in reductions.items():
+                    states[r][name] = red.update(states[r][name], capture)
 
-                    if bd is not None:
-                        bias[name] = bias[name] + bd if name in bias else bd
+    builtin = {"diagonal": states.pop("diagonal", {}), "kron": states.pop("kron", {})}
 
-                for form in forms.get(name, ()):
-                    ge = kfac_g(d, wc, form)
-                    g[name, form] = g[name, form] + ge if (name, form) in g else ge
+    return Result(
+        diagonal=builtin["diagonal"],
+        kron=builtin["kron"],
+        extra=states,
+        reductions={r: reductions[r] for r in states},
+    )
 
-                if kfac is not None and a_positions == "support":
-                    support[name] |= (d.detach() != 0).any(-1)
 
-                if kfac is not None and coherence is not None:
-                    summed, squares = coherent(d.detach(), wc)
-                    before = stats.get(name)
+def check_reductions(reductions: Mapping[str, Reduction]) -> None:
+    """Refuse an empty mapping, a value that isn't a `Reduction`, and misused built-in names.
 
-                    if before is not None:
-                        summed, squares = before[0] + summed, before[1] + squares
+    Raises:
+        TypeError: `reductions` is not a mapping, or a value lacks part of the protocol.
+        ValueError: Nothing is requested, or `"diagonal"` or `"kron"` names a reduction of
+            another type than `Diagonal` or `KFAC`.
+    """
 
-                    stats[name] = (summed, squares)
+    _check_mapping(reductions)
 
-        # A after the backward passes: with "support", it counts the positions they reached.
-        a: dict[tuple[str, KFACType], Tensor] = {}
+    if not reductions:
+        raise ValueError(
+            "nothing to compute; pass diagonal=True, kfac=... or reductions={name: reduction}"
+        )
 
-        for layer in found:
-            name = layer.name
-            m, (t, wc) = ms[name], counts[name]
+    for name, red in reductions.items():
+        if not isinstance(red, Reduction):
+            members = ("requires", "init", "update", "merge")
+            # Only to say what is missing; dispatch never looks at names.
+            missing = [m for m in members if not hasattr(red, m)]
+            raise TypeError(
+                f"reductions[{name!r}] is a {type(red).__name__}, which lacks "
+                f"{', '.join(missing)}; a reduction has requires (hk.Requirements), "
+                f"init(layer), update(state, capture) and merge(a, b)"
+            )
 
-            if a_positions == "support" and name in forms:
-                m = m * support[name].to(m.dtype)
-                t = m.sum(1)
+    for name, kind in (("diagonal", Diagonal), ("kron", KFAC)):
+        if name in reductions and not isinstance(reductions[name], kind):
+            raise ValueError(
+                f"reductions[{name!r}] must be hk.{kind.__name__}(): Result.{name} holds its "
+                f"states. Give a reduction of your own another name; its states go to "
+                f"Result.extra[name]"
+            )
 
-            for form in forms.get(name, ()):
-                a[name, form] = kfac_a(xs[name], m, wc, t, form, layer.bias is not None)
 
-    if coherence is not None:
-        coherence.update(stats)
+def _check_mapping(reductions: object) -> None:
+    if not isinstance(reductions, Mapping):
+        raise TypeError(
+            f"reductions must be a mapping from a name to a reduction, such as "
+            f"{{'dense': DenseBlock()}}; got {type(reductions).__name__}"
+        )
 
-    diagonals: dict[str, LayerDiagonal] = {}
-    krons: dict[str, LayerKron] = {}
 
-    for layer in found:
-        total = counts[layer.name][1].sum()
+def _check_signs(reductions: Mapping[str, Reduction]) -> None:
+    """Refuse negative signs for a reduction that doesn't take them, before any backward."""
 
-        if diagonal:
-            shape = copies[layer.weight].shape
-            b = bias.get(layer.name)
-            diagonals[layer.name] = LayerDiagonal(weight[layer.name].reshape(shape), b, total)
+    for name, red in reductions.items():
+        if red.requires.signs_allowed:
+            continue
 
-        name = layer.name
-        made = {f: LayerKron(a[name, f], g[name, f], total, form=f) for f in forms.get(name, ())}
+        raise FactorError(
+            f"reductions[{name!r}] ({type(red).__name__}) takes output factors with positive "
+            f"signs only (a GGN or a Fisher); these have negative signs, as from an indefinite "
+            f"Hessian. Pass factors of a positive semidefinite Hessian (fisher='exact' of a "
+            f"likelihood, or from_dense of a PSD matrix), or leave {name!r} out"
+        )
 
-        if made:
-            krons[name] = next(iter(made.values()))
 
-        if both is not None and made:
-            both[name] = made
+def _layer(
+    layer: Resolved,
+    copies: Mapping[str, Tensor],
+    x: Tensor,
+    dtype: torch.dtype,
+    device: torch.device,
+) -> Layer:
+    """The public view of a requested layer, from its input `[N, T, G, D_in]`."""
 
-    return Result(diagonal=diagonals, kron=krons)
+    weight = copies[layer.weight]
+
+    return Layer(
+        name=layer.name,
+        module=layer.module,
+        weight_shape=tuple(weight.shape),
+        d_in=x.shape[-1],
+        d_out=weight.numel() // x.shape[-1],
+        groups=x.shape[2],
+        has_bias=layer.bias is not None,
+        dtype=dtype,
+        device=device,
+    )
+
+
+def _with_bias(x: Tensor, has_bias: bool) -> Tensor:
+    """`x` with a column of ones appended when the layer has a bias."""
+
+    if not has_bias:
+        return x
+
+    return torch.cat([x, x.new_ones(*x.shape[:-1], 1)], -1)
 
 
 def _check_factors(fac: OutputFactors, f: Tensor) -> None:

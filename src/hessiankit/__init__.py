@@ -11,19 +11,17 @@ The front door is `kfac` and `diagonal`: the model, an iterable of batches and a
 (`Categorical`, `Bernoulli`, `Gaussian`, `FromHessian`), with the layers, the Fisher and the
 KFAC form picked from the likelihood and the output's shape. `plan` states those choices
 without computing. Underneath is `compute`, one batch with every choice made by hand; its
-output factors come from `categorical`, `bernoulli`, `gaussian` or `from_dense`. Layers
-without a built-in rule take a `LayerRule`.
+output factors come from `categorical`, `bernoulli`, `gaussian` or `from_dense`.
+
+Three seams take new code, each a protocol passed as an argument: a `LayerRule` for a layer
+type without a built-in rule, a `Likelihood` for another loss, and a `Reduction` for
+another approximation, which `compute(reductions=...)` and `estimate` run like the built-in
+`Diagonal` and `KFAC`. `hessiankit.testing` checks a reduction against the dense GGN.
 """
 
-from hessiankit.compute import APositions, KFACType, compute
-from hessiankit.defaults import (
-    EXACT_MAX_PASSES,
-    MC_SAMPLES,
-    REDUCE_CANCEL_RATIO,
-    REDUCE_COHERENCE,
-    LayerInfo,
-    Plan,
-)
+from hessiankit._form import REDUCE_CANCEL_RATIO, REDUCE_COHERENCE
+from hessiankit.compute import compute
+from hessiankit.defaults import EXACT_MAX_PASSES, MC_SAMPLES, LayerInfo, Plan
 from hessiankit.errors import (
     CaptureError,
     FactorError,
@@ -42,8 +40,18 @@ from hessiankit.factors import (
     from_dense,
     gaussian,
 )
-from hessiankit.front import Batch, diagonal, kfac, plan
+from hessiankit.front import Batch, diagonal, estimate, kfac, plan
 from hessiankit.likelihoods import Bernoulli, Categorical, FromHessian, Gaussian, Likelihood
+from hessiankit.reductions import (
+    KFAC,
+    APositions,
+    Capture,
+    Diagonal,
+    KFACType,
+    Layer,
+    Reduction,
+    Requirements,
+)
 from hessiankit.results import LayerDiagonal, LayerKron, Result
 from hessiankit.rules import DEFAULT_RULES, Conv2dRule, LayerRule, LinearRule
 
@@ -51,10 +59,12 @@ __all__ = [
     "APositions",
     "Batch",
     "Bernoulli",
+    "Capture",
     "CaptureError",
     "Categorical",
     "Conv2dRule",
     "DEFAULT_RULES",
+    "Diagonal",
     "EXACT_MAX_PASSES",
     "FactorError",
     "Fisher",
@@ -64,8 +74,10 @@ __all__ = [
     "Grouping",
     "HessiankitError",
     "HessiankitWarning",
+    "KFAC",
     "KFACType",
     "Kind",
+    "Layer",
     "LayerDiagonal",
     "LayerInfo",
     "LayerKron",
@@ -77,12 +89,15 @@ __all__ = [
     "Plan",
     "REDUCE_CANCEL_RATIO",
     "REDUCE_COHERENCE",
+    "Reduction",
+    "Requirements",
     "Result",
     "UnsupportedLayerError",
     "bernoulli",
     "categorical",
     "compute",
     "diagonal",
+    "estimate",
     "from_dense",
     "gaussian",
     "kfac",

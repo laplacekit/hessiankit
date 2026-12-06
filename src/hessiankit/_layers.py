@@ -1,0 +1,204 @@
+"""The front door's default layers: a probe forward, and why each module is left out."""
+
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
+from typing import Any
+
+import torch
+from torch import Tensor, nn
+from torch.utils.hooks import RemovableHandle
+
+from hessiankit._capture import parameters
+from hessiankit.errors import UnsupportedLayerError
+from hessiankit.rules import LayerRule
+
+Call = Callable[[Mapping[str, Tensor], Any], Any]
+
+
+@dataclass(frozen=True)
+class Probe:
+    output: Any
+    counts: Mapping[int, int]
+    inputs: Mapping[int, Tensor]
+    reached: frozenset[int]
+
+
+def probe(
+    model: nn.Module, call: Call, inputs: Any, rules: Mapping[type[nn.Module], LayerRule]
+) -> Probe:
+    """Run the model once, counting each module's calls and finding the layers the output uses.
+
+    The parameters are detached and the buffers cloned, as in `compute`, so a forward that
+    updates buffers leaves the model alone. The output of each module with a rule gets a
+    zero added that requires grad; one backward pass of the output's sum then tells which of
+    those modules the output depends on. Hooks are removed before this returns.
+    """
+
+    counts: dict[int, int] = {}
+    saved: dict[int, Tensor] = {}
+    zeros: dict[int, Tensor] = {}
+    handles: list[RemovableHandle] = []
+
+    def hook(module: nn.Module, args: tuple[Any, ...], out: Any) -> Any:
+        key = id(module)
+        counts[key] = counts.get(key, 0) + 1
+
+        if key not in saved and args and isinstance(args[0], Tensor):
+            saved[key] = args[0].detach()
+
+        if type(module) not in rules or not isinstance(out, Tensor):
+            return None
+
+        if not out.is_floating_point() or key in zeros:
+            return None
+
+        zero = torch.zeros((), dtype=out.dtype, device=out.device, requires_grad=True)
+        zeros[key] = zero
+
+        return out + zero
+
+    call_params, _ = parameters(model, None, [])
+
+    try:
+        for module in model.modules():
+            handles.append(module.register_forward_hook(hook))
+
+        with torch.enable_grad():
+            output = call(call_params, inputs)
+    finally:
+        for handle in handles:
+            handle.remove()
+
+    reached: set[int] = set()
+
+    if isinstance(output, Tensor) and output.requires_grad and zeros:
+        keys = list(zeros)
+        grads = torch.autograd.grad(output.sum(), [zeros[k] for k in keys], allow_unused=True)
+        reached = {k for k, g in zip(keys, grads, strict=True) if g is not None}
+
+    if isinstance(output, Tensor):
+        output = output.detach()
+
+    return Probe(output, counts, saved, frozenset(reached))
+
+
+def check_names(
+    model: nn.Module,
+    modules: Mapping[str, nn.Module],
+    layers: Sequence[str],
+    rules: Mapping[type[nn.Module], LayerRule],
+) -> None:
+    """Refuse a layer path that names no module, listing the paths that have a rule."""
+
+    for name in layers:
+        if name not in modules:
+            known = [n for n, m in modules.items() if type(m) in rules]
+            shown = ", ".join(repr(n) for n in known[:8]) + (", ..." if len(known) > 8 else "")
+            raise UnsupportedLayerError(
+                f"{name!r}: no such module in {type(model).__name__}; pass paths from "
+                f"model.named_modules() with a rule: {shown or 'none'}. Leave layers=None "
+                f"for the default, which hk.plan lists"
+            )
+
+
+def choose(
+    model: nn.Module,
+    modules: Mapping[str, nn.Module],
+    run: Probe,
+    layers: Sequence[str] | None,
+    rules: Mapping[type[nn.Module], LayerRule],
+) -> tuple[list[str], dict[str, str]]:
+    """The layers to compute for, and every trainable parameter they leave, with the reason."""
+
+    named = dict(model.named_parameters(remove_duplicate=False))
+    names_of: dict[int, list[str]] = {}
+
+    for pname, param in named.items():
+        names_of.setdefault(id(param), []).append(pname)
+
+    why: dict[str, str | None] = {}
+
+    for path, sub in modules.items():
+        why[path] = why_not(path, sub, run, rules, names_of)
+
+    chosen = list(layers) if layers is not None else [n for n, w in why.items() if w is None]
+    covered = {_join(n, p) for n in chosen for p, _ in modules[n].named_parameters(recurse=False)}
+    uncovered: dict[str, str] = {}
+
+    for pname, param in named.items():
+        if not param.requires_grad or pname in covered:
+            continue
+
+        owner = pname.rpartition(".")[0]
+        reason = why[owner]
+
+        if reason is None:
+            reason = "not in layers"
+
+        elif reason.startswith("frozen"):
+            own = pname.rpartition(".")[2]
+            frozen = [n for n, q in modules[owner].named_parameters(recurse=False)]
+            frozen = [n for n in frozen if not modules[owner].get_parameter(n).requires_grad]
+            reason = (
+                f"frozen layer, trainable {own}"
+                if "weight" in frozen
+                else f"frozen {', '.join(frozen)}, trainable {own}"
+            )
+
+        elif reason.startswith("tied"):
+            others = [n for n in names_of[id(param)] if n != pname]
+            reason = f"tied to {others[0]}" if others else reason
+
+        uncovered[pname] = reason
+
+    return chosen, uncovered
+
+
+def why_not(
+    path: str,
+    sub: nn.Module,
+    run: Probe,
+    rules: Mapping[type[nn.Module], LayerRule],
+    names_of: Mapping[int, list[str]],
+) -> str | None:
+    """Why the default leaves module `path` out, or `None` when it takes it."""
+
+    own = dict(sub.named_parameters(recurse=False))
+    rule = rules.get(type(sub))
+
+    if rule is None:
+        return f"no rule for {type(sub).__name__}"
+
+    if "weight" not in own or set(own) - {"weight", "bias"}:
+        return f"a layer needs a weight and at most a bias; {path or 'the model'} has {sorted(own)}"
+
+    if not all(p.requires_grad for p in own.values()):
+        return "frozen"
+
+    for p in own.values():
+        others = [n for n in names_of[id(p)] if n.rpartition(".")[0] != path]
+
+        if others:
+            return f"tied: {sorted(names_of[id(p)])}"
+
+    count = run.counts.get(id(sub), 0)
+
+    if count != 1:
+        return f"ran {count} times"
+
+    if id(sub) not in run.inputs:
+        return "its input is not the first positional tensor"
+
+    if id(sub) not in run.reached:
+        return "the output doesn't depend on it"
+
+    try:
+        rule.check(sub, run.inputs[id(sub)], path)
+    except UnsupportedLayerError as error:
+        return f"its rule refuses its input: {error}"
+
+    return None
+
+
+def _join(prefix: str, name: str) -> str:
+    return f"{prefix}.{name}" if prefix else name

@@ -7,12 +7,15 @@ library never divides. Results of several batches add with `+`.
 
 from collections.abc import Mapping
 from dataclasses import dataclass, field
-from typing import Literal, TypeVar
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import torch
 from torch import Tensor
 
 from hessiankit.errors import FactorError
+
+if TYPE_CHECKING:
+    from hessiankit.reductions import Reduction
 
 
 @dataclass(frozen=True)
@@ -108,21 +111,28 @@ class LayerKron:
 
 @dataclass(frozen=True)
 class Result:
-    """What `compute` returns: per layer, the diagonal and the KFAC factors it asked for.
+    """What `compute` returns: per layer, the states of the reductions it ran.
 
-    `+` adds two results layer by layer. A layer in only one of them is kept as is, so
-    `Result()` is the identity.
+    `+` adds two results layer by layer: the diagonal and the KFAC factors with their own
+    `+`, the states in `extra` with their reduction's `merge`. A layer or reduction in only
+    one of them is kept as is, so `Result()` is the identity.
 
     Attributes:
         diagonal: `LayerDiagonal` by layer path.
         kron: `LayerKron` by layer path.
         uncovered: Trainable parameters no layer covers, by name, each with the reason.
             `compute` leaves it empty; `+` takes the union.
+        extra: The states of the other reductions, by reduction name, then by layer path
+            (`compute(reductions={name: ...})`).
+        reductions: The reductions of `extra`, by name, whose `merge` `+` uses. Kept so
+            that results of several batches add up without the caller merging by hand.
     """
 
     diagonal: Mapping[str, LayerDiagonal] = field(default_factory=dict)
     kron: Mapping[str, LayerKron] = field(default_factory=dict)
     uncovered: Mapping[str, str] = field(default_factory=dict)
+    extra: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
+    reductions: Mapping[str, "Reduction[Any]"] = field(default_factory=dict)
 
     def __add__(self, other: "Result") -> "Result":
         uncovered = dict(self.uncovered)
@@ -133,8 +143,41 @@ class Result:
                     f"uncovered {name}: one result says {uncovered[name]!r}, the other {reason!r}"
                 )
 
+        extra: dict[str, Mapping[str, Any]] = dict(self.extra)
+        reductions = {**other.reductions, **self.reductions}
+
+        for name, states in other.extra.items():
+            if name not in extra:
+                extra[name] = states
+                continue
+
+            mine, theirs = self.reductions.get(name), other.reductions.get(name)
+
+            if mine is None or theirs is None:
+                raise FactorError(
+                    f"extra[{name!r}]: one result has no reduction to merge its states with; "
+                    f"pass reductions={{{name!r}: ...}} to Result, as compute does"
+                )
+
+            if type(mine) is not type(theirs):
+                raise FactorError(
+                    f"extra[{name!r}]: a {type(mine).__name__} state can't be merged with a "
+                    f"{type(theirs).__name__} state"
+                )
+
+            merged = dict(extra[name])
+
+            for layer, state in states.items():
+                merged[layer] = mine.merge(merged[layer], state) if layer in merged else state
+
+            extra[name] = merged
+
         return Result(
-            _merge(self.diagonal, other.diagonal), _merge(self.kron, other.kron), uncovered
+            _merge(self.diagonal, other.diagonal),
+            _merge(self.kron, other.kron),
+            uncovered,
+            extra,
+            reductions,
         )
 
     def by_parameter(self) -> dict[str, Tensor]:

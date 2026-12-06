@@ -1,0 +1,373 @@
+"""Reductions: what an approximation does with each layer's inputs and output gradients.
+
+`compute` runs the model once and backpropagates the output factors one at a time. For
+every requested layer and every output factor it hands a `Capture` (the layer's inputs `x`
+and output gradients `d`, with the masks, weights and signs that go with them) to each
+reduction, which folds it into its state. States are per-batch sums: two states merge
+into the state of both batches, and `init` gives the zero.
+
+`Diagonal` and `KFAC` are the built-in reductions, written against the same protocol.
+A new approximation is a class with `requires`, `init`, `update` and `merge`, passed to
+`compute(reductions=...)` or `hk.estimate`; `hessiankit.testing.check_reduction` tests it.
+"""
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import ClassVar, Literal, Protocol, TypeVar, get_args, runtime_checkable
+
+import torch
+from torch import Tensor, nn
+
+from hessiankit._reduce import diagonal_sum, kfac_a, kfac_g
+from hessiankit.factors import Grouping
+from hessiankit.results import LayerDiagonal, LayerKron
+
+KFACType = Literal["expand", "reduce"]
+"""How KFAC treats several positions per example: expand them as examples, or sum them."""
+
+APositions = Literal["all", "support"]
+"""Which positions KFAC's `A` and `T_n` count: all counted ones, or only those where the
+layer's output gradient is nonzero for some output factor."""
+
+
+@dataclass(frozen=True)
+class Requirements:
+    """What a reduction needs from the output factors, checked before any backward pass.
+
+    Attributes:
+        signs_allowed: Whether the reduction takes output factors with negative signs (an
+            indefinite output Hessian, from `hk.from_dense`). `False` makes `compute` refuse
+            such factors, naming the reduction, before any backward pass. KFAC's factors
+            must be positive semidefinite, so it sets `False`; the diagonal sets `True`.
+        grouping: How the front door (`hk.estimate`) groups exact output factors of several
+            positions for this reduction: `"full"` (one factor per position and column,
+            exact for any reduction) or `"columns"` (fewer factors, exact only when positions
+            don't interact). `None` takes `"full"`. `compute` takes the factors as given.
+    """
+
+    signs_allowed: bool = True
+    grouping: Grouping | None = None
+
+
+@dataclass(frozen=True)
+class Layer:
+    """A requested layer, as a reduction's `init` and every `Capture` see it.
+
+    Attributes:
+        name: The module path, as `named_modules` gives it.
+        module: The module. Read it, never change it.
+        weight_shape: The shape of the layer's weight.
+        d_in: `D_in`, the input features per group, without the bias column. The weight
+            flattens to `[d_out, d_in]`.
+        d_out: `D_out`, the output features (all groups).
+        groups: `G`, the groups of output channels (a grouped convolution's `groups`; 1
+            otherwise). Group `g` holds output features `g * D_out / G` to
+            `(g + 1) * D_out / G - 1`, and sees only its own inputs `x[:, :, g]`.
+        has_bias: Whether the layer has a bias.
+        dtype: The dtype of the sums, `compute`'s `dtype`. `x` and `d` come in it.
+        device: The device of the sums.
+    """
+
+    name: str
+    module: nn.Module
+    weight_shape: tuple[int, ...]
+    d_in: int
+    d_out: int
+    groups: int
+    has_bias: bool
+    dtype: torch.dtype
+    device: torch.device
+
+    @property
+    def parameters(self) -> int:
+        """The number of entries of the weight and the bias."""
+
+        return self.d_out * self.d_in + (self.d_out if self.has_bias else 0)
+
+
+@dataclass(frozen=True)
+class Capture:
+    """One layer's inputs and output gradients for one output factor of one batch.
+
+    With `N` examples and `T` positions per example (tokens, the output pixels of a
+    convolution; 1 for a layer on `[N, D]`), the per-example gradient of the layer's weight,
+    for this output factor `v_ne`, is `sum_t d_nt x_nt^T` per group, and with the bias column
+    it gives the bias's gradient too:
+
+        dg = d.unflatten(-1, (layer.groups, -1))           # [N, T, G, D_out / G]
+        grad = einsum("ntgo,ntgi->ngoi", dg, x)            # [N, G, D_out / G, D_in (+1)]
+
+    The weighted, signed sum over examples, `sum_n weight_n sign_n grad_n grad_n^T`, is the
+    layer's block of the GGN for this factor; summed over the factors and batches, the GGN.
+
+    Masks come in two kinds. A deleted position (an entry of `compute`'s `masks`, or the
+    front door's `position_mask`) is gone: zero in `x` (bias column included) and in `d`,
+    and 0 in `count_mask`. A position an output mask leaves out of the count (a void label
+    at the output layer's positions) keeps its `x` and `d`, since it can still feed kept
+    outputs, and is 0 in `count_mask` only. `count_mask` is what normalizers such as KFAC's
+    `A` and `T_n` should count.
+
+    Under `create_graph`, `x` and `d` carry their graph, so a state built from them is
+    differentiable in the parameters; `sign`, `weight`, `count_mask`, `positions` and
+    `support` are constants.
+
+    Attributes:
+        layer: The layer (`Layer`): its name, module, sizes and the dtype of the sums.
+        x: The inputs, `[N, T, G, D_in + 1]` with a column of ones last when the layer has a
+            bias, else `[N, T, G, D_in]`. Zero at deleted positions.
+        d: The output gradients for this factor, `[N, T, D_out]`. Zero at deleted
+            positions, and zero wherever the factor doesn't reach.
+        sign: `[N]`, the factor's sign per example: +1, or -1 for factors of an indefinite
+            output Hessian (only for a reduction whose `requires.signs_allowed`).
+        weight: `[N]`, the example weights, 0 for an example that doesn't count (no counted
+            position). A weight `k` stands for the example repeated `k` times.
+        count_mask: `[N, T]`, 1 at the positions that count and 0 elsewhere, in the dtype
+            of the sums.
+        positions: `[N]`, `T_n = count_mask.sum(1)`, the counted positions per example.
+        support: `[N, T]` bool, the positions where `d` was nonzero for this output factor
+            or an earlier one of the batch. On the last factor (`last`), for every factor.
+        factor: The index `e` of this output factor, from 0.
+        num_factors: `E`, the output factors of the batch. Every layer gets one capture
+            per factor, in order: for factor 0 every layer, then for factor 1, and so on.
+    """
+
+    layer: Layer
+    x: Tensor
+    d: Tensor
+    sign: Tensor
+    weight: Tensor
+    count_mask: Tensor
+    positions: Tensor
+    support: Tensor
+    factor: int
+    num_factors: int
+
+    @property
+    def last(self) -> bool:
+        """Whether this is the batch's last output factor: `factor == num_factors - 1`."""
+
+        return self.factor == self.num_factors - 1
+
+
+S = TypeVar("S")
+
+
+@runtime_checkable
+class Reduction(Protocol[S]):
+    """Folds captures into a state of type `S`: a per-batch sum, with a zero and a `+`.
+
+    `compute` calls `init` once per layer and batch, then `update` once per output factor
+    with that layer's `Capture`, threading the state. `Result.__add__` combines the states
+    of two batches with `merge`. The three must form a monoid, which
+    `hessiankit.testing.check_reduction` tests:
+
+    - `merge(init(layer), s)` and `merge(s, init(layer))` equal `s`;
+    - the state of a batch equals `merge` of the states of its two halves;
+    - `merge` is associative.
+
+    In practice: `update` adds to the state what one capture contributes, and `merge` adds
+    two states. A state can be any value: a tensor, a dataclass of tensors, a tuple.
+
+    `requires` is read only: a class attribute (`requires = hk.Requirements()`) does.
+    """
+
+    @property
+    def requires(self) -> Requirements:
+        """What the reduction needs: negative signs or not, and a grouping of exact factors."""
+        ...
+
+    def init(self, layer: Layer, /) -> S:
+        """The zero state of `layer`, on `layer.device` in `layer.dtype`."""
+        ...
+
+    def update(self, state: S, capture: Capture, /) -> S:
+        """`state` with one capture (one layer, one output factor, one batch) added."""
+        ...
+
+    def merge(self, a: S, b: S, /) -> S:
+        """The state of the batches of `a` and `b` together."""
+        ...
+
+
+@dataclass(frozen=True)
+class Diagonal:
+    """The exact diagonal of the GGN, per layer, as a `LayerDiagonal`.
+
+    For each parameter, `sum_n w_n sum_e s_ne (J_n^T v_ne)^2`, `J_n` the Jacobian of example
+    `n`'s output in that parameter: the square of the per-example gradient, summed over the
+    output factors. Takes negative signs. With several positions per example, the
+    per-example gradient sums over the positions before squaring, so the reduction forms it
+    `[N, D_out, D_in]` a chunk of examples at a time.
+
+    Attributes:
+        chunk_bytes: Upper bound on the bytes of per-example gradients held at once, for
+            layers with several positions per example. At least one example is always
+            taken.
+
+    Examples:
+        >>> import torch, hessiankit as hk
+        >>> from torch import nn
+        >>> model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 3))
+        >>> x = torch.randn(16, 4)
+        >>> r = hk.compute(
+        ...     model, None, x, lambda f: hk.categorical(f, kind="exact"),
+        ...     layers=["2"], reductions={"diagonal": hk.Diagonal()},
+        ... )
+        >>> r.diagonal["2"].weight.shape
+        torch.Size([3, 8])
+    """
+
+    chunk_bytes: int = 2**28
+    requires: ClassVar[Requirements] = Requirements(signs_allowed=True)
+
+    def __post_init__(self) -> None:
+        if isinstance(self.chunk_bytes, bool) or self.chunk_bytes < 1:
+            raise ValueError(f"chunk_bytes must be at least 1; got {self.chunk_bytes}")
+
+    def init(self, layer: Layer, /) -> LayerDiagonal:
+        """Zeros shaped like the weight and the bias."""
+
+        zeros = torch.zeros(layer.weight_shape, dtype=layer.dtype, device=layer.device)
+        bias = None
+
+        if layer.has_bias:
+            bias = torch.zeros(layer.d_out, dtype=layer.dtype, device=layer.device)
+
+        return LayerDiagonal(zeros, bias, torch.zeros((), dtype=layer.dtype, device=layer.device))
+
+    def update(self, state: LayerDiagonal, capture: Capture, /) -> LayerDiagonal:
+        """Add the squared per-example gradients of one output factor."""
+
+        c = capture
+        layer = c.layer
+        x = c.x[..., :-1] if layer.has_bias else c.x
+        wd, bd = diagonal_sum(
+            c.d, x, c.weight * c.sign, layer.groups, layer.has_bias, self.chunk_bytes
+        )
+        bias = state.bias
+
+        if bias is not None and bd is not None:
+            bias = bias + bd
+
+        # The examples count once per batch, not once per output factor.
+        total = state.total_weight + c.weight.sum() if c.last else state.total_weight
+
+        return LayerDiagonal(state.weight + wd.reshape(layer.weight_shape), bias, total)
+
+    def merge(self, a: LayerDiagonal, b: LayerDiagonal, /) -> LayerDiagonal:
+        """`a + b`."""
+
+        return a + b
+
+
+@dataclass(frozen=True)
+class KFAC:
+    """KFAC's Kronecker factors, per layer, as a `LayerKron`.
+
+    With `T_n` the counted positions of example `n` (`Capture.positions`), `m_nt` the count
+    mask and `xbar_n` the mean of its counted inputs:
+
+    - expand: `A = sum_n w_n / T_n sum_t m_nt x_nt x_nt^T`,
+      `G = sum_n w_n sum_t sum_e d_nte d_nte^T`;
+    - reduce: `A = sum_n w_n xbar_n xbar_n^T`,
+      `G = sum_n w_n sum_e (sum_t d_nte)(sum_t d_nte)^T`.
+
+    `G` adds up over the output factors; `A` is taken once per batch, on its last factor,
+    so that with `a_positions="support"` it counts the positions any factor reached. A
+    grouped layer's inputs are averaged over the groups first, as in Curvlinops 3.0.1.
+    Refuses negative signs (`requires.signs_allowed` is `False`): KFAC's factors are
+    those of a positive semidefinite GGN or Fisher.
+
+    Attributes:
+        form: `"expand"` or `"reduce"` for every layer, or a form by layer path.
+        a_positions: `"all"` counts every counted position in `A` and `T_n`, as Curvlinops
+            does. `"support"` counts only those where the layer's output gradient is nonzero
+            for some output factor (`Capture.support` on the last factor): a head that runs
+            on every token of which one is kept gets the kept token's `A`. Neither changes
+            `G` or `total_weight`. The front door uses `"support"`.
+
+    Examples:
+        >>> import torch, hessiankit as hk
+        >>> from torch import nn
+        >>> model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 3))
+        >>> x = torch.randn(16, 4)
+        >>> r = hk.compute(
+        ...     model, None, x, lambda f: hk.categorical(f, kind="exact"),
+        ...     layers=["0", "2"], reductions={"kron": hk.KFAC({"0": "reduce", "2": "expand"})},
+        ... )
+        >>> r.kron["2"].a.shape, r.kron["2"].g.shape, r.kron["0"].form
+        (torch.Size([9, 9]), torch.Size([3, 3]), 'reduce')
+    """
+
+    form: KFACType | Mapping[str, KFACType] = "expand"
+    a_positions: APositions = "all"
+    requires: ClassVar[Requirements] = Requirements(signs_allowed=False)
+
+    def __post_init__(self) -> None:
+        forms = self.form.values() if isinstance(self.form, Mapping) else [self.form]
+
+        for form in forms:
+            if isinstance(form, bool) or form not in get_args(KFACType):
+                raise ValueError(
+                    f"KFAC's form must be 'expand' or 'reduce', or such a form by layer path; "
+                    f"got {self.form!r}"
+                )
+
+        if self.a_positions not in get_args(APositions):
+            raise ValueError(f"a_positions must be 'all' or 'support'; got {self.a_positions!r}")
+
+    def form_of(self, layer: str) -> KFACType:
+        """The form of `layer`."""
+
+        if not isinstance(self.form, Mapping):
+            return self.form
+
+        if layer not in self.form:
+            raise ValueError(
+                f"KFAC(form=...) has no form for layer {layer!r}; it has forms for "
+                f"{sorted(self.form)}. Give every requested layer a form"
+            )
+
+        return self.form[layer]
+
+    def init(self, layer: Layer, /) -> LayerKron:
+        """Zero factors of the layer's sizes, with its form."""
+
+        a = layer.d_in + layer.has_bias
+        g = layer.d_out
+        dtype, device = layer.dtype, layer.device
+
+        return LayerKron(
+            torch.zeros(a, a, dtype=dtype, device=device),
+            torch.zeros(g, g, dtype=dtype, device=device),
+            torch.zeros((), dtype=dtype, device=device),
+            form=self.form_of(layer.name),
+        )
+
+    def update(self, state: LayerKron, capture: Capture, /) -> LayerKron:
+        """Add one output factor's `G`; on the batch's last factor, add its `A`."""
+
+        c = capture
+        form = self.form_of(c.layer.name)
+        g = state.g + kfac_g(c.d, c.weight, form)
+
+        if not c.last:
+            return LayerKron(state.a, g, state.total_weight, form=form)
+
+        m, t = c.count_mask, c.positions
+
+        if self.a_positions == "support":
+            m = m * c.support.to(m.dtype)
+            t = m.sum(1)
+
+        # Per-group factors (an option for grouped convolutions) would replace this
+        # average over the groups, here and in kfac_g.
+        x = c.x[..., :-1] if c.layer.has_bias else c.x
+        a = state.a + kfac_a(x, m, c.weight, t, form, c.layer.has_bias)
+
+        return LayerKron(a, g, state.total_weight + c.weight.sum(), form=form)
+
+    def merge(self, a: LayerKron, b: LayerKron, /) -> LayerKron:
+        """`a + b`; the forms must agree."""
+
+        return a + b

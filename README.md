@@ -193,6 +193,24 @@ Other layers need a `LayerRule`, passed as `rules={**hk.DEFAULT_RULES, MyLayer: 
 Layers between the requested ones (activations, norms, pooling, attention) need nothing,
 since autograd carries the gradients through them.
 
+## Extending
+
+Three seams take new code, each a protocol passed as an argument; there is no registry and
+no plugin entry point. A `LayerRule` covers a new layer type (`rules=`), a `Likelihood` a new
+loss, and a `Reduction` a new approximation. A reduction has `requires` (an
+`hk.Requirements`), `init(layer)`, the zero of a layer, `update(state, capture)`, which adds
+one layer's inputs and output gradients for one output factor (an `hk.Capture`), and
+`merge(a, b)`, which adds the sums of two batches. `hk.Diagonal` and `hk.KFAC` are written
+the same way.
+
+`hk.compute(..., reductions={"name": r})` runs a reduction on one batch, next to the
+built-in ones, and `hk.estimate(model, batches, likelihood, {"name": r})` runs it with the
+front door's defaults; its states land in `result.extra["name"]`.
+`hessiankit.testing.check_reduction` checks that a reduction is a monoid and agrees in
+float32 and float64, and compares it with the dense GGN block of each layer from
+`torch.func` (`hessiankit.testing.dense_ggn`). The docs page "Your own approximation" writes
+one, the exact GGN block, and sketches EKFAC's second pass.
+
 ## What is refused
 
 Anything outside the math raises, naming the layer and the reason. Most checks run before any
@@ -207,7 +225,8 @@ layer.
   layer-wise formulas would miss that use.
 - A model output that is not one tensor with the batch on dim 0 (`CaptureError`). `call=`
   picks the tensor out (`forward=` in the front door).
-- KFAC with negative signs (`FactorError`). KFAC needs a GGN or a Fisher.
+- KFAC with negative signs (`FactorError`). KFAC needs a GGN or a Fisher. So does any
+  reduction whose `requires.signs_allowed` is `False`; the error names it.
 - An `output_mask` together with a layer whose positions differ from the output's and that
   has no entry in `masks` (`FactorError`). Which of its positions to keep is the caller's
   decision.

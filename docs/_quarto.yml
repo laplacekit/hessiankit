@@ -88,6 +88,8 @@ website:
               href: quickstart/differentiating.py
             - text: Your own layers
               href: quickstart/layers.py
+            - text: Your own approximation
+              href: quickstart/extending.py
         # The formulas of every page, the diagonal's and KFAC's alike.
         - text: Conventions
           href: conventions.qmd
@@ -152,11 +154,12 @@ quartodoc:
         - kind: page
           path: front_door
           summary:
-            name: kfac, diagonal, plan
-            desc: KFAC, the GGN diagonal, and what they would do, with defaults.
+            name: kfac, diagonal, estimate, plan
+            desc: KFAC, the GGN diagonal, any reductions, and what they would do, with defaults.
           contents:
             - kfac
             - diagonal
+            - estimate
             - plan
         - Plan
         - LayerInfo
@@ -169,8 +172,22 @@ quartodoc:
       desc: One forward, one backward pass per output factor, and the reductions.
       contents:
         - compute
+    - title: Reductions
+      desc: What an approximation does with each layer's inputs and output gradients.
+      contents:
+        - Reduction
+        - Capture
+        - Layer
+        - Requirements
+        - Diagonal
+        - KFAC
         - KFACType
         - APositions
+    - title: Testing
+      desc: Checks for a reduction of one's own, and the dense GGN they compare with.
+      contents:
+        - testing.check_reduction
+        - testing.dense_ggn
     - title: Results
       desc: Per-batch sums that add, with the total weight of the examples that counted.
       contents:
