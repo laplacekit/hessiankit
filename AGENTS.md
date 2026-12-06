@@ -117,7 +117,7 @@ There is no registry and no entry point.
   author's private planning directory. Read the design and the current plan
   before changing behaviour. Never put design notes, plans or local paths in
   the repo.
-- `src/hessiankit/`: `errors.py` (exception types), `factors.py` (output
+- `src/hessiankit/`: `errors.py` (exception and warning types), `factors.py` (output
   factors), `rules.py` (layer rules and `DEFAULT_RULES`), `results.py`
   (result types), `likelihoods.py` (likelihood objects), `reductions.py` (the
   `Reduction` protocol, `Capture`, `Layer`, `Requirements`, and the built-in
@@ -185,7 +185,16 @@ make docs-pages  # Cloudflare's build: frozen outputs only, no torch, own .venv-
   loss can still feed the kept outputs. Explicit `masks` and `position_mask`
   delete positions, `d` included.
 - **Errors name what is wrong.** Raise a `HessiankitError` subclass that says
-  which layer, shape or option failed.
+  which layer, shape or option failed, and what to pass instead. A wrong option
+  value is a `ConfigurationError` (also a `ValueError`), a wrong type an
+  `ArgumentTypeError` (also a `TypeError`); never a bare `ValueError` or
+  `TypeError` (a test checks).
+- **No silent pitfalls.** An option that has no effect where it is given
+  raises; a value the math can't use (an out-of-range target) raises even when
+  the computation wouldn't read it. A result that is computed as asked but is
+  likely not what was meant (a model in training mode, a reduce form that
+  cancels) warns with `HessiankitWarning`. The front door records its choices
+  on the `Result` (`fisher`, `mc_samples`, `form`).
 - **Typing.** `ty` must be clean on `src`. Public names are typed; prefer
   fixing types over suppressions, and justify any `# ty: ignore[...]`.
 - **Tests first.** Every change comes with tests that fail before it. Compare

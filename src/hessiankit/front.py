@@ -421,10 +421,6 @@ def kfac(
         HessiankitError: Whatever `compute` raises, such as for an explicit layer it
             refuses.
 
-    Warns:
-        HessiankitWarning: Some module of the model is in training mode; a given
-            `form="reduce"` cancels on a layer.
-
     Examples:
         >>> import torch, hessiankit as hk
         >>> from torch import nn
@@ -474,9 +470,10 @@ def diagonal(
     As `kfac`, without `form`: exact factors when they take at most `EXACT_MAX_PASSES`
     backward passes per batch on the first batch (one per position and entry of an event,
     factors grouped `"full"`), else Monte Carlo with `MC_SAMPLES["diagonal"]` samples. Call
-    `model.eval()` first. With exact factors the result is the exact diagonal of the GGN of
-    the loss summed over the kept positions: void labels drop out of the loss, and
-    `position_mask` deletes the padded positions from every layer with as many.
+    `model.eval()` first: a model in training mode gets a `HessiankitWarning`. With exact
+    factors the result is the exact diagonal of the GGN of the loss summed over the kept
+    positions: void labels drop out of the loss, and `position_mask` deletes the padded
+    positions from every layer with as many.
 
     Args:
         model: The model.
@@ -501,9 +498,6 @@ def diagonal(
         FactorError: As for `kfac`.
         ConfigurationError: As for `kfac`.
         ArgumentTypeError: As for `kfac`.
-
-    Warns:
-        HessiankitWarning: Some module of the model is in training mode.
 
     Examples:
         >>> import torch, hessiankit as hk
@@ -558,7 +552,8 @@ def estimate(
     `"columns"` in `requires`), the masks (void labels count, `position_mask` deletes), the
     example weights and the seeded generator are those of `kfac`. Every batch goes through
     `compute` with the reductions, and the results are added with their `merge`. Call
-    `model.eval()` first; `plan(..., reductions=...)` shows the choices.
+    `model.eval()` first (training mode warns, as in `kfac`); `plan(..., reductions=...)`
+    shows the choices.
 
     Args:
         model: The model.
@@ -586,9 +581,6 @@ def estimate(
         FactorError: As for `kfac`, and when a reduction refuses the factors' signs.
         ConfigurationError: As for `kfac`; the reductions ask for different groupings.
         ArgumentTypeError: As for `kfac`; `reductions` is not a mapping of reductions.
-
-    Warns:
-        HessiankitWarning: Some module of the model is in training mode.
 
     Examples:
         >>> import torch, hessiankit as hk

@@ -233,6 +233,8 @@ quartodoc:
       desc: What **hessiankit** raises or warns. Every error is a `HessiankitError`.
       contents:
         - HessiankitError
+        - ConfigurationError
+        - ArgumentTypeError
         - UnsupportedLayerError
         - CaptureError
         - FunctionalReuseError

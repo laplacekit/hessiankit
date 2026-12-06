@@ -59,8 +59,9 @@ form. It prints the layers, the parameters left out, and every default with its 
 computes no Hessian.
 
 Call `model.eval()` first. The model runs in the mode it is in, and in training mode batch
-statistics couple the examples and dropout makes the result random; `hk.plan` adds a note
-when some module is in training mode.
+statistics couple the examples and dropout makes the result random. `hk.kfac`,
+`hk.diagonal`, `hk.estimate` and `hk.compute` warn (`hk.HessiankitWarning`) once per call
+when some module is in training mode, and `hk.plan` adds a note.
 
 The defaults depend on the likelihood, the shape of the output and, for KFAC's form, the
 output gradients on the first batch:
@@ -72,7 +73,9 @@ output gradients on the first batch:
 - Fisher: exact when that takes at most `hk.EXACT_MAX_PASSES` (64) backward passes on the
   first batch, one per output position and class, else Monte Carlo with `hk.MC_SAMPLES`
   samples (4 for KFAC, 32 for the diagonal). Exact and Monte Carlo target the same matrix,
-  so the result doesn't change meaning at the threshold.
+  so the result doesn't change meaning at the threshold. The result records what was used:
+  `result.fisher` and `result.mc_samples`, and `result.form` for KFAC (`"per layer"` when
+  the layers' forms differ).
 - KFAC form: expand on every layer when the output has several positions per example
   (tokens, pixels). With one position, the form is picked per layer by the coherence `r` of
   the layer's output gradients on the first batch, the trace of reduce's `G` over expand's.
@@ -206,9 +209,11 @@ the same way.
 `hk.compute(..., reductions={"name": r})` runs a reduction on one batch, next to the
 built-in ones, and `hk.estimate(model, batches, likelihood, {"name": r})` runs it with the
 front door's defaults; its states land in `result.extra["name"]`.
-`hessiankit.testing.check_reduction` checks that a reduction is a monoid and agrees in
-float32 and float64, and compares it with the dense GGN block of each layer from
-`torch.func` (`hessiankit.testing.dense_ggn`). The docs page "Your own approximation" writes
+`hessiankit.testing.check_reduction` checks that a reduction is a monoid (an identity, and
+the same state however a batch is split and merged), that a weight 2 counts as the example
+twice, that it takes negative signs when it says so, and that float32 agrees with float64.
+It compares the reduction with the dense GGN block of each layer from `torch.func`
+(`hessiankit.testing.dense_ggn`). The docs page "Your own approximation" writes
 one, the exact GGN block, and sketches EKFAC's second pass.
 
 ## What is refused
@@ -233,6 +238,19 @@ layer.
 - From the front door, a Fisher the likelihood can't give (`hk.FromHessian` with `"mc"`) or
   `fisher="empirical"` on a batch without targets (`FactorError`). The message says what to
   pass instead.
+- Targets out of range, for every Fisher, also the exact one, which doesn't use them: a
+  class label outside `[0, C)` for `hk.Categorical`, a label outside `[0, 1]` for
+  `hk.Bernoulli` (`FactorError`). Without the check, a void label such as 255 or -100
+  passed without `ignore_index=` would count as a real position.
+- Results computed with different choices, added with `+`: an exact and a Monte Carlo
+  result, say, or different KFAC forms (`FactorError`).
+- An option where it has no effect: `compute(a_positions=...)` or `conv_groups=` without
+  `kfac=` (`ConfigurationError`). A KFAC in `reductions=` takes them as `hk.KFAC(...)`.
+
+Every error is an `hk.HessiankitError`. A wrong option value is an `hk.ConfigurationError`,
+a wrong type an `hk.ArgumentTypeError`; these are also `ValueError` and `TypeError`, so
+`except ValueError` keeps working. A model in training mode runs, with a
+`hk.HessiankitWarning`. `hk.__version__` gives the installed version.
 
 ## Differences from Curvlinops
 

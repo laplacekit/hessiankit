@@ -25,6 +25,7 @@ print(kron.a.shape, kron.g.shape, kron.total_weight)
 # %% [markdown]
 # `batches` can be any iterable of `(inputs, targets)`, a `DataLoader` say, and the result is the sum over all of them.
 # The model is in eval mode: **hessiankit** runs it as it is, and in training mode batch statistics would couple the examples and dropout would make the result random.
+# `hk.kfac` would warn us then, once per call.
 # `total_weight` is the number of examples that went in, $W$, and the per-example average GGN of the last layer is approximated by $(G / W) \otimes (A / W)$.
 #
 # We didn't name any layer, nor say which Fisher or which KFAC form to use.
@@ -49,9 +50,11 @@ result = hk.kfac(
 )
 
 print(list(result.kron), result.uncovered)
+print(result.fisher, result.mc_samples, result.form)
 
 # %% [markdown]
 # `uncovered` names each parameter we left out, with the reason.
+# The result also records what it ran with: the Fisher, its samples, and the KFAC form.
 # The defaults leave parameters out too, and list them the same way: a `LayerNorm` has no rule, say, and the base layer under a LoRA adapter is frozen.
 #
 # ## A diagonal Laplace posterior

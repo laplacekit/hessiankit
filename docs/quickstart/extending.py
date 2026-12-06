@@ -22,7 +22,7 @@ class DenseBlock:
     requires = hk.Requirements()
 
     def init(self, layer):
-        p = layer.parameters  # entries of the weight and the bias
+        p = layer.num_parameters  # entries of the weight and the bias
         return torch.zeros(p, p, dtype=layer.dtype, device=layer.device)
 
     def update(self, block, c):
@@ -47,7 +47,8 @@ class DenseBlock:
 # `requires` says what the reduction needs; ours takes every output factor, as the diagonal does.
 #
 # Before we trust it, we check it.
-# `check_reduction` runs it on one batch and tests the laws every reduction must keep: `init` is the zero of `merge`, the two halves of the batch merged give the whole, and float32 agrees with float64.
+# `check_reduction` runs it on one batch and tests the laws every reduction must keep: `init` is the zero of `merge`, the batch split in two or three parts and merged in either order gives the whole, a weight 2 counts the example twice, and float32 agrees with float64.
+# Our reduction takes negative signs, so the laws are checked again with the factors of an indefinite Hessian.
 # With `reference=`, it also compares each layer's result with a function of the dense GGN block that `torch.func` computes, without any hooks.
 # Our reduction *is* the block:
 

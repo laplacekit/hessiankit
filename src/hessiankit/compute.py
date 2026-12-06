@@ -181,9 +181,6 @@ def compute(
             `"diagonal"` or `"kron"` names a reduction of another type.
         ArgumentTypeError: `reductions` is not a mapping, or a value of it is not a
             `Reduction`.
-
-    Warns:
-        HessiankitWarning: The module or a submodule is in training mode.
     """
 
     if kfac is not None and (isinstance(kfac, bool) or kfac not in get_args(KFACType)):
