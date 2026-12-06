@@ -56,11 +56,11 @@ On the setup of laplacekit's issue #17, a 784-256-128-10 MLP with 5,000 MNIST im
 
 | Method | Time |
 |---|---|
-| `hk.compute`, exact GGN diagonal, float32 | 0.09 s |
-| `hk.compute`, KFAC, float32 | 0.07 s |
-| `hk.diagonal`, float64 sums (the front door's default) | 0.15 s |
+| `hk.compute`, exact GGN diagonal, float32 | 0.10 s |
+| `hk.compute`, KFAC, float32 | 0.08 s |
+| `hk.diagonal`, float64 sums (the front door's default) | 0.16 s |
 | BackPACK's `DiagGGNExact` | 0.03 s |
 
 The exact diagonal takes one backward pass per class, 10 here, while BackPACK pushes the 10 columns of the output Hessian's square root through the network once.
 `dtype=torch.float32` in the front door gives the float32 time.
-The benchmark is `bench/diag_mnist.py` in the repository.
+The benchmark is `bench/diag_mnist.py` in the repository, and it times all four rows.

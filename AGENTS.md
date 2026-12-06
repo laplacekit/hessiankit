@@ -79,8 +79,10 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   auxiliary head). Trainable ones are reported, never dropped
   silently. A `LayerRule` passed through `rules=` covers a new layer type.
 - **Results are sums, not posteriors.** Divide by `total_weight` for the
-  per-example average; a Laplace posterior's precision is
-  `n_data * sum / total_weight + tau`. The docs page "From factors to
+  per-example average. A Laplace posterior's precision is
+  `n_data * sum / total_weight + tau` for the diagonal, and
+  `n_data * (G / W) ⊗ (A / W) + tau * I` for KFAC, `W` the `total_weight`
+  (per group for a grouped convolution). The docs page "From factors to
   predictions" builds the posterior, the prior precision by marginal
   likelihood and the linearized predictive in plain torch. For a diagonal
   posterior of a conv net, use `hk.diagonal`, not KFAC's diagonal.
@@ -113,8 +115,10 @@ There is no registry and no entry point.
   `Result.extra`. A multi-pass method takes the previous result as a field,
   and the caller loops. Test it with
   `hessiankit.testing.check_reduction(r, model, batch, likelihood,
-  reference=...)`: identity, monoid over two halves, float32 against float64,
-  and, with `reference`, a function of the dense GGN block of each layer
+  reference=...)`: identity, monoid over two halves, associativity over three
+  parts, a weight `k` equal to `k` copies, float32 against float64, the same
+  laws again with signed factors when `requires.signs_allowed`, and, with
+  `reference`, a function of the dense GGN block of each layer
   (`hessiankit.testing.dense_ggn`). The built-ins are written against the same
   protocol, so new behaviour of the diagonal or KFAC goes into their
   reduction, not into the engine.

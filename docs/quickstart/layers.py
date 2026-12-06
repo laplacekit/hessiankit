@@ -57,12 +57,16 @@ class Conv1dRule:
 
 # %%
 torch.manual_seed(0)
-model = nn.Sequential(
-    nn.Conv1d(2, 4, 3, padding=1, stride=2, groups=2),
-    nn.Tanh(),
-    nn.Flatten(),
-    nn.Linear(4 * 5, 3),
-).double().eval()
+model = (
+    nn.Sequential(
+        nn.Conv1d(2, 4, 3, padding=1, stride=2, groups=2),
+        nn.Tanh(),
+        nn.Flatten(),
+        nn.Linear(4 * 5, 3),
+    )
+    .double()
+    .eval()
+)
 x = torch.randn(16, 2, 10, dtype=torch.float64)  # [N, C, L]
 
 rules = {**hk.DEFAULT_RULES, nn.Conv1d: Conv1dRule()}

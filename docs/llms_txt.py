@@ -73,7 +73,9 @@ GOTCHAS = [
     "- Hugging Face causal-LM labels are unshifted: shift them (label `t` is"
     " token `t + 1`) before passing them, or every mask is one token off.",
     "- Results are sums: divide by `total_weight` for the per-example average."
-    " For a posterior, the precision is `n_data * sum / total_weight + tau`.",
+    " For a posterior, the precision is `n_data * sum / total_weight + tau`"
+    " for the diagonal, and `n_data * (G / W) ⊗ (A / W) + tau * I` for KFAC,"
+    " `W` the `total_weight` (per group for a grouped convolution).",
     "- For a diagonal posterior of a conv net, use `hk.diagonal`: KFAC's"
     " diagonal can be far from the exact one there.",
 ]

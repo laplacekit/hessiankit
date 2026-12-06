@@ -2,7 +2,8 @@
 
 The setup of laplacekit issue #17: a 784-256-128-10 MLP trained for 2 epochs with Adam,
 then the Hessian approximation over 5,000 training images in batches of 500, with the exact
-categorical output factors, in float32 on the CPU. Each method runs in a fresh subprocess, so
+categorical output factors, in float32 on the CPU; the front door's `hk.diagonal` runs too,
+with its default float64 sums. Each method runs in a fresh subprocess, so
 its peak resident memory is its own; the time is the median of 3 runs. BackPACK's
 `DiagGGNExact` runs too when `backpack` is importable.
 
@@ -36,7 +37,13 @@ import hessiankit as hk
 N_FIT = 5000
 BATCH = 500
 LAYERS = ["1", "3", "5"]
-METHODS = ["baseline", "hessiankit diagonal", "hessiankit KFAC", "BackPACK DiagGGNExact"]
+METHODS = [
+    "baseline",
+    "hessiankit diagonal",
+    "hessiankit KFAC",
+    "hk.diagonal, float64 sums",
+    "BackPACK DiagGGNExact",
+]
 
 
 def mlp() -> nn.Sequential:
@@ -143,6 +150,20 @@ def hk_diagonal(model: nn.Module, batches: list[tuple[Tensor, Tensor]]) -> Tenso
     return torch.cat(parts)
 
 
+def hk_front_diagonal(model: nn.Module, batches: list[tuple[Tensor, Tensor]]) -> Tensor:
+    """The front door's diagonal (float64 sums, its default), flattened like `hk_diagonal`."""
+
+    result = hk.diagonal(model, batches, hk.Categorical())
+    parts = []
+
+    for name in LAYERS:
+        d = result.diagonal[name]
+        assert d.bias is not None
+        parts += [d.weight.flatten() / d.total_weight, d.bias / d.total_weight]
+
+    return torch.cat(parts).float()
+
+
 def hk_kfac(model: nn.Module, batches: list[tuple[Tensor, Tensor]]) -> None:
     """The KFAC factors (expand, exact) of all layers."""
 
@@ -188,6 +209,7 @@ def run_one(method: str, data: pathlib.Path, state: pathlib.Path, out: pathlib.P
         "baseline": lambda: None,
         "hessiankit diagonal": lambda: hk_diagonal(model, batches),
         "hessiankit KFAC": lambda: hk_kfac(model, batches),
+        "hk.diagonal, float64 sums": lambda: hk_front_diagonal(model, batches),
         "BackPACK DiagGGNExact": lambda: backpack_diagonal(model, batches),
     }
     times = []
@@ -219,10 +241,10 @@ def main() -> None:
         run_one(args.one, data, args.state, args.out)
         return
 
-    methods = METHODS[:3]
+    methods = METHODS[:4]
 
     if importlib.util.find_spec("backpack") is not None:
-        methods.append(METHODS[3])
+        methods.append(METHODS[4])
 
     with tempfile.TemporaryDirectory() as tmp:
         state = pathlib.Path(tmp) / "mlp.pt"

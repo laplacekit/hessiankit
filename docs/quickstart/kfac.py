@@ -14,7 +14,9 @@ from torch import nn
 import hessiankit as hk
 
 torch.manual_seed(0)
-model = nn.Sequential(nn.Linear(8, 16), nn.Tanh(), nn.Linear(16, 5)).double().eval()
+model = (
+    nn.Sequential(nn.Linear(8, 16), nn.Tanh(), nn.Linear(16, 5)).double().eval()
+)
 x = torch.randn(64, 12, 8, dtype=torch.float64)  # [N, T, D]
 
 
@@ -174,7 +176,7 @@ conv = hk.kfac(cnn.eval(), [(images, labels)], hk.Categorical()).kron["0"]
 print(conv.a.shape, conv.g.shape)  # [G, 1 * 3 * 3 + 1, ...], [G, 8 / G, 8 / G]
 
 # %% [markdown]
-# Group `i` holds output channels `2 i` and `2 i + 1`, and KFAC approximates its block of the GGN by `g[i] ⊗ a[i]` (over $W^2$) and the blocks between groups by zero, though the GGN's aren't.
+# Group `i` holds output channels `2 i` and `2 i + 1`, and KFAC approximates its block of the per-example average GGN by $(g_i / W) \otimes (a_i / W)$, as above, and the blocks between groups by zero, though the GGN's aren't.
 # `torch.linalg.eigh` takes a stack of matrices, so the posterior is the code above, with the outer product of the eigenvalues taken per group:
 
 # %%

@@ -197,7 +197,7 @@ For the Curvlinops convention, call `compute` with factors grouped `"columns"`.
 KFAC is an approximation of each layer's GGN block, and on conv nets its diagonal can be far from the exact one.
 On a small segmentation net (strided convolution, bilinear upsampling, 1x1 head), a UNet-like denoiser (time embedding, depthwise convolution, upsampling, skip connections) and a SAM-like mask decoder, the diagonal of $(G / W) \otimes (A / W)$ correlated with the exact GGN diagonal at -0.09 to 0.9 per layer, most layers below 0.7.
 Changing the grouping or the form didn't fix it.
-The Monte Carlo diagonal with the default 32 samples correlated at 0.97 or more with the exact one on all of them.
+The Monte Carlo diagonal with the default 32 samples correlated at 0.97 or more with the exact one on every layer but one, a bias of 4 entries, where it was 0.57.
 
 So for a diagonal Laplace posterior of a conv net, use `hk.diagonal`, not KFAC's diagonal.
 KFAC is a different approximation, with the correlations between the parameters of a layer, and whether it fits a given conv net is worth checking on a small batch against `hk.diagonal`.
@@ -241,7 +241,7 @@ Curvlinops unfolds convolution inputs with zero padding whatever the padding mod
 
 - Monte Carlo labels: create one `torch.Generator` and pass it on every step, to `hk.kfac(generator=...)` in the front door, or to the factor helpers (`hk.categorical(f, kind="mc", generator=...)`) under `hk.compute`. Without one, the front door seeds a new generator with 0 on each call, so every step draws the same labels.
 - The reuse check: `hk.compute(check_reuse=False)` skips it after the first step on a fixed architecture. It makes each call about 20% slower, and its answer doesn't change between steps. `hk.kfac` and `hk.diagonal` always run it.
-- Precision: `hk.compute` accumulates in the output's dtype unless given `dtype=`, while the front door accumulates in float64. On a float32 model, that makes the front door's exact diagonal about 1.8 times slower; pass `dtype=torch.float32` to it.
+- Precision: `hk.compute` accumulates in the output's dtype unless given `dtype=`, while the front door accumulates in float64. On a float32 model, that makes the front door's exact diagonal about 1.7 times slower; pass `dtype=torch.float32` to it.
 
 ## What isn't covered or is refused
 
@@ -263,6 +263,7 @@ Refused with an error that says what to pass instead:
 - Targets out of range for the likelihood, also with the exact Fisher (`FactorError`): a void label such as 255 or -100 needs `ignore_index=`.
 - A Fisher the likelihood can't give, such as `fisher="mc"` with `hk.FromHessian`, or `"empirical"` without targets (`FactorError`).
 - Results computed with different choices, added with `+` (`FactorError`).
-- An option where it has no effect, such as `compute(a_positions=...)` or `conv_groups=` without `kfac=` (`ConfigurationError`).
+- An option where it has no effect, such as `compute(a_positions=...)` or `conv_groups=` without `kfac=`, or `mc_samples=` with `fisher="exact"` or `"empirical"` (`ConfigurationError`).
 
 A model in training mode runs, with a `hk.HessiankitWarning` from `hk.kfac`, `hk.diagonal`, `hk.estimate` and `hk.compute`, and a note in `hk.plan`.
+So does a first batch on which a layer's output gradients are all zero, or whose weights are: `hk.kfac` has no $r$ for that layer, takes expand and warns; pass `form=` to choose.

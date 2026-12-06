@@ -388,9 +388,11 @@ report("MC far", linearized(x_far, tau_kron).softmax(-1).mean(0))
 
 # %% [markdown]
 # The accuracy doesn't move: the linearized predictive keeps the MAP's mean logits.
-# Its confidence drops, a little on the test points and more on the far ones, where the MAP network is as confident as on the data.
+# Its confidence drops, from 0.984 to 0.859 on the test points and from 0.985 to 0.791 on the far ones, where the MAP network is as confident as on the data.
 # A ReLU network's features grow away from the data, and with them $J(x)$ and $V(x)$ ([Kristiadi et al., 2020](https://arxiv.org/abs/2002.10118)).
-# The probit approximates the Monte Carlo average, and here it is a bit more confident.
+# On the test points the drop costs NLL, which rises from 0.025 to 0.160: the MAP gets 99% of them right, so any doubt about those is paid for.
+# The far points have no labels to pay for it, and there the lower confidence is what we want.
+# The probit approximates the Monte Carlo average, but it is clearly more confident here, 0.924 against 0.859 on the test points, with an NLL of 0.087.
 #
 # ## Sampling the weights
 #
@@ -415,7 +417,7 @@ for scale in (10, 100):
 # %% [markdown]
 # With the tuned $\tau$, the sampled predictive is far too uncertain on the test points, the very data the network fits well.
 # The GGN posterior is a Gaussian for the linearized network, and its samples reach far enough from $\theta_\text{MAP}$ that the real network no longer behaves like its linearization: other ReLUs switch on and off, and the logits move far from the MAP's.
-# A prior a hundred times stronger keeps the samples close enough, at the price of a smaller variance everywhere.
+# A prior ten times stronger keeps the samples close enough to give about the probit's NLL (0.101 against 0.087), and a hundred times stronger gives about the MAP's (0.028 against 0.025), at the price of a smaller variance everywhere.
 # So weight sampling needs its own $\tau$, tuned on a validation set, say, and the marginal likelihood's choice is too small for it, while the linearized predictive works with that choice as it is.
 #
 # ## A per-pixel variance map
