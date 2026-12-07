@@ -202,58 +202,6 @@ print(total.kron["2"].total_weight)
 # `compute` calls `empirical` before it returns, so it sees the current `yb` either way.
 # The default argument `yb=yb` binds the current labels anyway, in case the function is kept and called later.
 #
-# ## A Kronecker Laplace posterior
-#
-# The posterior precision of a layer is the Kronecker product of the two averaged factors, times the number of data points, plus the prior precision.
-# Eigendecomposing the two factors diagonalizes the precision, so we never form the full matrix (see the math below).
-# We take the last layer, with the weight and bias side by side as one `[D_out, D_in + 1]` matrix:
-
-# %%
-tau = 1.0
-kron = total.kron["2"]
-n_data = kron.total_weight
-
-lam_a, q_a = torch.linalg.eigh(kron.a / kron.total_weight)
-lam_g, q_g = torch.linalg.eigh(kron.g / kron.total_weight)
-precision = n_data * torch.outer(lam_g, lam_a) + tau  # [D_out, D_in + 1]
-
-# Posterior variance of each entry of [W, b]: the diagonal of the inverse.
-variance = (q_g**2) @ precision.reciprocal() @ (q_a**2).T
-print(variance.shape)
-
-# %% [markdown]
-# We check it against the dense matrix, which is cheap for this layer:
-
-# %%
-dense = n_data * torch.kron(kron.g, kron.a) / kron.total_weight**2
-dense = dense + tau * torch.eye(dense.shape[0], dtype=dense.dtype)
-dense_variance = torch.linalg.inv(dense).diagonal().reshape(variance.shape)
-print(torch.allclose(variance, dense_variance))
-
-# %% [markdown]
-# Samples come the same way: draw a standard normal of shape `[D_out, D_in + 1]`, divide it by the square root of the eigenvalues, and rotate it back with both eigenbases.
-
-# %%
-layer = model[2]
-mean = torch.cat([layer.weight, layer.bias[:, None]], 1).detach()
-
-z = torch.randn(4, *precision.shape, dtype=torch.float64)
-samples = mean + q_g @ (z / precision.sqrt()) @ q_a.T
-print(samples.shape)  # 4 samples of [W, b]
-
-# %% [markdown]
-# ::: {.callout-note collapse="true" title="The math"}
-# With $N$ data points, total weight $W$ and a prior $\mathcal{N}(0, \tau^{-1} I)$, the posterior precision of a layer is
-#
-# $$
-# N \Big(\frac{G}{W}\Big) \otimes \Big(\frac{A}{W}\Big) + \tau I .
-# $$
-#
-# The eigendecompositions $A/W = Q_A \Lambda_A Q_A^\top$ and $G/W = Q_G \Lambda_G Q_G^\top$ diagonalize it: its eigenvalues are $N \lambda^G_i \lambda^A_j + \tau$, with eigenvectors $q^G_i \otimes q^A_j$.
-# The variance of entry $(i, j)$ of $[W, b]$ is $\sum_{k,l} (Q_G)_{ik}^2 (Q_A)_{jl}^2 / (N \lambda^G_k \lambda^A_l + \tau)$, which is the line `(q_g**2) @ precision.reciprocal() @ (q_a**2).T`.
-# A sample is $\theta_\text{MAP} + Q_G (Z \oslash \sqrt{P}) Q_A^\top$, with $Z$ standard normal and $P$ the matrix of eigenvalues.
-# :::
-#
 # ## Grouped convolutions
 #
 # A grouped convolution gives each group of channels its own weights, so **hessiankit** gives each group its own `a` and `g`, along a leading group axis `[G, ...]`.
@@ -274,19 +222,17 @@ print(conv.a.shape, conv.g.shape)  # [G, 1 * 3 * 3 + 1, ...], [G, 8 / G, 8 / G]
 
 # %% [markdown]
 # Group `i` holds output channels `2 i` and `2 i + 1`, and KFAC approximates its block of the per-example average GGN by $(g_i / W) \otimes (a_i / W)$, as above, and sets the blocks between groups to zero, although the GGN's aren't zero.
-# `torch.linalg.eigh` takes a stack of matrices, so the posterior is the code above, with the outer product of the eigenvalues taken per group:
+# We compare it with the exact block of the layer, which `hk.dense` gives with the entries between the groups:
 
 # %%
-lam_a, q_a = torch.linalg.eigh(conv.a / conv.total_weight)
-lam_g, q_g = torch.linalg.eigh(conv.g / conv.total_weight)
-precision = conv.total_weight * lam_g[:, :, None] * lam_a[:, None, :] + tau
-variance = (q_g**2) @ precision.reciprocal() @ (q_a**2).mT  # [G, 8 / G, 10]
-
-# The groups' rows, in order, are the rows of [W, b].
 blocks = [torch.kron(g, a) for g, a in zip(conv.g, conv.a, strict=True)]
-dense = torch.block_diag(*blocks) / conv.total_weight
-dense = dense + tau * torch.eye(dense.shape[0], dtype=dense.dtype)
-print(torch.allclose(variance.flatten(), torch.linalg.inv(dense).diagonal()))
+approx = torch.block_diag(*blocks) / conv.total_weight  # [80, 80]
+
+data = [(images, labels)]
+exact = hk.dense(cnn, data, hk.Categorical(), layers=["0"]).dense["0"].matrix
+
+error = torch.linalg.norm(approx - exact) / torch.linalg.norm(exact)
+print(f"relative error {error:.2f}")
 
 # %% [markdown]
 # Curvlinops 3.0.1 instead averages the inputs over the groups and keeps one `g` for all output channels; `hk.KFAC(conv_groups="average")` gives that.

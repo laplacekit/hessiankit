@@ -134,19 +134,9 @@ heatmaps({
 })  # fmt: skip
 
 # %% [markdown]
-# With a prior $\mathcal{N}(0, \tau^{-1} I)$, the posterior precision of the layer is the block divided by its total weight, times the number of data points, plus $\tau$.
-# We invert it directly:
-
-# %%
-tau = 1.0
-n_data = block.total_weight
-eye = torch.eye(len(block.matrix), dtype=torch.float64)
-
-precision = n_data * block.matrix / block.total_weight + tau * eye
-variance = torch.linalg.inv(precision).diagonal().reshape(wb.shape)
-print(variance.shape)
-
-# %% [markdown]
+# The whole error comes from the blocks between the layers, which every factorization drops.
+# [Approximation error](error.py) adds the error within each block, for the diagonal, KFAC, EKFAC and low-rank.
+#
 # ::: {.callout-note collapse="true" title="The math"}
 # For a layer with input $x_{n,t}$ (a 1 appended for the bias) and output gradient $d_{n,t,e}$ at position $t$ of example $n$ along output factor $e$, with sign $s_{n,e}$, the gradient matrix is $g_{n,e} = \sum_t d_{n,t,e}\, x_{n,t}^\top$, and the block is
 #
@@ -155,7 +145,6 @@ print(variance.shape)
 # $$
 #
 # the GGN block of the weighted loss, summed over the data, with $\operatorname{vec}$ row by row.
-# With $N$ data points and total weight $W$, the posterior precision is $N B / W + \tau I$.
 # :::
 #
 # ## Memory

@@ -194,7 +194,7 @@ signed = hk.compute(reg, None, xr, t_factors, layers=["0", "2"], diagonal=True)
 print((signed.diagonal["2"].weight < 0).sum().item(), "negative entries")
 
 # %% [markdown]
-# For a Laplace posterior, use the GGN or a Fisher instead: they are positive semidefinite.
+# When a positive semidefinite matrix is needed, use the GGN or a Fisher instead.
 #
 # ## Models that return more than a tensor
 #

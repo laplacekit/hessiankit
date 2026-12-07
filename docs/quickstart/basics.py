@@ -58,21 +58,28 @@ print(result.fisher, result.mc_samples, result.form)
 # The result also records the Fisher, the number of Monte Carlo samples and the KFAC form it used.
 # Without `layers=`, `hk.kfac` also leaves out some trainable parameters and lists them the same way: those of an `nn.Embedding`, which has no built-in layer rule, or the trainable bias of a frozen layer.
 #
-# ## A diagonal Laplace posterior
+# ## The diagonal
 #
 # `hk.diagonal` takes the same arguments, except `form`, and gives the exact diagonal of the GGN, summed over the batches.
-# With a Gaussian prior of precision $\tau$, the diagonal of the posterior precision is that sum plus $\tau$, and the posterior variance is one over it:
+# KFAC's block has a diagonal too, the outer product of the diagonals of $G$ and $A$, divided by $W$.
+# With $d$ the exact diagonal and $\hat d$ KFAC's, we measure how far apart they are with the relative error $\lVert d - \hat d \rVert / \lVert d \rVert$:
 
 # %%
-diag = hk.diagonal(model, batches, likelihood)
+d = hk.diagonal(model, batches, likelihood).diagonal["2"]
+exact = torch.cat(
+    [d.weight, d.bias[:, None]], 1
+)  # [D_out, D_in + 1], as KFAC's
 
-tau = 1.0
-variance = {
-    name: (d + tau).reciprocal() for name, d in diag.by_parameter().items()
-}
-print(variance["2.weight"][0])
+kron = hk.kfac(model, batches, likelihood).kron["2"]
+approx = torch.outer(kron.g.diagonal(), kron.a.diagonal()) / kron.total_weight
+
+error = torch.linalg.norm(approx - exact) / torch.linalg.norm(exact)
+print(f"relative error {error:.2f}")
 
 # %% [markdown]
+# On this small MLP, KFAC's diagonal is close to the exact one.
+# On conv nets it can be far off ([Conventions](../conventions.qmd#kfac-on-convolutional-nets)), and `hk.diagonal` is the one to take.
+#
 # ::: {.callout-note collapse="true" title="The math"}
 # For example $n$ with output $f_n$, let $J_n = \partial f_n / \partial \theta$ and $H_n$ the Hessian of the loss in $f_n$.
 # The GGN of the loss summed over the data is $G = \sum_n J_n^\top H_n J_n$.
@@ -83,7 +90,6 @@ print(variance["2.weight"][0])
 # KFAC approximates the block of $G$ of one layer by $G_\ell \otimes A_\ell$, from the layer's inputs and output gradients.
 # When a layer has several positions per example (tokens, pixels), the expand form treats the positions as examples, and the reduce form sums them first ([Eschenhagen et al., 2023](https://arxiv.org/abs/2311.00636)).
 # With one output position per example, `hk.kfac` picks per layer: reduce where the positions add up in the output (a pooled CNN), expand elsewhere, since reduce cancels to zero when positions enter the output with opposite signs. With several output positions (tokens, pixels) it takes expand.
-# With a prior $\mathcal{N}(0, \tau^{-1} I)$, the Laplace posterior is $\mathcal{N}(\theta_\text{MAP}, (G + \tau I)^{-1})$.
 # :::
 #
 # `hk.kfac`, `hk.diagonal`, `hk.ekfac`, `hk.dense` and `hk.estimate` are the one-call functions: each takes all the batches in one call and makes its choices from the likelihood, the shape of the output and, for KFAC's form, the output gradients on the first batch. `hk.plan` reports those choices.
@@ -91,3 +97,5 @@ print(variance["2.weight"][0])
 # [Calling `hk.compute`](by_hand.py) shows the function underneath, where we make every choice ourselves.
 #
 # The pages under Hessian type go through what we approximate (the GGN, the Fisher, the empirical Fisher, any loss), and those under Hessian factorization how we store each layer's block (the diagonal, KFAC, EKFAC, dense blocks, low-rank).
+# [Approximation error](error.py) compares them all with the exact GGN of a small network.
+# [**laplacekit**](https://laplacekit.org) builds the Laplace approximation on top of these results.

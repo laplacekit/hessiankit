@@ -185,8 +185,8 @@ QUICKSTART = [
     (
         "More",
         [
+            "quickstart/error.py",
             "quickstart/masks.py",
-            "quickstart/predictions.py",
             "quickstart/by_hand.py",
             "quickstart/differentiating.py",
             "conventions.qmd",
@@ -206,15 +206,10 @@ def test_quickstart_sidebar_by_hessian_type_and_factorization():
     assert layout == QUICKSTART
 
 
-@pytest.mark.parametrize("name", ["classifier", "llm", "segmentation", "diffusion"])
-def test_use_cases_link_to_predictions(name):
-    assert "](../quickstart/predictions.py" in (DOCS / "use_cases" / f"{name}.py").read_text()
-
-
 # Mentions of laplacekit on hessiankit's own pages: each must link to laplacekit's site,
 # so a reader never takes it for this library. Count per page.
 LAPLACEKIT_LINK = re.compile(r"\[\*\*laplacekit\*\*\]\(https://laplacekit\.org[^)]*\)")
-ALLOWED_LAPLACEKIT = {"quickstart/predictions.py": 2}
+ALLOWED_LAPLACEKIT = {"quickstart/basics.py": 1}
 
 
 @pytest.mark.parametrize("page", PAGES, ids=lambda p: f"{p.parent.name}/{p.name}")
@@ -225,6 +220,35 @@ def test_laplacekit_only_where_meant(page):
 
     assert "laplacekit" not in LAPLACEKIT_LINK.sub("", text).lower()
     assert linked == ALLOWED_LAPLACEKIT.get(name, 0)
+
+
+# hessiankit gives Hessian approximations; posteriors and predictions are laplacekit's.
+# Only the sentences that say so may name them.
+NO_POSTERIOR = re.compile(r"posterior|predictive|marginal.likelihood", re.IGNORECASE)
+SCOPE_SENTENCES = {
+    "README.md": [
+        "<code><b>hessiankit</b></code> gives the Hessian approximation, not the posterior"
+        " or the predictions",
+    ],
+}
+NO_POSTERIOR_FILES = [
+    *PAGES,
+    DOCS / "conventions.qmd",
+    DOCS / "index.qmd",
+    DOCS / "why.qmd",
+    ROOT / "README.md",
+]
+
+
+@pytest.mark.parametrize("path", NO_POSTERIOR_FILES, ids=lambda p: p.relative_to(ROOT).as_posix())
+def test_no_posterior_on_pages(path):
+    text = path.read_text()
+
+    for sentence in SCOPE_SENTENCES.get(path.name, []):
+        assert sentence in text
+        text = text.replace(sentence, "")
+
+    assert NO_POSTERIOR.findall(text) == []
 
 
 @pytest.mark.parametrize("name", USE_CASES)
@@ -250,7 +274,7 @@ def test_llms_txt_common_tasks_and_gotchas():
     tasks = " ".join(module.COMMON_TASKS)
     gotchas = " ".join(module.GOTCHAS)
 
-    for needle in ("Gaussian(sigma=", "llm", '(b["x"], b["y"])', "predictions", "Categorical"):
+    for needle in ("Gaussian(sigma=", "llm", '(b["x"], b["y"])', "error.py", "Categorical"):
         assert needle in tasks
 
     for needle in ("eval()", "(inputs, targets)", "uncovered", "EXACT_MAX_PASSES", "reduce"):

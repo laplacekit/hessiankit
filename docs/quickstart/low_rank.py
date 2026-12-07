@@ -164,17 +164,12 @@ heatmaps({
 
 # %% [markdown]
 # Signed blocks, from a loss that isn't convex ([Any loss](any_loss.py)), are ranked by $|\lambda|$, and their values keep their signs.
-# [From factors to predictions](predictions.py#dense-blocks-and-low-rank) takes a low-rank posterior through to the predictive.
+# [Approximation error](error.py) compares low-rank blocks across both layers with the other factorizations.
 #
 # ::: {.callout-note collapse="true" title="The math"}
 # Write the block of layer $\ell$, summed over the data, as $B_\ell = \sum_i \lambda_i u_i u_i^\top$.
 # From the dense block, the $\lambda_i$ and $u_i$ come from `torch.linalg.eigh`.
 # From EKFAC, the block is EKFAC's $Q \operatorname{diag}(\lambda^*) Q^\top$ with $Q = Q_G \otimes Q_A$, so the eigenvalues are the entries of `scale` and the eigenvector of entry $(i, j)$ is $q^G_i \otimes q^A_j$.
 # `hk.low_rank` keeps the $k$ largest $|\lambda_i|$ of all layers together, $B_\ell \approx U_\ell \operatorname{diag}(\lambda_\ell) U_\ell^\top$.
-# With $N$ data points, total weight $W$ and a prior $\mathcal{N}(0, \tau^{-1} I)$, the posterior precision of the layer is $U \operatorname{diag}(N \lambda / W) U^\top + \tau I$.
-# Its inverse needs no $P \times P$ solve:
-#
-# $$
-# \Big(U \operatorname{diag}(\mu) U^\top + \tau I\Big)^{-1} = \frac{1}{\tau} \Big(I - U \operatorname{diag}\Big(\frac{\mu}{\mu + \tau}\Big) U^\top\Big), \qquad \mu = N \lambda / W .
-# $$
+# The error of the top $k$ of one block is $\sqrt{\sum_{i > k} \lambda_i^2} \big/ \sqrt{\sum_i \lambda_i^2}$ in Frobenius norm, the smallest of any rank-$k$ matrix (Eckart and Young).
 # :::

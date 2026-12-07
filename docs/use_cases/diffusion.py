@@ -5,7 +5,7 @@
 # ---
 #
 # A Laplace approximation on a diffusion model's denoiser gives a variance for every pixel of its prediction, which can be carried through the sampling loop.
-# **hessiankit** gives it the Hessian approximation; [From factors to predictions](../quickstart/predictions.py#a-per-pixel-variance-map) builds the per-pixel variance.
+# **hessiankit** gives it the Hessian approximation.
 # The denoiser predicts the noise in a noisy image, with a squared-error loss, so its likelihood is a Gaussian over the channels of every pixel.
 
 # %%
@@ -97,7 +97,7 @@ print(f"exact KFAC vs exact diagonal: {corr(exact, ggn):.3f}")
 # With four samples per pixel, the default matches the exact KFAC on this layer (a correlation of 1.000 to three digits).
 # The exact KFAC and the exact diagonal correlate at 0.73 on this layer, and that gap is the error of KFAC's approximation itself.
 # It is one measurement on one small model: on conv nets with strides, depthwise convolutions and upsampling, a denoiser among them, we measured correlations from -0.09 to 0.9 per layer ([Conventions](../conventions.qmd#kfac-on-convolutional-nets)).
-# So for a diagonal posterior, take `hk.diagonal`; with 32 Monte Carlo samples per pixel, it takes 32 backward passes per batch.
+# So for the GGN diagonal, take `hk.diagonal`; with 32 Monte Carlo samples per pixel, it takes 32 backward passes per batch.
 #
 # ::: {.callout-note collapse="true" title="The math"}
 # With the loss $\frac{1}{2 \sigma^2} \lVert \epsilon - \hat\epsilon_\theta(x_t, t) \rVert^2$ per image, the Hessian in the output is $I / \sigma^2$, so the GGN is $\sigma^{-2} \sum_n J_n^\top J_n$.

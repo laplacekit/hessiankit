@@ -16,9 +16,9 @@ Here is what that means, next to what optimization and geometry libraries do.
 | The Hessian once, at a fixed point (the MAP), over the whole dataset | Every step, on one batch | Spectra, traces |
 | Exact sums over the data, deterministic, in float64 when asked | Running averages, damping, float32 | Matrix-free products |
 | Positive semidefinite approximations (GGN, Fisher) by default | The Fisher or the GGN too, damped | The Hessian |
-| The unscaled sum, which the posterior scales and inverts | Inverse updates inside the library | Eigenvalues only |
+| The unscaled sum, left to the caller | Inverse updates inside the library | Eigenvalues only |
 | Masks, per-example weights, sequence outputs, many outputs (vocabularies, pixels) | The mean loss over a batch | The mean loss over a batch |
-| Differentiable when asked (marginal-likelihood training) | No gradients through the statistics | |
+| Differentiable in the parameters when asked | No gradients through the statistics | |
 
 So `compute` returns sums with the total weight of the examples included, never averages, and never inverts or damps anything.
 It never runs a data loop either: we give it one batch at a time and add the results.

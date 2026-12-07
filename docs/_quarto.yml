@@ -94,10 +94,10 @@ website:
               href: quickstart/low_rank.py
         - section: More
           contents:
+            - text: Approximation error
+              href: quickstart/error.py
             - text: Masks and weights
               href: quickstart/masks.py
-            - text: From factors to predictions
-              href: quickstart/predictions.py
             - text: Calling hk.compute
               href: quickstart/by_hand.py
             - text: Differentiating

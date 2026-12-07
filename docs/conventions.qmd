@@ -198,11 +198,6 @@ A grouped convolution gets the full gradient matrix `[C_out, ...]`, so the block
 `hk.low_rank(blocks, k)` takes `result.ekfac` or `result.dense` and keeps the $k$ eigenpairs of largest $|\lambda|$ over all the given layers together, so a layer can get none.
 For layer $\ell$, $B_\ell \approx U_\ell \operatorname{diag}(\lambda_\ell)\, U_\ell^\top$, with `LayerLowRank.vectors` $U_\ell$, `[P, k_l]` with orthonormal columns in the gradient-matrix order, and `values` $\lambda_\ell$, sums not divided by $W$, with their signs.
 From EKFAC, $\lambda$ are the entries of `scale` and the vector of entry $(i, j)$ is $q^G_i \otimes q^A_j$ (zero outside its group when the bases are per group); from dense blocks, $\lambda$ and $U$ come from `torch.linalg.eigh`, in at least float32.
-With $\mu_\ell = N \lambda_\ell / W$, the posterior precision of a layer is $U_\ell \operatorname{diag}(\mu_\ell)\, U_\ell^\top + \tau I$, with inverse
-
-$$
-\frac{1}{\tau} \Big(I - U_\ell \operatorname{diag}\Big(\frac{\mu_\ell}{\mu_\ell + \tau}\Big) U_\ell^\top\Big) .
-$$
 
 ## Masks and weights
 
@@ -266,7 +261,7 @@ On a small segmentation net (strided convolution, bilinear upsampling, 1x1 head)
 Changing the grouping or the form didn't fix it.
 The Monte Carlo diagonal with the default 32 samples correlated at 0.97 or more with the exact one on every layer but one, a bias of 4 entries, where it was 0.57.
 
-So for a diagonal Laplace posterior of a conv net, use `hk.diagonal`, not KFAC's diagonal.
+So for the GGN diagonal of a conv net, use `hk.diagonal`, not KFAC's diagonal.
 KFAC keeps the correlations between the parameters of a layer, which a diagonal drops; whether it fits a given conv net is worth checking on a small batch against `hk.diagonal`.
 
 ## Curvlinops and BackPACK
@@ -280,13 +275,13 @@ Its eigenbases are those of `hk.EKFAC.from_kfac` up to signs, and up to a rotati
 On a grouped convolution it averages the patches over the groups in the second pass too, so its scale isn't the GGN's diagonal there.
 
 BackPACK 1.7, as laplace-torch 0.5 uses it: `DiagGGNExact` and **hessiankit**'s diagonal are the same numbers.
-For linear layers, laplace-torch's Kronecker posterior is the same from BackPACK's factors and from **hessiankit**'s, to machine precision.
+For linear layers, the Kronecker factors laplace-torch gets from BackPACK give the same Kronecker product as **hessiankit**'s, to machine precision.
 For convolutions it isn't, since BackPACK mixes the two forms.
 Its `G` of a `Conv2d` is reduce's, the output gradients summed over the positions before the outer product, and its `A` is $\frac{1}{N} \sum_n \sum_t x_{n,t} x_{n,t}^\top$, the inputs summed, not averaged, over the positions.
 Without masks, that is $T / N$ times expand's `a`.
 So BackPACK's block of a conv layer is about $T$ times the coherence $r$ times **hessiankit**'s expand block, which explains the factors of 115 and 6 between the traces that a laplace-torch user measured on a small conv net.
 To reproduce BackPACK with **hessiankit**, take `g` from `hk.compute(..., kfac="reduce")` and $T$ times `a` from `kfac="expand"`, plus the factor 2 of `MSELoss` for regression.
-**hessiankit**'s convolution factors are Curvlinops' (with `conv_groups="average"` for grouped ones), so switching a laplace-torch conv model from BackPACK's KFAC to **hessiankit**'s changes its posterior.
+**hessiankit**'s convolution factors are Curvlinops' (with `conv_groups="average"` for grouped ones), so switching a laplace-torch conv model from BackPACK's KFAC to **hessiankit**'s changes its Kronecker factors.
 
 | **hessiankit** | Curvlinops 3.0.1 | BackPACK 1.7 |
 |---|---|---|

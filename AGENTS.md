@@ -11,7 +11,7 @@ one that serves the Laplace approximation over the one that serves optimization
 or geometry research. In practice: the approximation once, at the MAP, summed
 exactly over the whole dataset; deterministic, in float64 when asked; GGN and
 Fisher by default, so the result is positive semidefinite; the raw statistic,
-which the posterior inverts and scales; masks, per-example weights, sequence
+an unscaled sum left to the caller; masks, per-example weights, sequence
 outputs and many outputs; differentiable when asked. The user is anyone
 fitting a Laplace approximation in PyTorch, laplacekit among them, and the
 library never imports laplacekit.
@@ -117,22 +117,18 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   subclass is left out under `layers=None` and warns when named.
   `tests/test_low_precision.py` checks the one-call functions against
   float64 with the same rounded weights.
-- **Results are sums, not posteriors.** Divide by `total_weight` for the
-  per-example average. A Laplace posterior's precision is
-  `n_data * sum / total_weight + tau` for the diagonal, and
-  `n_data * (G / W) ⊗ (A / W) + tau * I` for KFAC, `W` the `total_weight`
-  (per group for a grouped convolution). The docs page "From factors to
-  predictions" builds the posterior and the linearized predictive in plain
-  torch, each checked against the dense matrices of a small model. For a diagonal
-  posterior of a conv net, use `hk.diagonal`, not KFAC's diagonal.
+- **Results are sums.** Divide by `total_weight` for the per-example
+  average (per group for a grouped convolution). The docs page
+  "Approximation error" compares every factorization and Hessian type with
+  the exact GGN of a small model. For the GGN diagonal of a conv net, use
+  `hk.diagonal`, not KFAC's diagonal.
 - **EKFAC:** `hk.ekfac` runs `hk.kfac`, then `hk.estimate` with
   `hk.EKFAC.from_kfac(result.kron)`: KFAC's eigenbases `qa`, `qg` and `scale`,
   the GGN's diagonal in them (`result.ekfac[name]`, a `LayerEKFAC`). Both
   passes take the same layers, Fisher, `mc_samples` (`MC_SAMPLES["ekfac"]`,
   32) and draws (a given generator's state is restored before the second
   pass), so `batches` must be a list or a `DataLoader`; an iterator raises.
-  No `create_graph`. The precision is
-  `(Q_G ⊗ Q_A) diag(n_data * scale / W + tau) (Q_G ⊗ Q_A)^T`.
+  No `create_graph`. The block is `(Q_G ⊗ Q_A) diag(scale) (Q_G ⊗ Q_A)^T`.
 - **Dense blocks:** `hk.dense` takes `hk.kfac`'s keywords minus `form` and
   gives `result.dense[name]`, a `LayerDense` whose `matrix` `[P, P]` is in the
   gradient-matrix order. It takes signed factors. Before any data it raises

@@ -62,7 +62,7 @@ print(reduce.kron["2"].g)
 print(caught[-1].message)
 
 # %% [markdown]
-# A zero $G$ would leave the head's posterior at the prior, as if the data carried no information about it.
+# A zero $G$ makes KFAC's block of the head zero, as if the loss didn't depend on the head's weights.
 # The output's shape alone can't show this, so `hk.kfac` computes `r` on the first batch.
 #
 # `hk.diagonal` is exact and has no form to choose, so we use it as a check.

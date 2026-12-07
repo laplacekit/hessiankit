@@ -60,20 +60,6 @@ for xb in batches:
 print(total.diagonal["2"].total_weight)
 
 # %% [markdown]
-# ## A diagonal Laplace posterior
-#
-# The GGN of the summed loss is the sum we got, so with a Gaussian prior of precision $\tau$ the diagonal posterior precision is that sum plus $\tau$.
-# The posterior variance is one over it:
-
-# %%
-tau = 1.0
-
-variance = {
-    name: (d.weight + tau).reciprocal() for name, d in total.diagonal.items()
-}
-print(variance["2"][0])
-
-# %% [markdown]
 # ::: {.callout-note collapse="true" title="The math"}
 # For example $n$ with output $f_n$, let $J_n = \partial f_n / \partial \theta$ and let $v_{n,1}, \dots, v_{n,E}$ be the output factors, so that $\sum_e s_{n,e} v_{n,e} v_{n,e}^\top = H_n$ is the Hessian of the loss in $f_n$.
 # The GGN of the loss summed over the batch is
@@ -86,9 +72,6 @@ print(variance["2"][0])
 # Each $J_n^\top v_{n,e}$ is a per-example gradient.
 # For a linear layer with input $x_n$ and output gradient $d_{n,e}$, that gradient is $d_{n,e} x_n^\top$, so its square is $d_{n,e}^2 (x_n^2)^\top$.
 # One backward pass per output factor gives every $d_{n,e}$ of the batch at once, and the hooks give $x_n$.
-#
-# With a prior $\mathcal{N}(0, \tau^{-1} I)$, the Laplace posterior is $\mathcal{N}(\theta_\text{MAP}, (G + \tau I)^{-1})$.
-# Keeping only the diagonal of $G$ makes the inverse entry-wise.
 # :::
 #
 # ## How fast

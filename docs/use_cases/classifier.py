@@ -6,7 +6,6 @@
 #
 # A Laplace approximation turns a trained classifier into a Bayesian one, which is less overconfident away from its data.
 # **hessiankit** gives it the Hessian approximation at the MAP estimate, here for a small CNN.
-# [From factors to predictions](../quickstart/predictions.py) takes it from there to a posterior and predictions.
 
 # %%
 import torch
@@ -76,5 +75,5 @@ print(torch.allclose(head.weight, weight), torch.allclose(head.bias, bias))
 # - Only the last layer, as in last-layer Laplace: `layers=["8"]`.
 # - More than 64 classes switch the Fisher to Monte Carlo, with four samples per example for KFAC and 32 for the diagonal; pass `mc_samples=` for more, or `fisher="exact"` for one backward pass per class.
 # - Frozen layers are left out by default. To leave out trainable ones, list the layers you want.
-# - For a diagonal posterior, take `hk.diagonal`, not the diagonal of KFAC: on conv nets the two can be far apart ([Conventions](../conventions.qmd#kfac-on-convolutional-nets)).
+# - For the GGN diagonal, take `hk.diagonal`, not the diagonal of KFAC: on conv nets the two can be far apart ([Conventions](../conventions.qmd#kfac-on-convolutional-nets)).
 # - `form="expand"` treats each pixel as an example on every layer. It is what `hk.kfac` picks by itself when the classifier has no pool and the pixels feed the head through a `Flatten`, where their gradients don't add up; [Conventions](../conventions.qmd#kfac-form) has the numbers.

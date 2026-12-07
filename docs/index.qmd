@@ -54,9 +54,9 @@ So whenever there is more than one way to do something, we pick the one that ser
 We approximate the Hessian once, at the MAP estimate.
 We get the exact sum over the batches, with the total weight of the examples included.
 The sums are deterministic, and `hk.kfac`, `hk.diagonal`, `hk.ekfac` and `hk.dense` add them up in float64 by default.
-The built-in likelihoods give the GGN and the Fisher, which are positive semidefinite, so a posterior can invert them.
+The built-in likelihoods give the GGN and the Fisher, which are positive semidefinite.
 A loss Hessian that isn't positive semidefinite goes in through `hk.from_dense`, `hk.FromHessian` or `hk.FromLoss`.
-Scaling and inverting are left to the posterior.
+The result is an unscaled sum, and what to do with it is up to the caller.
 
 ## Install
 

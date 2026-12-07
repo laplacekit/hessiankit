@@ -23,10 +23,9 @@ START = [
     "Start with Basics: `print(hk.plan(model, batch, likelihood))` shows what",
     "`hk.kfac(model, batches, likelihood)` or `hk.diagonal(...)` will compute,",
     "and why. **hessiankit** returns Hessian approximations (sums over the",
-    "data, with their total weight), not posteriors or predictions: From",
-    "factors to predictions builds both in plain torch. Use cases has one page",
-    "per kind of model. A new approximation is a `Reduction`: see Your own",
-    "approximation.",
+    "data, with their total weight); Approximation error compares them with",
+    "the exact GGN. Use cases has one page per kind of model. A new",
+    "approximation is a `Reduction`: see Your own approximation.",
 ]
 
 # One line per task: what to pass, and the page that shows it.
@@ -45,9 +44,8 @@ COMMON_TASKS = [
     ' `batches = ((b["x"], b["y"]) for b in loader)`; batches are'
     " `(inputs, targets)` or `(inputs, targets, weights)`.",
     '- Last-layer Laplace: `layers=["<name of the last layer>"]`.',
-    "- A posterior and predictions (linearized, probit, Monte Carlo,"
-    " per-pixel variance): see From factors to predictions"
-    " (quickstart/predictions.py).",
+    "- How far each factorization and Hessian type is from the exact GGN:"
+    " see Approximation error (quickstart/error.py).",
     "- EKFAC (KFAC's eigenbases, the GGN's diagonal in them, exact trace):"
     " `hk.ekfac(model, batches, likelihood)`, two passes, so `batches` is a"
     " list or a `DataLoader`. See EKFAC (quickstart/ekfac.py).",
@@ -85,12 +83,9 @@ GOTCHAS = [
     " pairs, attention keys). `result.kron[name].form` records it.",
     "- Hugging Face causal-LM labels are unshifted: shift them (label `t` is"
     " token `t + 1`) before passing them, or every mask is one token off.",
-    "- Results are sums: divide by `total_weight` for the per-example average."
-    " For a posterior, the precision is `n_data * sum / total_weight + tau`"
-    " for the diagonal, and `n_data * (G / W) ⊗ (A / W) + tau * I` for KFAC,"
-    " `W` the `total_weight` (per group for a grouped convolution). For"
-    " EKFAC it is `(Q_G ⊗ Q_A) diag(n_data * scale / W + tau) (Q_G ⊗ Q_A)ᵀ`.",
-    "- For a diagonal posterior of a conv net, use `hk.diagonal`: KFAC's"
+    "- Results are sums: divide by `total_weight` for the per-example average"
+    " (per group for a grouped convolution).",
+    "- For the GGN diagonal of a conv net, use `hk.diagonal`: KFAC's"
     " diagonal can be far from the exact one there.",
 ]
 
@@ -115,23 +110,22 @@ DESCRIPTIONS = {
     " `hk.compute`: several positions, signed factors, models that return"
     " more than a tensor.",
     "quickstart/kfac.py": "KFAC (`hk.kfac`): its factors, expand and"
-    " reduce, a Kronecker Laplace posterior, grouped convolutions.",
+    " reduce, its error against the exact block, grouped convolutions.",
     "quickstart/ekfac.py": "EKFAC (`hk.ekfac`): KFAC's eigenbases with the"
-    " GGN's diagonal in them, two passes, its posterior.",
+    " GGN's diagonal in them, two passes, its error against KFAC's.",
     "quickstart/dense.py": "Dense blocks (`hk.dense`): each layer's whole GGN"
-    " block, its posterior, and the memory limit.",
+    " block, the blocks between layers, and the memory limit.",
     "quickstart/low_rank.py": "Low-rank (`hk.low_rank`): the top eigenpairs"
     " of EKFAC or dense blocks across layers.",
+    "quickstart/error.py": "The relative Frobenius error of the diagonal,"
+    " KFAC, EKFAC, dense and low-rank blocks, the Monte Carlo and the"
+    " empirical Fisher against the exact whole-network GGN.",
     "quickstart/masks.py": "Masks and per-example weights: padding, void"
     " labels, weighted examples.",
-    "quickstart/predictions.py": "From the diagonal, KFAC, EKFAC, dense or"
-    " low-rank blocks to a"
-    " posterior and linearized predictions (probit, Monte Carlo, per-pixel"
-    " variance) in plain torch, checked against the exact GGN posterior.",
     "quickstart/by_hand.py": "`hk.compute`: one batch, with every choice"
     " passed in.",
     "quickstart/differentiating.py": "Gradients through the result, for"
-    " marginal-likelihood training (`create_graph=True`).",
+    " a penalty on the GGN's trace (`create_graph=True`).",
     "quickstart/layers.py": "A `LayerRule` for a layer type without one, and"
     " how to test it.",
     "quickstart/extending.py": "A `Reduction` of one's own: the protocol,"

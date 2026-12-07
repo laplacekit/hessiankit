@@ -4,15 +4,20 @@
 # jupyter: python3
 # ---
 #
-# The Laplace approximation gives a marginal likelihood, and we tune hyperparameters with its gradient: the prior precision, the noise, or hyperparameters inside the network.
-# The marginal likelihood has the log-determinant of the GGN in it.
-# With `create_graph=True`, the results of `compute` are differentiable in the parameters, so autograd can go through that term too.
+# The GGN depends on the parameters, and some training objectives use that.
+# Sharpness and flatness regularizers, for one, add a penalty on the GGN's trace to the loss, which needs its gradient in the parameters:
+#
+# $$
+# \min_\theta \; L(\theta) + \rho \operatorname{tr} G(\theta) , \qquad
+# G(\theta) = \sum_n J_n^\top H_n J_n .
+# $$
+#
+# The trace is the sum of the GGN's diagonal.
+# With `create_graph=True`, the results of `compute` are differentiable in the parameters, so autograd can go through it.
 #
 # We fit a small regression net first.
 
 # %%
-import math
-
 import torch
 from torch import nn
 
@@ -24,21 +29,24 @@ y = torch.sin(x) + 0.1 * torch.randn_like(x)
 model = nn.Sequential(nn.Linear(1, 32), nn.Tanh(), nn.Linear(32, 1)).double()
 sigma = 0.1
 
+
+def fit_loss(params):
+    f = torch.func.functional_call(model, params, (x,))
+
+    return 0.5 * ((f - y) ** 2).sum() / sigma**2
+
+
 opt = torch.optim.Adam(model.parameters(), lr=1e-2)
 
 for _ in range(1000):
     opt.zero_grad()
-    loss = 0.5 * ((model(x) - y) ** 2).sum() / sigma**2 + 0.5 * sum(
-        (p**2).sum() for p in model.parameters()
-    )
-    loss.backward()
+    fit_loss(dict(model.named_parameters())).backward()
     opt.step()
 
 model.eval()
 
 # %% [markdown]
-# Next we write the log marginal likelihood of a diagonal Laplace posterior, with a Gaussian likelihood and the prior $\mathcal{N}(0, \delta^{-1} I)$.
-# The GGN diagonal is a separate function, so we can compute it once and reuse it:
+# `compute` gives the GGN diagonal of both layers, and we sum it:
 
 
 # %%
@@ -46,7 +54,7 @@ def factors(f):
     return hk.gaussian(f, kind="exact", sigma=sigma)
 
 
-def ggn_diagonal(params, create_graph=True):
+def ggn_trace(params, create_graph=True):
     result = hk.compute(
         model,
         params,
@@ -57,71 +65,76 @@ def ggn_diagonal(params, create_graph=True):
         create_graph=create_graph,
     )
 
-    return torch.cat(
-        [
-            t.flatten()
-            for d in result.diagonal.values()
-            for t in (d.weight, d.bias)
-        ]
-    )
-
-
-def log_marglik(params, log_delta, ggn):
-    theta = torch.cat([p.flatten() for p in params.values()])
-    delta = log_delta.exp()
-
-    f = torch.func.functional_call(model, params, (x,))
-    log_lik = -0.5 * ((y - f) ** 2).sum() / sigma**2 - y.numel() * math.log(
-        sigma * math.sqrt(2 * math.pi)
-    )
-    log_prior = (
-        -0.5 * delta * (theta**2).sum() + 0.5 * theta.numel() * log_delta
-    )
-
-    return log_lik + log_prior - 0.5 * torch.log(ggn + delta).sum()
+    return sum(d.weight.sum() + d.bias.sum() for d in result.diagonal.values())
 
 
 params = dict(model.named_parameters())
-log_delta = torch.zeros((), dtype=torch.float64, requires_grad=True)
 
-lml = log_marglik(params, log_delta, ggn_diagonal(params))
-grads = torch.autograd.grad(lml, [log_delta, *params.values()])
-print(f"log marglik {lml.item():.1f}, d/d log_delta {grads[0].item():.2f}")
-
-# %% [markdown]
-# `params` are the model's own parameters, and they require grad, so the GGN diagonal depends on them.
-# Without `create_graph`, the diagonal comes back as a constant, and the gradient in the parameters misses the log-determinant term:
-
-# %%
-plain = log_marglik(params, log_delta, ggn_diagonal(params, create_graph=False))
-plain_grads = torch.autograd.grad(plain, list(params.values()))
-
-for (name, _), g, p in zip(params.items(), grads[1:], plain_grads, strict=True):
-    print(
-        f"{name:9s} gradient norm {g.norm():8.2f}, without the graph {p.norm():8.2f}"
-    )
+trace = ggn_trace(params)
+grads = torch.autograd.grad(
+    trace, list(params.values()), materialize_grads=True
+)
+print(f"trace {trace.item():.0f}")
 
 # %% [markdown]
-# The last bias gets the same gradient either way, since the GGN doesn't depend on it.
-#
-# The gradient in `log_delta` is the same with or without the graph, because the prior precision only enters after `compute`.
-# So to tune the prior precision, we compute the diagonal once, without a graph, and step on `log_delta` alone:
+# `params` are the model's own parameters, and they require grad, so the trace depends on them.
+# We check the gradient against autograd through the dense GGN, built with `torch.func` as $\sum_n J_n^\top J_n / \sigma^2$:
 
 # %%
+from torch.func import functional_call, grad, jacrev, vmap
+
+
+def f(p, xi):
+    return functional_call(model, p, (xi[None],))[0]
+
+
+def dense_trace(p):
+    jac = vmap(jacrev(f), (None, 0))(p, x)  # [N, 1, ...] per parameter
+    J = torch.cat([j.flatten(2) for j in jac.values()], 2)  # [N, 1, P]
+    G = torch.einsum("nop,noq->pq", J, J) / sigma**2  # [P, P]
+
+    return G.trace()
+
+
 fixed = {k: v.detach() for k, v in params.items()}
-ggn = ggn_diagonal(fixed, create_graph=False)
-opt = torch.optim.Adam([log_delta], lr=1e-1)
+reference = grad(dense_trace)(fixed)
+
+for name, g in zip(params, grads, strict=True):
+    print(f"{name:9s} {torch.allclose(g, reference[name])}")
+
+# %% [markdown]
+# The GGN doesn't depend on the last bias, so autograd finds no path to it; `materialize_grads=True` gives it a zero gradient, as `torch.func` does.
+#
+# Without `create_graph`, the diagonal comes back as a constant, so the trace has no gradient:
+
+# %%
+print(ggn_trace(params, create_graph=False).requires_grad)
+
+# %% [markdown]
+# With the graph, the penalty goes into the loss like any other term.
+# We take 200 more steps on the fit loss plus $\rho$ times the trace:
+
+# %%
+rho = 1e-3
+before = fit_loss(params).item()
+opt = torch.optim.Adam(model.parameters(), lr=1e-3)
 
 for _ in range(200):
     opt.zero_grad()
-    (-log_marglik(fixed, log_delta, ggn)).backward()
+    params = dict(model.named_parameters())
+    (fit_loss(params) + rho * ggn_trace(params)).backward()
     opt.step()
 
-print(f"delta {log_delta.exp().item():.3f}")
+params = {k: v.detach() for k, v in model.named_parameters()}
+after = ggn_trace(params, create_graph=False)
+print(f"trace {trace.item():.0f} -> {after.item():.0f}")
+print(f"fit loss {before:.1f} -> {fit_loss(params).item():.1f}")
 
 # %% [markdown]
-# In marginal-likelihood training (Immer et al., 2021), the parameters step on the usual MAP loss and the hyperparameters on the marginal likelihood, so for the prior precision alone the diagonal needs no graph.
-# We need `create_graph=True` when the GGN depends on the hyperparameters through the network, as with learned invariances, where they sit inside the model, or for objectives that differentiate the GGN in the parameters themselves.
+# The trace falls by about a sixth, and the fit loss goes up by 3%.
+#
+# We need `create_graph=True` whenever something before `compute` should get a gradient through its result: the parameters, as here, or hyperparameters inside the model.
+# When nothing before `compute` needs one, `create_graph=False` saves the memory of the graph.
 #
 # ::: {.callout-note}
 # With `create_graph=True`, `compute` calls `factors` on the outputs with their graph.
@@ -131,13 +144,13 @@ print(f"delta {log_delta.exp().item():.3f}")
 # :::
 #
 # ::: {.callout-note collapse="true" title="The math"}
-# With MAP estimate $\theta$ of $P$ parameters, the Laplace approximation of the log marginal likelihood is
+# With output factors $v_{n,e}$ and signs $s_{n,e}$, so that $H_n = \sum_e s_{n,e} v_{n,e} v_{n,e}^\top$, the trace of the GGN is
 #
 # $$
-# \log p(y \mid x) \approx \log p(y \mid x, \theta) + \log p(\theta) + \frac{P}{2} \log 2\pi - \frac{1}{2} \log \det (\mathrm{GGN}(\theta) + \delta I) .
+# \operatorname{tr} G(\theta) = \sum_n \sum_e s_{n,e} \big\lVert J_n^\top v_{n,e} \big\rVert^2 ,
 # $$
 #
-# With the prior $\mathcal{N}(0, \delta^{-1} I)$, $\log p(\theta) = -\frac{\delta}{2} \lVert\theta\rVert^2 + \frac{P}{2}\log\delta - \frac{P}{2}\log 2\pi$, and the $2\pi$ terms cancel.
-# The diagonal approximation replaces the log-determinant by $\sum_i \log(h_i + \delta)$, with $h$ the GGN diagonal that `compute` returns.
-# The GGN is $\sum_n J_n^\top H_n J_n$. The Jacobians $J_n$ depend on $\theta$, and for a categorical or Bernoulli likelihood so does $H_n$; `create_graph=True` keeps both.
+# the sum of the diagonal that `compute` returns.
+# Here $H_n = I / \sigma^2$, so $\operatorname{tr} G = \sum_n \lVert J_n \rVert_F^2 / \sigma^2$.
+# The Jacobians $J_n$ depend on $\theta$, and for a categorical or Bernoulli likelihood so does $H_n$; `create_graph=True` keeps both.
 # :::

@@ -54,8 +54,7 @@ The result is the sum over all batches, with the total weight `W` of the example
 
 Call `model.eval()` first: in training mode, batch norm couples the examples and dropout makes the result random.
 
-<code><b>hessiankit</b></code> gives the Hessian approximation, not the posterior or the predictions.
-[From factors to predictions](https://hessiankit.laplacekit.org/quickstart/predictions.html) builds both in plain torch, and [<code><b>laplacekit</b></code>](https://laplacekit.org) does it for you.
+<code><b>hessiankit</b></code> gives the Hessian approximation, not the posterior or the predictions: those are [<code><b>laplacekit</b></code>](https://laplacekit.org)'s job.
 
 ## What is supported
 

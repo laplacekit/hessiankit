@@ -125,7 +125,7 @@ except hk.FactorError as error:
 # Its diagonal can have negative entries too, as on the [Diagonal](diagonal.py#signed-factors) page.
 # `hk.ekfac` refuses the factors, since its first pass is KFAC.
 #
-# For a Laplace posterior, we take the Fisher or the empirical Fisher of such a loss instead, which are positive semidefinite.
+# When a positive semidefinite matrix is needed, we take the Fisher or the empirical Fisher of such a loss instead.
 # We build both blocks of the same layer and compare their smallest eigenvalues:
 
 # %%
