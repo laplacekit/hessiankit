@@ -122,8 +122,8 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   `n_data * sum / total_weight + tau` for the diagonal, and
   `n_data * (G / W) ⊗ (A / W) + tau * I` for KFAC, `W` the `total_weight`
   (per group for a grouped convolution). The docs page "From factors to
-  predictions" builds the posterior, the prior precision by marginal
-  likelihood and the linearized predictive in plain torch. For a diagonal
+  predictions" builds the posterior and the linearized predictive in plain
+  torch, each checked against the dense matrices of a small model. For a diagonal
   posterior of a conv net, use `hk.diagonal`, not KFAC's diagonal.
 - **EKFAC:** `hk.ekfac` runs `hk.kfac`, then `hk.estimate` with
   `hk.EKFAC.from_kfac(result.kron)`: KFAC's eigenbases `qa`, `qg` and `scale`,

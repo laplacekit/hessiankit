@@ -115,6 +115,6 @@ for samples in (4, 16):
 # ## When to override
 #
 # - Few answer tokens: `mc_samples=16`, say, at 16 backward passes per batch.
-# - For predictions, see [From factors to predictions](../quickstart/predictions.py): the posterior precision of each adapter from its factors, the prior precision by marginal likelihood, and the linearized predictive. $N$ there is the number of sequences, which `total_weight` holds.
+# - For predictions, see [From factors to predictions](../quickstart/predictions.py): the posterior precision of each adapter from its factors, and the linearized predictive. $N$ there is the number of sequences, which `total_weight` holds.
 # - If the forward slices the logits (`logits[:, :-1]`) instead, the output has one position fewer than the adapters, and `plan` shows `position_mask` for them: the prompt tokens then go into each $A$, though $G$ stays the same. Shift the labels instead, as here.
 # - Full fine-tuning instead of LoRA: `hk.kfac` takes every `nn.Linear` by default. An output layer tied to the embedding (`tie_word_embeddings=True`) shares its weight, so it is left out and listed under `uncovered`, with the embedding and Llama's norms: `LlamaRMSNorm` is a class of its own and has no rule, while an `nn.LayerNorm` or `nn.RMSNorm` would be included. An untied `lm_head` is included, and its $G$ is $V \times V$: about 20 GB in float64 for $V = 50{,}000$. The memory line of `plan` shows it; pass `layers=` without the head to leave it out.

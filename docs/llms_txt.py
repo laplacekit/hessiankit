@@ -45,8 +45,8 @@ COMMON_TASKS = [
     ' `batches = ((b["x"], b["y"]) for b in loader)`; batches are'
     " `(inputs, targets)` or `(inputs, targets, weights)`.",
     '- Last-layer Laplace: `layers=["<name of the last layer>"]`.',
-    "- A posterior, the prior precision, and predictions (linearized, probit,"
-    " Monte Carlo, per-pixel variance): see From factors to predictions"
+    "- A posterior and predictions (linearized, probit, Monte Carlo,"
+    " per-pixel variance): see From factors to predictions"
     " (quickstart/predictions.py).",
     "- EKFAC (KFAC's eigenbases, the GGN's diagonal in them, exact trace):"
     " `hk.ekfac(model, batches, likelihood)`, two passes, so `batches` is a"
@@ -126,8 +126,8 @@ DESCRIPTIONS = {
     " labels, weighted examples.",
     "quickstart/predictions.py": "From the diagonal, KFAC, EKFAC, dense or"
     " low-rank blocks to a"
-    " posterior, the prior precision by marginal likelihood, and linearized"
-    " predictions (probit, Monte Carlo, per-pixel variance), in plain torch.",
+    " posterior and linearized predictions (probit, Monte Carlo, per-pixel"
+    " variance) in plain torch, checked against the exact GGN posterior.",
     "quickstart/by_hand.py": "`hk.compute`: one batch, with every choice"
     " passed in.",
     "quickstart/differentiating.py": "Gradients through the result, for"
