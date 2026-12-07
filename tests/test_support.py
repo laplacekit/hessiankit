@@ -9,25 +9,12 @@ of examples with support. The references are dense blocks from `torch.func`.
 """
 
 import torch
-from reference import ggn_block, nll_hessian
+from reference import ggn_rows, nll_hessian
 from torch import Tensor, nn
 
 import hessiankit as hk
 
 DT = torch.float64
-
-
-def by_rows(dense: Tensor, d_out: int, d_in: int) -> Tensor:
-    """A `[W flat, b]` block reordered to the rows of `[W | b]`, as `kron(G, A)` has them."""
-
-    idx = torch.cat(
-        [
-            torch.cat([torch.arange(o * d_in, (o + 1) * d_in), torch.tensor([d_out * d_in + o])])
-            for o in range(d_out)
-        ]
-    )
-
-    return dense[idx][:, idx]
 
 
 def scores(kron: hk.LayerKron, dense: Tensor) -> tuple[float, float]:
@@ -40,16 +27,13 @@ def scores(kron: hk.LayerKron, dense: Tensor) -> tuple[float, float]:
     return ratio, error
 
 
-def dense_block(model: nn.Module, x: Tensor, layer: str, d_out: int, d_in: int) -> Tensor:
-    """The exact GGN block of `layer` under a categorical likelihood."""
+def dense_block(model: nn.Module, x: Tensor, layer: str) -> Tensor:
+    """The exact GGN block of `layer` under a categorical likelihood, in KFAC's order."""
 
     with torch.no_grad():
         f = model(x)
 
-    hessian = nll_hessian("categorical", f)
-    names = [f"{layer}.weight", f"{layer}.bias"]
-
-    return by_rows(ggn_block(model, lambda m, x: m(x), x, hessian, names), d_out, d_in)
+    return ggn_rows(model, lambda m, x: m(x), x, nll_hessian("categorical", f), layer)
 
 
 class TwoHeads(nn.Module):
@@ -89,7 +73,7 @@ def test_a_gated_head_is_not_shrunk_by_the_examples_that_skip_it():
     )
 
     for head in ("a", "b"):
-        dense = dense_block(model, inp, head, 3, 8)
+        dense = dense_block(model, inp, head)
         ratio, error = scores(front.kron[head], dense)
         ratio_all, error_all = scores(every.kron[head], dense)
 
@@ -110,7 +94,7 @@ def test_a_narrow_relu_layer_keeps_the_examples_with_every_unit_off():
     every = hk.compute(
         model, None, x, lambda f: hk.categorical(f, kind="exact"), layers=["0"], kfac="expand"
     )
-    dense = dense_block(model, x, "0", 3, 4)
+    dense = dense_block(model, x, "0")
     ratio, error = scores(front.kron["0"], dense)
     ratio_all, error_all = scores(every.kron["0"], dense)
 

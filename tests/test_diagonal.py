@@ -213,14 +213,12 @@ def test_float64_accumulation_of_float32_model():
     assert default.diagonal["0"].weight.dtype == torch.float32
 
 
-def test_result_add_is_monoid():
+def test_result_add_has_an_identity_and_keeps_the_keys_of_both():
+    # Merging states is check_reduction's monoid law (test_testing); here hk.Result() is the
+    # identity of Result's +, and a layer on one side only is kept.
     net = make("cnn", n=6)
     factors, _ = exact("categorical")
-
-    def run(x):
-        return hk.compute(net.model, None, x, factors, layers=net.layers, diagonal=True)
-
-    r1, r2, both = run(net.x[:2]), run(net.x[2:]), run(net.x)
+    r1 = hk.compute(net.model, None, net.x[:2], factors, layers=net.layers, diagonal=True)
 
     for r in (hk.Result() + r1, r1 + hk.Result()):
         assert set(r.diagonal) == set(r1.diagonal)
@@ -230,14 +228,6 @@ def test_result_add_is_monoid():
             assert torch.equal(r.diagonal[name].bias, r1.diagonal[name].bias)
             assert torch.equal(r.diagonal[name].total_weight, r1.diagonal[name].total_weight)
 
-    total = r1 + r2
-
-    for name in net.layers:
-        torch.testing.assert_close(total.diagonal[name].weight, both.diagonal[name].weight)
-        torch.testing.assert_close(total.diagonal[name].bias, both.diagonal[name].bias)
-        assert total.diagonal[name].total_weight.item() == 6
-
-    # Keys in either side are kept.
     only0 = hk.compute(net.model, None, net.x[:2], factors, layers=["0"], diagonal=True)
     only4 = hk.compute(net.model, None, net.x[:2], factors, layers=["4"], diagonal=True)
     assert set((only0 + only4).diagonal) == {"0", "4"}

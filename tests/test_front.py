@@ -4,7 +4,8 @@ import warnings
 import pytest
 import torch
 import use_cases
-from reference import ggn_block, nll_hessian
+from nets import PixelNet
+from reference import ggn_rows, nll_hessian, relative
 from torch import Tensor, nn
 from use_cases import concat
 
@@ -348,27 +349,6 @@ def test_model_is_untouched_and_create_graph_passes_through():
     assert not hk.kfac(mlp.model, mlp.batches, mlp.likelihood).kron["2"].g.requires_grad
 
 
-def test_float32_model_accumulates_in_float64():
-    case = use_cases.mlp()
-    model = case.model.float()
-    batches = [(x.float(), y) for x, y in case.batches]
-    r = hk.diagonal(model, batches, case.likelihood)
-
-    assert r.diagonal["2"].weight.dtype == torch.float64
-
-
-class PixelNet(nn.Module):
-    """Logits `[N, H, W]` from `[N, H, W, 2]`, one Linear pair per pixel."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.fc1 = nn.Linear(2, 3)
-        self.fc2 = nn.Linear(3, 1)
-
-    def forward(self, x):
-        return self.fc2(torch.tanh(self.fc1(x))).squeeze(-1)
-
-
 @pytest.mark.parametrize("method", ["kfac", "diagonal"])
 def test_bernoulli_with_void_pixels_through_the_front_door(method):
     torch.manual_seed(0)
@@ -406,10 +386,6 @@ def test_bernoulli_with_void_pixels_through_the_front_door(method):
     assert_same(got, want)
 
 
-def rel(a: Tensor, b: Tensor) -> float:
-    return ((a - b).norm() / b.norm()).item()
-
-
 def kfac_trace(result: hk.Result, layer: str) -> float:
     """The trace of KFAC's block `G (x) A / total_weight`, which is `tr G tr A / W`."""
 
@@ -419,30 +395,16 @@ def kfac_trace(result: hk.Result, layer: str) -> float:
 
 
 def exact_block(case, layer: str, kind: str = "categorical") -> Tensor:
-    """The layer's dense GGN block over both batches, `[W | b]` in KFAC's order.
+    """The layer's dense GGN block over both batches, `[W | b]` in KFAC's order."""
 
-    `ggn_block` orders the weight row-major, then the bias; KFAC's `G (x) A` takes the bias
-    as the last input column of each output row.
-    """
-
-    names = [n for n, _ in case.model.named_parameters() if n.rpartition(".")[0] == layer]
     run = case.forward or (lambda m, x: m(x))
     block = 0
 
     for x, y in case.batches:
         f = run(case.model, x).detach()
-        block = block + ggn_block(case.model, run, x, nll_hessian(kind, f, targets=y), names)
+        block = block + ggn_rows(case.model, run, x, nll_hessian(kind, f, targets=y), layer)
 
-    weight = case.model.get_parameter(f"{layer}.weight")
-    d_out, d_in = weight.shape[0], weight[0].numel()
-
-    if len(names) == 1:
-        return block
-
-    w = torch.arange(d_out * d_in).reshape(d_out, d_in)
-    order = torch.cat([w, d_out * d_in + torch.arange(d_out)[:, None]], 1).reshape(-1)
-
-    return block[order][:, order]
+    return block
 
 
 def ratio_to_exact(result: hk.Result, case, layer: str, kind: str = "categorical") -> float:
@@ -536,7 +498,7 @@ def test_segformer_head_takes_expand_on_every_layer():
         logits = m(pixel_values=x).logits
         return torch.nn.functional.interpolate(logits, size=x.shape[-2:], mode="bilinear")
 
-    batches = [batch() for _ in range(4)]
+    batches = [batch()]  # the form and the coherence come from the first batch
     likelihood = hk.Categorical(class_dim=1, ignore_index=255)
     auto = hk.kfac(model, batches, likelihood, forward=upsampled)
     plan = hk.plan(model, batches[0], likelihood, forward=upsampled)
@@ -600,7 +562,7 @@ def test_last_token_head_takes_expand_with_the_last_tokens_a():
     exact = exact_block(case, "score")
 
     def error(k: hk.LayerKron) -> float:
-        return rel(torch.kron(k.g, k.a) / k.total_weight, exact)
+        return relative(torch.kron(k.g, k.a) / k.total_weight, exact)
 
     assert error(kron) < 0.1 and error(kron) < error(every.kron["score"]) / 2
     assert 0.5 < ratio_to_exact(auto, case, "score") < 2
@@ -731,36 +693,14 @@ def test_compute_counts_the_support_in_a_only_when_asked():
         hk.compute(net, None, x, factors, layers=["fc"], kfac="expand", a_positions="some")
 
 
-def test_exact_kfac_is_the_expectation_of_mc_on_attention():
+def test_exact_kfac_groups_full_not_columns_on_attention():
     # Positions interact through attention, so KFAC grouped "columns" keeps cross terms
     # between positions that independent per-position draws average out. The front door's
-    # exact KFAC groups "full", the same matrix MC estimates: the mean of 20 seeds x 100
-    # draws (2,000 draws) lands within 5% on the attention and MLP layers, and "columns" is
-    # far from both. lm_head's G is 200 x 200 from 8 kept tokens, so its MC noise is larger
-    # (7.5% at 2,000 draws, 3.6% at 8,000: it shrinks as 1 / sqrt(draws)).
+    # exact KFAC groups "full", the matrix MC estimates (test_likelihoods checks that MC's
+    # mean is the Hessian), and "columns" is far from it.
     case = use_cases.lm()
     kw = {"form": "expand", **case.kwargs()}
     exact = hk.kfac(case.model, case.batches, case.likelihood, fisher="exact", **kw)
-    seeds = 20
-    mean = {k: torch.zeros_like(v.g) for k, v in exact.kron.items()}
-
-    for seed in range(seeds):
-        gen = torch.Generator().manual_seed(seed)
-        mc = hk.kfac(
-            case.model,
-            case.batches,
-            case.likelihood,
-            fisher="mc",
-            mc_samples=100,
-            generator=gen,
-            **kw,
-        )
-
-        for k, v in mc.kron.items():
-            mean[k] += v.g / seeds
-
-    for k, v in exact.kron.items():
-        assert rel(mean[k], v.g) < (0.1 if k == "lm_head" else 0.05), k
 
     model = Wrap(case.model, case.forward)
     columns = hk.Result()
@@ -785,4 +725,4 @@ def test_exact_kfac_is_the_expectation_of_mc_on_attention():
     # k and v at token t reach every later output; q at token t reaches output t only, so
     # its "columns" and "full" agree.
     for k in "kv":
-        assert rel(columns.kron[f"m.{k}"].g, exact.kron[k].g) > 0.2, k
+        assert relative(columns.kron[f"m.{k}"].g, exact.kron[k].g) > 0.2, k

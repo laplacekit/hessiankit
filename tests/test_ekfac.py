@@ -6,8 +6,11 @@ from dataclasses import dataclass, field
 import pytest
 import torch
 from curvlinops import EKFACLinearOperator
+from nets import CASES, conv, layer_of, mlp, tokens
+from reference import basis, ekfac_matrix, kron_matrix, relative
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
+from use_cases import UseCase
 
 import hessiankit as hk
 from hessiankit.testing import check_reduction, dense_ggn, matrix_order
@@ -15,99 +18,17 @@ from hessiankit.testing import check_reduction, dense_ggn, matrix_order
 DT = torch.float64
 
 
-# Models ----------------------------------------------------------------------------------
-
-
-@dataclass
-class Case:
-    model: nn.Module
-    batches: list[tuple]
-    likelihood: hk.Likelihood
-    kwargs: dict = field(default_factory=dict)
-
-
-def mlp() -> Case:
-    """An MLP with example weights, two of them 0."""
-
-    torch.manual_seed(0)
-    model = nn.Sequential(nn.Linear(6, 5), nn.Tanh(), nn.Linear(5, 4), nn.Tanh(), nn.Linear(4, 3))
-    batches = []
-
-    for _ in range(3):
-        w = torch.rand(8, dtype=DT) * 2
-        w[:2] = 0
-        batches.append((torch.randn(8, 6, dtype=DT), torch.randint(0, 3, (8,)), w))
-
-    return Case(model.to(DT).eval(), batches, hk.Categorical())
-
-
-def conv() -> Case:
-    """A conv net with a grouped convolution (2 groups), average-pooled into a head."""
-
-    torch.manual_seed(1)
-    model = nn.Sequential(
-        nn.Conv2d(2, 4, 3, padding=1),
-        nn.ReLU(),
-        nn.Conv2d(4, 6, 3, padding=1, groups=2),
-        nn.Tanh(),
-        nn.AdaptiveAvgPool2d(1),
-        nn.Flatten(),
-        nn.Linear(6, 3),
-    )
-    batches = [(torch.randn(6, 2, 5, 5, dtype=DT), torch.randint(0, 3, (6,))) for _ in range(3)]
-
-    return Case(model.to(DT).eval(), batches, hk.Categorical())
-
-
-def tokens() -> Case:
-    """A token-wise MLP over 5 positions with padding, void labels and example weights.
-
-    One example is fully padded. Positions don't interact, so deleting a padded position
-    and making its label void give the same GGN.
-    """
-
-    torch.manual_seed(2)
-    model = nn.Sequential(nn.Linear(4, 6), nn.Tanh(), nn.Linear(6, 3))
-    batches = []
-
-    for _ in range(3):
-        n, t = 6, 5
-        lengths = torch.tensor([5, 3, 1, 4, 0, 2])
-        mask = torch.arange(t)[None] < lengths[:, None]
-        y = torch.randint(0, 3, (n, t))
-        y[~mask] = -100
-        y[0, 1] = y[3, 0] = -100  # void labels at kept positions
-        w = torch.rand(n, dtype=DT) + 0.5
-        batches.append(({"x": torch.randn(n, t, 4, dtype=DT), "mask": mask}, y, w))
-
-    kwargs = {"forward": lambda m, b: m(b["x"]), "position_mask": lambda b: b["mask"]}
-
-    return Case(model.to(DT).eval(), batches, hk.Categorical(ignore_index=-100), kwargs)
-
-
-CASES = {"mlp": mlp, "conv": conv, "tokens": tokens}
-
-
-def kron_of(case: Case, batches=None, conv_groups: hk.ConvGroups = "separate"):
+def kron_of(case: UseCase, batches=None, conv_groups: hk.ConvGroups = "separate"):
     """KFAC's factors on the batches, for the bases."""
 
     batches = case.batches if batches is None else batches
 
     if conv_groups == "separate":
-        return hk.kfac(case.model, batches, case.likelihood, **case.kwargs).kron
+        return hk.kfac(case.model, batches, case.likelihood, **case.kwargs()).kron
 
     kfac = hk.KFAC(conv_groups=conv_groups)
 
-    return hk.estimate(case.model, batches, case.likelihood, {"kron": kfac}, **case.kwargs).kron
-
-
-def basis(qa: torch.Tensor, qg: torch.Tensor) -> torch.Tensor:
-    """`Q_G ⊗ Q_A`, block-diagonal over the groups for stacked bases, in matrix order."""
-
-    if qa.dim() == 2:
-        return torch.kron(qg, qa)
-
-    return torch.block_diag(*[torch.kron(g, a) for g, a in zip(qg, qa, strict=True)])
+    return hk.estimate(case.model, batches, case.likelihood, {"kron": kfac}, **case.kwargs()).kron
 
 
 def eigenbasis_diagonal(ekfac: hk.EKFAC):
@@ -150,7 +71,7 @@ def test_scale_is_the_ggn_diagonal_in_the_kfac_eigenbasis(name, conv_groups):
         reference=eigenbasis_diagonal(reduction),
         view=flat_scale,
         rtol=1e-10,
-        **case.kwargs,
+        **case.kwargs(),
     )
 
 
@@ -168,7 +89,7 @@ def test_trace_is_exact(name, conv_groups):
         reference=lambda block, layer: block.trace(),
         view=lambda s: s.scale.sum(),
         rtol=1e-10,
-        **case.kwargs,
+        **case.kwargs(),
     )
 
 
@@ -230,12 +151,12 @@ def test_scale_is_the_diagonal_in_any_orthonormal_basis():
 # The front door ----------------------------------------------------------------------------
 
 
-def dense_blocks(case: Case) -> dict[str, torch.Tensor]:
+def dense_blocks(case: UseCase) -> dict[str, torch.Tensor]:
     """The dense GGN block of each layer summed over the batches, in matrix order."""
 
     lik = case.likelihood
-    forward = case.kwargs.get("forward")
-    layers = list(hk.plan(case.model, case.batches[0], lik, **case.kwargs).layers)
+    forward = case.forward
+    layers = list(hk.plan(case.model, case.batches[0], lik, **case.kwargs()).layers)
     total: dict[str, torch.Tensor] = {}
 
     for batch in case.batches:
@@ -252,48 +173,10 @@ def dense_blocks(case: Case) -> dict[str, torch.Tensor]:
     return total
 
 
-def layer_of(model: nn.Module, name: str, groups: int) -> hk.Layer:
-    module = model.get_submodule(name)
-    d_out = module.weight.shape[0]
-
-    return hk.Layer(
-        name=name,
-        module=module,
-        weight_shape=tuple(module.weight.shape),
-        d_in=module.weight[0].numel(),
-        d_out=d_out,
-        groups=groups,
-        has_bias=module.bias is not None,
-        dtype=DT,
-        device=torch.device("cpu"),
-    )
-
-
-def kfac_matrix(k: hk.LayerKron) -> torch.Tensor:
-    """KFAC's approximation of the summed block, `(G ⊗ A) / W`, in matrix order."""
-
-    if k.a.dim() == 2:
-        return torch.kron(k.g, k.a) / k.total_weight
-
-    return torch.block_diag(*[torch.kron(g, a) for g, a in zip(k.g, k.a, strict=True)]) / (
-        k.total_weight
-    )
-
-
-def ekfac_matrix(e: hk.LayerEKFAC) -> torch.Tensor:
-    q = basis(e.qa, e.qg)
-
-    return q @ torch.diag(e.scale.reshape(-1)) @ q.T
-
-
-def relative(a: torch.Tensor, b: torch.Tensor) -> float:
-    return float(torch.linalg.norm(a - b) / torch.linalg.norm(b))
-
-
 @pytest.mark.parametrize("name", ["mlp", "conv", "tokens"])
 def test_ekfac_fits_the_dense_block_at_least_as_well_as_kfac(name):
     case = CASES[name]()
-    result = hk.ekfac(case.model, case.batches, case.likelihood, fisher="exact", **case.kwargs)
+    result = hk.ekfac(case.model, case.batches, case.likelihood, fisher="exact", **case.kwargs())
     blocks = dense_blocks(case)
 
     assert set(result.ekfac) == set(result.kron) == set(blocks)
@@ -311,8 +194,8 @@ def test_ekfac_fits_the_dense_block_at_least_as_well_as_kfac(name):
         torch.testing.assert_close(e.scale.sum(), b.trace(), rtol=1e-10, atol=0)
         torch.testing.assert_close(e.total_weight, k.total_weight)
 
-        err_ekfac, err_kfac = relative(ekfac_matrix(e), b), relative(kfac_matrix(k), b)
-        trace_kfac = float(kfac_matrix(k).trace() / b.trace())
+        err_ekfac, err_kfac = relative(ekfac_matrix(e), b), relative(kron_matrix(k), b)
+        trace_kfac = float(kron_matrix(k).trace() / b.trace())
         print(
             f"{name} {layer} ({k.form}): trace KFAC/exact {trace_kfac:.3f}, EKFAC 1.000; "
             f"error KFAC {err_kfac:.3f}, EKFAC {err_ekfac:.3f}"
@@ -321,7 +204,7 @@ def test_ekfac_fits_the_dense_block_at_least_as_well_as_kfac(name):
         assert err_ekfac <= err_kfac + 1e-12
 
 
-def by_hand(case: Case, generator=None, mc_samples=None, fisher="auto"):
+def by_hand(case: UseCase, generator=None, mc_samples=None, fisher="auto"):
     """The two passes, run by hand with the same choices."""
 
     mc = 32 if mc_samples is None and fisher not in ("exact", "empirical") else mc_samples
@@ -333,7 +216,7 @@ def by_hand(case: Case, generator=None, mc_samples=None, fisher="auto"):
         fisher=fisher,
         mc_samples=mc,
         generator=generator,
-        **case.kwargs,
+        **case.kwargs(),
     )
 
     if generator is not None:
@@ -348,7 +231,7 @@ def by_hand(case: Case, generator=None, mc_samples=None, fisher="auto"):
         fisher=first.fisher,
         mc_samples=first.mc_samples,
         generator=generator,
-        **case.kwargs,
+        **case.kwargs(),
     )
 
     return first, second
@@ -393,9 +276,9 @@ def test_ekfac_takes_kfac_forms_and_the_mc_default():
 
     with warnings.catch_warnings():
         warnings.simplefilter("ignore", hk.HessiankitWarning)
-        result = hk.ekfac(case.model, case.batches, lik, fisher="mc", form=form, **case.kwargs)
+        result = hk.ekfac(case.model, case.batches, lik, fisher="mc", form=form, **case.kwargs())
         want = hk.kfac(
-            case.model, case.batches, lik, fisher="mc", mc_samples=32, form=form, **case.kwargs
+            case.model, case.batches, lik, fisher="mc", mc_samples=32, form=form, **case.kwargs()
         )
 
     assert hk.MC_SAMPLES["ekfac"] == 32
@@ -471,7 +354,7 @@ def test_given_generator_matches_by_hand():
         case.likelihood,
         fisher="mc",
         generator=torch.Generator().manual_seed(3),
-        **case.kwargs,
+        **case.kwargs(),
     )
     _, second = by_hand(case, generator=torch.Generator().manual_seed(3), fisher="mc")
 
@@ -547,16 +430,6 @@ def test_ekfac_takes_no_create_graph():
 
     with pytest.raises(TypeError):
         hk.ekfac(case.model, case.batches, case.likelihood, create_graph=True)
-
-
-def test_ekfac_warns_once_in_training_mode():
-    case = mlp()
-    case.model.train()
-
-    with pytest.warns(hk.HessiankitWarning, match="training mode") as record:
-        hk.ekfac(case.model, case.batches, case.likelihood)
-
-    assert sum("training mode" in str(w.message) for w in record) == 1
 
 
 # The result types --------------------------------------------------------------------------
@@ -754,8 +627,8 @@ def test_plan_ekfac_reports_kfac_choices_two_passes_and_samples():
     case = tokens()
     batch = case.batches[0]
 
-    p = hk.plan(case.model, batch, case.likelihood, method="ekfac", fisher="mc", **case.kwargs)
-    k = hk.plan(case.model, batch, case.likelihood, method="kfac", fisher="mc", **case.kwargs)
+    p = hk.plan(case.model, batch, case.likelihood, method="ekfac", fisher="mc", **case.kwargs())
+    k = hk.plan(case.model, batch, case.likelihood, method="kfac", fisher="mc", **case.kwargs())
     text = str(p)
 
     assert p.method == "ekfac" and p.mc_samples == 32 and k.mc_samples == 4

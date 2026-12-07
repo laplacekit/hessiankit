@@ -1,34 +1,14 @@
-import doctest
 import math
 
 import pytest
 import torch
 import torch.nn.functional as F
+from reference import per_example_hessian
 
 import hessiankit as hk
-import hessiankit.factors
-import hessiankit.likelihoods
-import hessiankit.results
 
 DT = torch.float64
 KINDS = ["exact", "mc", "empirical"]
-
-
-def per_example_hessian(loss, f, y):
-    """`[N, K, K]`: the Hessian of `loss(f_n, y_n)` in `f_n`, one example at a time."""
-
-    k = math.prod(f.shape[1:])
-    out = []
-
-    for i in range(f.shape[0]):
-        yi = None if y is None else y[i : i + 1]
-
-        def one(fi, yi=yi):
-            return loss(fi.unsqueeze(0), yi)
-
-        out.append(torch.func.hessian(one)(f[i].detach()).reshape(k, k))
-
-    return torch.stack(out)
 
 
 def per_example_score(loss, f, y):
@@ -424,24 +404,6 @@ def test_dense_matches_hand_einsum(signed):
 
     assert fac.dense().shape == (3, 10, 10)
     torch.testing.assert_close(fac.dense(), want)
-
-
-def test_public_names():
-    for name in ["Bernoulli", "Categorical", "FromHessian", "Fisher", "Gaussian", "Likelihood"]:
-        assert name in hk.__all__
-
-    assert hk.__all__ == sorted(hk.__all__)
-
-
-@pytest.mark.parametrize(
-    ("module", "least"),
-    [(hessiankit.likelihoods, 4), (hessiankit.factors, 1), (hessiankit.results, 2)],
-)
-def test_docstring_examples_run(module, least):
-    result = doctest.testmod(module)
-
-    assert result.attempted >= least
-    assert result.failed == 0
 
 
 def test_categorical_mask_and_factors_feed_compute():

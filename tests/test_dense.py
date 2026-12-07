@@ -2,9 +2,12 @@
 
 from dataclasses import dataclass, field
 
+import nets
 import pytest
 import torch
+from reference import cauchy
 from torch import nn
+from use_cases import UseCase
 
 import hessiankit as hk
 import hessiankit.defaults
@@ -13,109 +16,7 @@ from hessiankit.testing import check_reduction, dense_ggn, matrix_order
 DT = torch.float64
 
 
-# Models ----------------------------------------------------------------------------------
-
-
-@dataclass
-class Case:
-    model: nn.Module
-    batches: list[tuple]
-    likelihood: hk.Likelihood
-    kwargs: dict = field(default_factory=dict)
-
-
-def mlp() -> Case:
-    """An MLP with example weights, two of them 0."""
-
-    torch.manual_seed(0)
-    model = nn.Sequential(nn.Linear(6, 5), nn.Tanh(), nn.Linear(5, 4), nn.Tanh(), nn.Linear(4, 3))
-    batches = []
-
-    for _ in range(3):
-        w = torch.rand(8, dtype=DT) * 2
-        w[:2] = 0
-        batches.append((torch.randn(8, 6, dtype=DT), torch.randint(0, 3, (8,)), w))
-
-    return Case(model.to(DT).eval(), batches, hk.Categorical())
-
-
-def batchnorm(c: int) -> nn.BatchNorm2d:
-    """A BatchNorm with random running statistics and affine parameters."""
-
-    module = nn.BatchNorm2d(c)
-    module.running_mean.copy_(torch.randn(c))
-    module.running_var.copy_(torch.rand(c) + 0.5)
-    nn.init.normal_(module.weight)
-    nn.init.normal_(module.bias)
-
-    return module
-
-
-def conv() -> Case:
-    """A conv net with norms and a grouped convolution (2 groups), pooled into a head."""
-
-    torch.manual_seed(1)
-    model = nn.Sequential(
-        nn.Conv2d(2, 4, 3, padding=1),
-        nn.GroupNorm(2, 4),
-        nn.ReLU(),
-        nn.Conv2d(4, 6, 3, padding=1, groups=2),
-        batchnorm(6),
-        nn.Tanh(),
-        nn.AdaptiveAvgPool2d(1),
-        nn.Flatten(),
-        nn.Linear(6, 3),
-    )
-    batches = [(torch.randn(6, 2, 5, 5, dtype=DT), torch.randint(0, 3, (6,))) for _ in range(3)]
-
-    return Case(model.to(DT).eval(), batches, hk.Categorical())
-
-
-def tokens() -> Case:
-    """A token-wise MLP over 5 positions with padding, void labels and example weights.
-
-    One example is fully padded. Positions don't interact, so deleting a padded position
-    and making its label void give the same GGN.
-    """
-
-    torch.manual_seed(2)
-    model = nn.Sequential(nn.Linear(4, 6), nn.Tanh(), nn.Linear(6, 3))
-    batches = []
-
-    for _ in range(3):
-        n, t = 6, 5
-        lengths = torch.tensor([5, 3, 1, 4, 0, 2])
-        mask = torch.arange(t)[None] < lengths[:, None]
-        y = torch.randint(0, 3, (n, t))
-        y[~mask] = -100
-        y[0, 1] = y[3, 0] = -100  # void labels at kept positions
-        w = torch.rand(n, dtype=DT) + 0.5
-        batches.append(({"x": torch.randn(n, t, 4, dtype=DT), "mask": mask}, y, w))
-
-    kwargs = {"forward": lambda m, b: m(b["x"]), "position_mask": lambda b: b["mask"]}
-
-    return Case(model.to(DT).eval(), batches, hk.Categorical(ignore_index=-100), kwargs)
-
-
-CASES = {"mlp": mlp, "conv": conv, "tokens": tokens}
-
-
-def layer_of(model: nn.Module, name: str) -> hk.Layer:
-    """The `Layer` of a module, enough for `matrix_order`."""
-
-    module = model.get_submodule(name)
-
-    return hk.Layer(
-        name=name,
-        module=module,
-        weight_shape=tuple(module.weight.shape),
-        d_in=module.weight[0].numel(),
-        d_out=module.weight.shape[0],
-        groups=1,
-        has_bias=module.bias is not None,
-        dtype=DT,
-        device=torch.device("cpu"),
-    )
+CASES = {**nets.CASES, "conv": lambda: nets.conv(norms=True)}
 
 
 def in_matrix_order(block: torch.Tensor, layer: hk.Layer) -> torch.Tensor:
@@ -124,12 +25,12 @@ def in_matrix_order(block: torch.Tensor, layer: hk.Layer) -> torch.Tensor:
     return block[p][:, p]
 
 
-def dense_blocks(case: Case, fisher: str = "exact") -> dict[str, torch.Tensor]:
+def dense_blocks(case: UseCase, fisher: str = "exact") -> dict[str, torch.Tensor]:
     """The dense GGN block of each layer summed over the batches, in matrix order."""
 
     lik = case.likelihood
-    forward = case.kwargs.get("forward")
-    layers = list(hk.plan(case.model, case.batches[0], lik, **case.kwargs).layers)
+    forward = case.forward
+    layers = list(hk.plan(case.model, case.batches[0], lik, **case.kwargs()).layers)
     total: dict[str, torch.Tensor] = {}
 
     for batch in case.batches:
@@ -141,7 +42,7 @@ def dense_blocks(case: Case, fisher: str = "exact") -> dict[str, torch.Tensor]:
         blocks = dense_ggn(case.model, None, x, factors, layers=layers, forward=forward, weights=w)
 
         for name, b in blocks.items():
-            total[name] = total.get(name, 0) + in_matrix_order(b, layer_of(case.model, name))
+            total[name] = total.get(name, 0) + in_matrix_order(b, nets.layer_of(case.model, name))
 
     return total
 
@@ -164,16 +65,18 @@ def test_dense_is_the_ggn_block(name):
         reference=reference,
         view=lambda s: s.matrix,
         rtol=1e-10,
-        **case.kwargs,
+        **case.kwargs(),
     )
 
 
 @pytest.mark.parametrize("name", list(CASES))
 def test_chunks_give_the_same_blocks(name):
     case = CASES[name]()
-    whole = hk.estimate(case.model, case.batches, case.likelihood, {"d": hk.Dense()}, **case.kwargs)
+    whole = hk.estimate(
+        case.model, case.batches, case.likelihood, {"d": hk.Dense()}, **case.kwargs()
+    )
     chunked = hk.estimate(
-        case.model, case.batches, case.likelihood, {"d": hk.Dense(chunk_bytes=1)}, **case.kwargs
+        case.model, case.batches, case.likelihood, {"d": hk.Dense(chunk_bytes=1)}, **case.kwargs()
     )
 
     for layer, state in whole.extra["d"].items():
@@ -207,7 +110,7 @@ class FirstGroupOnly:
 
 
 def test_the_reference_catches_a_reduction_that_uses_one_group():
-    case = conv()
+    case = CASES["conv"]()
 
     with pytest.raises(AssertionError, match="reference.*layer '3'"):
         check_reduction(
@@ -227,9 +130,11 @@ def test_the_reference_catches_a_reduction_that_uses_one_group():
 @pytest.mark.parametrize("name", list(CASES))
 def test_dense_equals_the_dense_ggn_blocks(name):
     case = CASES[name]()
-    result = hk.dense(case.model, case.batches, case.likelihood, fisher="exact", **case.kwargs)
+    result = hk.dense(case.model, case.batches, case.likelihood, fisher="exact", **case.kwargs())
     blocks = dense_blocks(case)
-    diagonal = hk.diagonal(case.model, case.batches, case.likelihood, fisher="exact", **case.kwargs)
+    diagonal = hk.diagonal(
+        case.model, case.batches, case.likelihood, fisher="exact", **case.kwargs()
+    )
 
     assert set(result.dense) == set(blocks) == set(diagonal.diagonal)
     assert (result.fisher, result.mc_samples, result.form) == ("exact", None, None)
@@ -237,7 +142,7 @@ def test_dense_equals_the_dense_ggn_blocks(name):
 
     for layer, block in blocks.items():
         d = result.dense[layer]
-        p = matrix_order(layer_of(case.model, layer))
+        p = matrix_order(nets.layer_of(case.model, layer))
 
         assert d.matrix.dtype == DT
         assert d.matrix.shape == (p.numel(), p.numel())
@@ -249,7 +154,7 @@ def test_dense_equals_the_dense_ggn_blocks(name):
 
 
 def test_a_grouped_conv_keeps_the_blocks_between_groups():
-    case = conv()
+    case = CASES["conv"]()
     result = hk.dense(case.model, case.batches, case.likelihood, fisher="exact")
     matrix = result.dense["3"].matrix
     half = matrix.shape[0] // 2
@@ -264,22 +169,24 @@ def test_a_grouped_conv_keeps_the_blocks_between_groups():
 @pytest.mark.parametrize("name", list(CASES))
 def test_mc_and_empirical_diagonals_are_the_diagonals(name, fisher):
     case = CASES[name]()
-    result = hk.dense(case.model, case.batches, case.likelihood, fisher=fisher, **case.kwargs)
-    diagonal = hk.diagonal(case.model, case.batches, case.likelihood, fisher=fisher, **case.kwargs)
+    result = hk.dense(case.model, case.batches, case.likelihood, fisher=fisher, **case.kwargs())
+    diagonal = hk.diagonal(
+        case.model, case.batches, case.likelihood, fisher=fisher, **case.kwargs()
+    )
 
     assert result.fisher == fisher
     assert result.mc_samples == (32 if fisher == "mc" else None)
     assert hk.MC_SAMPLES["dense"] == hk.MC_SAMPLES["diagonal"] == 32
 
     for layer, d in result.dense.items():
-        p = matrix_order(layer_of(case.model, layer))
+        p = matrix_order(nets.layer_of(case.model, layer))
         torch.testing.assert_close(
             d.matrix.diagonal(), diagonal.diagonal[layer].flat()[p], rtol=1e-10, atol=1e-12
         )
 
 
 def test_empirical_is_the_outer_product_of_the_gradients():
-    case = mlp()
+    case = nets.mlp()
     result = hk.dense(case.model, case.batches, case.likelihood, fisher="empirical")
     blocks = dense_blocks(case, fisher="empirical")
 
@@ -288,7 +195,7 @@ def test_empirical_is_the_outer_product_of_the_gradients():
 
 
 def test_mc_with_a_given_generator_and_samples():
-    case = mlp()
+    case = nets.mlp()
     result = hk.dense(
         case.model,
         case.batches,
@@ -309,12 +216,8 @@ def test_mc_with_a_given_generator_and_samples():
     assert result.mc_samples == 3
 
     for layer, d in result.dense.items():
-        p = matrix_order(layer_of(case.model, layer))
+        p = matrix_order(nets.layer_of(case.model, layer))
         torch.testing.assert_close(d.matrix.diagonal(), diagonal.diagonal[layer].flat()[p])
-
-
-def cauchy(f, y):
-    return torch.log1p((y - f) ** 2).sum()
 
 
 def test_signed_factors_of_a_loss_that_isnt_convex():
@@ -332,7 +235,7 @@ def test_signed_factors_of_a_loss_that_isnt_convex():
     )
 
     for layer, block in blocks.items():
-        want = in_matrix_order(block, layer_of(model, layer))
+        want = in_matrix_order(block, nets.layer_of(model, layer))
         torch.testing.assert_close(result.dense[layer].matrix, want, rtol=1e-10, atol=1e-12)
 
     # Indefinite: some eigenvalue of the output layer's block is negative.
@@ -340,45 +243,15 @@ def test_signed_factors_of_a_loss_that_isnt_convex():
 
 
 def test_layers_picks_the_blocks():
-    case = mlp()
+    case = nets.mlp()
     result = hk.dense(case.model, case.batches, case.likelihood, layers=["4"])
 
     assert list(result.dense) == ["4"]
     assert "0.weight" in result.uncovered
 
 
-def test_a_float32_model_with_float64_sums():
-    case = mlp()
-    want = hk.dense(case.model, case.batches, case.likelihood, fisher="exact")
-    model32 = case.model.to(torch.float32)
-    batches = [(x.float(), y, w.float()) for x, y, w in case.batches]
-    got = hk.dense(model32, batches, case.likelihood, fisher="exact")
-
-    for name, d in want.dense.items():
-        assert got.dense[name].matrix.dtype == DT
-        torch.testing.assert_close(got.dense[name].matrix, d.matrix, rtol=1e-4, atol=1e-6)
-
-
-def test_compute_sums_a_bfloat16_model_in_float32():
-    case = mlp()
-    model = case.model.to(torch.bfloat16)
-    x = case.batches[0][0].to(torch.bfloat16)
-    result = hk.compute(
-        model,
-        None,
-        x,
-        lambda f: hk.categorical(f, kind="exact"),
-        layers=["0", "2", "4"],
-        reductions={"dense": hk.Dense()},
-    )
-
-    for d in result.dense.values():
-        assert d.matrix.dtype == torch.float32
-        assert d.total_weight.dtype == torch.float32
-
-
 def test_create_graph_gives_a_differentiable_block():
-    case = mlp()
+    case = nets.mlp()
     x, y, w = case.batches[0]
     result = hk.dense(case.model, [(x, y, w)], case.likelihood, create_graph=True)
     matrix = result.dense["4"].matrix
@@ -389,16 +262,8 @@ def test_create_graph_gives_a_differentiable_block():
     assert grad.abs().sum() > 0
 
 
-def test_dense_warns_in_training_mode():
-    case = mlp()
-    case.model.train()
-
-    with pytest.warns(hk.HessiankitWarning, match="training mode"):
-        hk.dense(case.model, case.batches, case.likelihood)
-
-
 def test_dense_takes_no_form():
-    case = mlp()
+    case = nets.mlp()
 
     with pytest.raises(TypeError):
         hk.dense(case.model, case.batches, case.likelihood, form="expand")
@@ -434,7 +299,7 @@ def test_the_guard_raises_before_any_forward_naming_each_layers_size():
 
 
 def test_the_guard_counts_given_layers_only(monkeypatch):
-    case = mlp()
+    case = nets.mlp()
     # Layer "4" has 15 parameters, so 225 entries; layer "0" has 35, so 1225.
     monkeypatch.setattr(hessiankit.defaults, "DENSE_MAX_ENTRIES", 1000)
 
@@ -490,7 +355,7 @@ def test_the_guard_says_the_default_may_take_fewer_layers():
 
 
 def test_the_guard_leaves_out_frozen_layers(monkeypatch):
-    case = mlp()
+    case = nets.mlp()
     monkeypatch.setattr(hessiankit.defaults, "DENSE_MAX_ENTRIES", 1000)
 
     for p in case.model[0].parameters():
@@ -503,7 +368,7 @@ def test_the_guard_leaves_out_frozen_layers(monkeypatch):
 
 
 def test_plan_dense_prints_the_memory():
-    case = conv()
+    case = CASES["conv"]()
     p = hk.plan(case.model, case.batches[0], case.likelihood, method="dense")
     result = hk.dense(case.model, case.batches[:1], case.likelihood)
     text = str(p)
@@ -518,9 +383,9 @@ def test_plan_dense_prints_the_memory():
 
 
 def test_plan_dense_takes_the_diagonals_samples():
-    case = tokens()
+    case = nets.tokens()
     p = hk.plan(
-        case.model, case.batches[0], case.likelihood, method="dense", fisher="mc", **case.kwargs
+        case.model, case.batches[0], case.likelihood, method="dense", fisher="mc", **case.kwargs()
     )
 
     assert p.mc_samples == 32
@@ -535,7 +400,7 @@ def test_plan_dense_notes_a_model_too_big():
 
 
 def test_plan_dense_takes_no_form():
-    case = mlp()
+    case = nets.mlp()
 
     with pytest.raises(hk.ConfigurationError, match="form"):
         hk.plan(case.model, case.batches[0], case.likelihood, method="dense", form="expand")
@@ -563,7 +428,7 @@ def test_layer_dense_of_another_size_raises():
 
 
 def test_results_add_their_dense_blocks():
-    case = mlp()
+    case = nets.mlp()
 
     def one(batch):
         x, _, w = batch
@@ -592,7 +457,7 @@ def test_results_add_their_dense_blocks():
 
 
 def test_the_name_dense_takes_a_dense():
-    case = mlp()
+    case = nets.mlp()
     x, _, _ = case.batches[0]
 
     with pytest.raises(hk.ConfigurationError, match=r"reductions\['dense'\] must be hk.Dense"):

@@ -2,7 +2,10 @@
 
 import pytest
 import torch
+from nets import conv, layer_of, mlp
+from reference import cauchy, ekfac_matrix
 from torch import nn
+from use_cases import UseCase
 
 import hessiankit as hk
 from hessiankit.testing import dense_ggn, matrix_order
@@ -13,33 +16,11 @@ DT = torch.float64
 # Cases -------------------------------------------------------------------------------------
 
 
-def mlp() -> tuple[nn.Module, list[tuple], hk.Likelihood]:
-    torch.manual_seed(0)
-    model = nn.Sequential(nn.Linear(6, 5), nn.Tanh(), nn.Linear(5, 4), nn.Tanh(), nn.Linear(4, 3))
-    batches = [(torch.randn(8, 6, dtype=DT), torch.randint(0, 3, (8,))) for _ in range(2)]
-
-    return model.to(DT).eval(), batches, hk.Categorical()
+def parts(case: UseCase) -> tuple[nn.Module, list[tuple], hk.Likelihood]:
+    return case.model, case.batches, case.likelihood
 
 
-def conv() -> tuple[nn.Module, list[tuple], hk.Likelihood]:
-    """A conv net with a grouped convolution (2 groups), pooled into a head."""
-
-    torch.manual_seed(1)
-    model = nn.Sequential(
-        nn.Conv2d(2, 4, 3, padding=1),
-        nn.ReLU(),
-        nn.Conv2d(4, 6, 3, padding=1, groups=2),
-        nn.Tanh(),
-        nn.AdaptiveAvgPool2d(1),
-        nn.Flatten(),
-        nn.Linear(6, 3),
-    )
-    batches = [(torch.randn(6, 2, 5, 5, dtype=DT), torch.randint(0, 3, (6,))) for _ in range(2)]
-
-    return model.to(DT).eval(), batches, hk.Categorical()
-
-
-def dominated() -> tuple[nn.Module, list[tuple], hk.Likelihood]:
+def dominated() -> UseCase:
     """An MLP whose first layer's block is about 1e3 times the head's.
 
     The first layer's weights are scaled by 1e-2, so its outputs, the head's inputs, are
@@ -57,7 +38,7 @@ def dominated() -> tuple[nn.Module, list[tuple], hk.Likelihood]:
 
     batches = [(torch.randn(64, 4, dtype=DT), torch.randint(0, 3, (64,)))]
 
-    return model, batches, hk.Categorical()
+    return UseCase(model, batches, hk.Categorical())
 
 
 # References --------------------------------------------------------------------------------
@@ -74,23 +55,6 @@ def top(values: dict[str, torch.Tensor], k: int, by_abs: bool = False) -> dict[s
         out[name].append(v)
 
     return out
-
-
-def basis(qa: torch.Tensor, qg: torch.Tensor) -> torch.Tensor:
-    """`Q_G ⊗ Q_A`, block-diagonal over the groups for stacked bases, in matrix order."""
-
-    if qa.dim() == 2:
-        return torch.kron(qg, qa)
-
-    return torch.block_diag(*[torch.kron(g, a) for g, a in zip(qg, qa, strict=True)])
-
-
-def ekfac_matrix(e: hk.LayerEKFAC) -> torch.Tensor:
-    """EKFAC's summed block `Q diag(scale) Q^T`, in matrix order."""
-
-    q = basis(e.qa, e.qg)
-
-    return q @ torch.diag(e.scale.reshape(-1)) @ q.T
 
 
 def check_pairs(lr: hk.LayerLowRank, block: torch.Tensor, want: list[float], rtol: float) -> None:
@@ -121,7 +85,7 @@ def reconstruct(lr: hk.LayerLowRank) -> torch.Tensor:
 
 @pytest.mark.parametrize("k", [1, 7, 30])
 def test_dense_gives_the_top_eigenpairs_across_layers(k):
-    model, batches, lik = mlp()
+    model, batches, lik = parts(mlp())
     result = hk.dense(model, batches, lik, fisher="exact")
     blocks = {name: d.matrix for name, d in result.dense.items()}
     want = top({name: torch.linalg.eigvalsh(b) for name, b in blocks.items()}, k)
@@ -137,7 +101,7 @@ def test_dense_gives_the_top_eigenpairs_across_layers(k):
 
 
 def test_dense_with_all_pairs_is_the_block():
-    model, batches, lik = mlp()
+    model, batches, lik = parts(mlp())
     result = hk.dense(model, batches, lik, fisher="exact")
 
     low = hk.low_rank(result.dense, 10**6)
@@ -150,17 +114,22 @@ def test_dense_with_all_pairs_is_the_block():
 def test_dense_against_the_dense_ggn():
     """Independent of `hk.dense`: the blocks of `testing.dense_ggn`, in matrix order."""
 
-    model, batches, lik = mlp()
-    x, y = batches[0]
+    model, batches, lik = parts(mlp())
+    x, y, w = batches[0]
     blocks = dense_ggn(
-        model, None, x, lambda f: lik.factors(f, y, fisher="exact"), layers=["0", "2", "4"]
+        model,
+        None,
+        x,
+        lambda f: lik.factors(f, y, fisher="exact"),
+        layers=["0", "2", "4"],
+        weights=w,
     )
     result = hk.dense(model, [batches[0]], lik, fisher="exact")
     low = hk.low_rank(result.dense, 12)
     ordered = {}
 
     for name, b in blocks.items():
-        p = matrix_order(_layer(model, name, groups=1))
+        p = matrix_order(layer_of(model, name))
         ordered[name] = b[p][:, p]
 
     want = top({name: torch.linalg.eigvalsh(b) for name, b in ordered.items()}, 12)
@@ -174,7 +143,7 @@ def test_signed_blocks_rank_by_absolute_value_and_keep_signs():
     model = nn.Sequential(nn.Linear(4, 6), nn.Tanh(), nn.Linear(6, 3)).to(DT).eval()
     x = torch.randn(8, 4, dtype=DT)
     y = model(x).detach() + 3 * torch.randn(8, 3, dtype=DT)
-    lik = hk.FromLoss(lambda f, t: torch.log1p((t - f) ** 2).sum())
+    lik = hk.FromLoss(cauchy)
     result = hk.dense(model, [(x, y)], lik, fisher="exact")
     blocks = {name: d.matrix for name, d in result.dense.items()}
     eigs = {name: torch.linalg.eigvalsh(b) for name, b in blocks.items()}
@@ -192,7 +161,7 @@ def test_signed_blocks_rank_by_absolute_value_and_keep_signs():
 
 
 def test_global_k_picks_the_dominant_layer():
-    model, batches, lik = dominated()
+    model, batches, lik = parts(dominated())
     result = hk.dense(model, batches, lik, fisher="exact")
     blocks = {name: d.matrix for name, d in result.dense.items()}
     eigs = {name: torch.linalg.eigvalsh(b).flip(0) for name, b in blocks.items()}
@@ -227,7 +196,7 @@ def test_ties_go_to_the_earlier_layer():
 
 
 def test_dense_from_bfloat16_and_float32_runs_eigh_in_float32():
-    model, batches, lik = mlp()
+    model, batches, lik = parts(mlp())
     result = hk.dense(model, batches, lik, fisher="exact")
 
     for dtype in (torch.float32, torch.bfloat16):
@@ -249,7 +218,7 @@ def test_dense_from_bfloat16_and_float32_runs_eigh_in_float32():
 
 
 def ekfac_of(case, conv_groups: hk.ConvGroups = "separate") -> dict[str, hk.LayerEKFAC]:
-    model, batches, lik = case()
+    model, batches, lik = parts(case())
 
     if conv_groups == "separate":
         return dict(hk.ekfac(model, batches, lik, fisher="exact").ekfac)
@@ -335,7 +304,7 @@ def test_ekfac_from_float32_and_bfloat16_works_in_float32():
             check_pairs(lr, blocks[name], want[name], rtol=1e-5 if dtype == torch.float32 else 3e-2)
 
 
-def norms() -> tuple[nn.Module, list[tuple], hk.Likelihood]:
+def norms() -> UseCase:
     """A grouped conv net with GroupNorm, BatchNorm and LayerNorm, in eval mode."""
 
     torch.manual_seed(4)
@@ -353,7 +322,7 @@ def norms() -> tuple[nn.Module, list[tuple], hk.Likelihood]:
     )
     batches = [(torch.randn(6, 2, 5, 5, dtype=DT), torch.randint(0, 3, (6,))) for _ in range(2)]
 
-    return model.to(DT).eval(), batches, hk.Categorical()
+    return UseCase(model.to(DT).eval(), batches, hk.Categorical())
 
 
 @pytest.mark.parametrize(
@@ -367,7 +336,7 @@ def test_ekfac_vectors_are_in_the_order_of_the_dense_blocks(case, conv_groups):
     """
 
     ekfac = ekfac_of(case, conv_groups)
-    model, batches, lik = case()
+    model, batches, lik = parts(case())
     dense = hk.dense(model, batches, lik, fisher="exact", layers=list(ekfac)).dense
 
     low = hk.low_rank(ekfac, 10**6)
@@ -446,7 +415,7 @@ def test_values_that_are_not_finite_raise_naming_the_layer(kind, bad):
 
 
 def test_mixed_blocks_raise():
-    model, batches, lik = mlp()
+    model, batches, lik = parts(mlp())
     dense = hk.dense(model, batches, lik, fisher="exact").dense
     ekfac = ekfac_of(mlp)
 
@@ -457,7 +426,7 @@ def test_mixed_blocks_raise():
 
 
 def test_a_result_raises_naming_its_fields():
-    model, batches, lik = mlp()
+    model, batches, lik = parts(mlp())
     result = hk.dense(model, batches, lik, fisher="exact")
 
     with pytest.raises(hk.ArgumentTypeError, match=r"result\.ekfac.*result\.dense"):
@@ -465,7 +434,7 @@ def test_a_result_raises_naming_its_fields():
 
 
 def test_other_blocks_raise():
-    model, batches, lik = mlp()
+    model, batches, lik = parts(mlp())
     kron = hk.kfac(model, batches, lik).kron
 
     with pytest.raises(hk.ArgumentTypeError, match="LayerKron"):
@@ -473,7 +442,7 @@ def test_other_blocks_raise():
 
 
 def test_empty_blocks_raise():
-    model, batches, lik = mlp()
+    model, batches, lik = parts(mlp())
     result = hk.kfac(model, batches, lik)
 
     with pytest.raises(hk.ConfigurationError, match="no blocks"):
@@ -501,19 +470,3 @@ def test_layer_low_rank_does_not_add():
 
     with pytest.raises(TypeError):
         lr + lr  # ty: ignore[unsupported-operator]
-
-
-def _layer(model: nn.Module, name: str, groups: int) -> hk.Layer:
-    module = model.get_submodule(name)
-
-    return hk.Layer(
-        name=name,
-        module=module,
-        weight_shape=tuple(module.weight.shape),
-        d_in=module.weight[0].numel(),
-        d_out=module.weight.shape[0],
-        groups=groups,
-        has_bias=module.bias is not None,
-        dtype=DT,
-        device=torch.device("cpu"),
-    )

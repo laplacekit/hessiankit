@@ -452,7 +452,7 @@ def test_estimate_takes_the_grouping_a_reduction_asks_for():
     class Columns(Recording):
         requires = hk.Requirements(grouping="columns")
 
-    case = use_cases.lm()  # 4 tokens of 200 classes: MC under "full"
+    case = use_cases.lm(vocab=100)  # 4 tokens of 100 classes: MC under "full"
     rec = Columns()
     kw = case.kwargs()
     p = hk.plan(case.model, case.batches[0], case.likelihood, reductions={"c": rec}, **kw)
@@ -463,7 +463,7 @@ def test_estimate_takes_the_grouping_a_reduction_asks_for():
         case.model, case.batches[0], case.likelihood, reductions={"c": rec}, fisher="exact", **kw
     )
 
-    assert p.backward_passes == 200  # one per class, every position at once
+    assert p.backward_passes == 100  # one per class, every position at once
 
     @dataclass(frozen=True)
     class Full(Recording):
@@ -531,13 +531,6 @@ def test_estimate_records_nothing_on_the_model():
     assert hooks == [len(m._forward_hooks) for m in case.model.modules()]
 
 
-def test_public_names():
-    for name in ["Capture", "Diagonal", "KFAC", "Layer", "Reduction", "Requirements", "estimate"]:
-        assert name in hk.__all__
-
-    assert hk.__all__ == sorted(hk.__all__)
-
-
 def test_dense_block_on_a_model_without_bias():
     model = nn.Sequential(nn.Linear(3, 4, bias=False), nn.Tanh(), nn.Linear(4, 2)).to(DT)
     x = torch.randn(5, 3, dtype=DT)
@@ -546,17 +539,6 @@ def test_dense_block_on_a_model_without_bias():
 
     for layer in ("0", "2"):
         torch.testing.assert_close(r.extra["d"][layer].diagonal(), diag.diagonal[layer].flat())
-
-
-def test_docstring_examples_run():
-    import doctest
-
-    import hessiankit.reductions
-
-    result = doctest.testmod(hessiankit.reductions)
-
-    assert result.attempted >= 2
-    assert result.failed == 0
 
 
 @pytest.mark.parametrize("form", ["expand", "reduce", "mapping"])

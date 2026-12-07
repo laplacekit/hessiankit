@@ -1,4 +1,6 @@
-"""Independent references for the tests: dense Hessians through `torch.func`."""
+"""Independent references for the tests: dense Hessians through `torch.func`, and the dense
+matrices the factorizations stand for, built by hand from their fields. Nothing here imports
+the package."""
 
 import math
 
@@ -151,3 +153,98 @@ def ggn_block_trace(model, run, x, hessian: Tensor, names: list[str]) -> float:
     """The trace of `ggn_block`."""
 
     return ggn_block(model, run, x, hessian, names).trace().item()
+
+
+def by_rows(block: Tensor, d_out: int, d_in: int) -> Tensor:
+    """A block over `[W flat, b]` reordered to the rows of `[W | b]`, as `kron(G, A)` has them.
+
+    `W` is `[d_out, d_in]` row-major; each output row takes its weights, then its bias.
+    """
+
+    w = torch.arange(d_out * d_in).reshape(d_out, d_in)
+    order = torch.cat([w, d_out * d_in + torch.arange(d_out)[:, None]], 1).reshape(-1)
+
+    return block[order][:, order]
+
+
+def ggn_rows(model, run, x, hessian: Tensor, layer: str) -> Tensor:
+    """The dense GGN block of `layer` (`ggn_block`), in the rows of `[W | b]` with a bias."""
+
+    module = model.get_submodule(layer)
+    weight = module.weight
+    names = [f"{layer}.weight"]
+
+    if getattr(module, "bias", None) is None:
+        return ggn_block(model, run, x, hessian, names)
+
+    block = ggn_block(model, run, x, hessian, [*names, f"{layer}.bias"])
+
+    return by_rows(block, weight.shape[0], weight[0].numel())
+
+
+def per_example_hessian(loss, f: Tensor, y: Tensor | None) -> Tensor:
+    """`[N, K, K]`: the Hessian of `loss(f_n, y_n)` in `f_n`, one example at a time."""
+
+    k = math.prod(f.shape[1:])
+    out = []
+
+    for i in range(f.shape[0]):
+        yi = None if y is None else y[i : i + 1]
+
+        def one(fi: Tensor, yi=yi) -> Tensor:
+            return loss(fi.unsqueeze(0), yi)
+
+        out.append(torch.func.hessian(one)(f[i].detach()).reshape(k, k))
+
+    return torch.stack(out)
+
+
+def softmax_hessian(f: Tensor, y: Tensor | None = None) -> Tensor:
+    """The cross-entropy's Hessian in the logits `[..., C]`: PSD, with a zero eigenvalue."""
+
+    p = f.softmax(-1)
+
+    return torch.diag_embed(p) - p[..., :, None] * p[..., None, :]
+
+
+def cauchy(f: Tensor, y: Tensor) -> Tensor:
+    """The Cauchy loss `sum log(1 + (y - f)^2)`, not convex: its Hessian has negative signs."""
+
+    return torch.log1p((y - f) ** 2).sum()
+
+
+def relative(a: Tensor, b: Tensor) -> float:
+    """`||a - b|| / ||b||` (Frobenius), with `a` cast to `b`'s dtype."""
+
+    return float((a.to(b.dtype) - b).norm() / b.norm())
+
+
+# Dense matrices of the factorizations, in the gradient matrices' order ----------------------
+
+
+def basis(qa: Tensor, qg: Tensor) -> Tensor:
+    """`Q_G ⊗ Q_A`, block-diagonal over the groups for stacked bases `[G, ., .]`."""
+
+    if qa.dim() == 2:
+        return torch.kron(qg, qa)
+
+    return torch.block_diag(*[torch.kron(g, a) for g, a in zip(qg, qa, strict=True)])
+
+
+def kron_matrix(k) -> Tensor:
+    """KFAC's approximation of the summed block, `(G ⊗ A) / W`, from an `hk.LayerKron`, in
+    float64."""
+
+    a, g = k.a.to(torch.float64), k.g.to(torch.float64)
+    pairs = [(g, a)] if a.dim() == 2 else zip(g, a, strict=True)
+
+    return torch.block_diag(*[torch.kron(gi, ai) for gi, ai in pairs]) / k.total_weight
+
+
+def ekfac_matrix(e) -> Tensor:
+    """EKFAC's summed block `Q diag(scale) Q^T`, `Q = Q_G ⊗ Q_A`, from an `hk.LayerEKFAC`, in
+    float64."""
+
+    q = basis(e.qa.to(torch.float64), e.qg.to(torch.float64))
+
+    return q @ torch.diag(e.scale.to(torch.float64).reshape(-1)) @ q.T

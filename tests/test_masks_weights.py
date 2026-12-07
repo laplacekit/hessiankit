@@ -1,7 +1,7 @@
 import pytest
 import torch
 import torch.nn.functional as F
-from nets import make
+from nets import ClassFirst, PixelNet, make
 from torch import nn
 
 import hessiankit as hk
@@ -365,17 +365,6 @@ def test_reuse_check_skips_factors_masked_away():
         )
 
 
-class ClassFirst(nn.Module):
-    """The sequence net with classes on dim 1: `[N, C, T]`, here with C == T == 3."""
-
-    def __init__(self, inner: nn.Module) -> None:
-        super().__init__()
-        self.inner = inner
-
-    def forward(self, x):
-        return self.inner(x).transpose(1, 2)
-
-
 def test_output_mask_needs_one_axis_per_output_axis():
     # [N, C, T] with C == T: a mask [N, T] could be read as [N, C, 1], so it is refused, as
     # is every mask without a singleton event axis or of another rank.
@@ -413,18 +402,6 @@ def test_output_mask_class_first_equals_deleted(what):
         ref = part if ref is None else add(ref, part)
 
     assert_same(got, ref)
-
-
-class PixelNet(nn.Module):
-    """Linear(2, 3), tanh, Linear(3, 1) per pixel: `[N, H, W, 2]` to logits `[N, H, W]`."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.fc1 = nn.Linear(2, 3)
-        self.fc2 = nn.Linear(3, 1)
-
-    def forward(self, x):
-        return self.fc2(torch.tanh(self.fc1(x))).squeeze(-1)
 
 
 @pytest.mark.parametrize("what", WHAT)

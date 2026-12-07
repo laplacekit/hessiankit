@@ -3,6 +3,7 @@
 import pytest
 import torch
 from nets import make
+from reference import ggn_rows
 from torch import nn
 
 import hessiankit as hk
@@ -24,26 +25,9 @@ def grouped_head(groups: int) -> nn.Module:
 
 
 def dense_rows(model: nn.Module, name: str, x, hessian) -> torch.Tensor:
-    """`sum_n J_n^T H_n J_n` in the layer's `[W, b]`, flattened row by row (one row per
-    output channel: its weights, then its bias), from `torch.func.jacrev` per example."""
+    """`sum_n J_n^T H_n J_n` in the layer's `[W, b]`, one row per output channel."""
 
-    layer = model.get_submodule(name)
-    w, b = layer.weight.detach(), layer.bias.detach()
-    theta = {k: v.detach() for k, v in model.named_parameters()}
-    total = 0
-
-    for i in range(x.shape[0]):
-
-        def out(w, b, i=i):
-            params = {**theta, f"{name}.weight": w, f"{name}.bias": b}
-
-            return torch.func.functional_call(model, params, (x[i : i + 1],))[0].reshape(-1)
-
-        jw, jb = torch.func.jacrev(out, argnums=(0, 1))(w, b)
-        j = torch.cat([jw.flatten(2), jb.unsqueeze(-1)], -1).flatten(1)  # [K, P]
-        total = total + j.T @ hessian[i] @ j
-
-    return total
+    return ggn_rows(model, lambda m, x: m(x), x, hessian, name)
 
 
 def group_blocks(dense: torch.Tensor, groups: int) -> list[torch.Tensor]:

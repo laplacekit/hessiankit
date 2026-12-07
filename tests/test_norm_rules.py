@@ -8,6 +8,7 @@ from dataclasses import dataclass
 import pytest
 import torch
 import use_cases
+from nets import batchnorm
 from torch import Tensor, nn
 
 import hessiankit as hk
@@ -30,16 +31,6 @@ class Case:
     trailing: int | None
 
 
-def batchnorm(cls, c: int) -> nn.Module:
-    """A BatchNorm with random running statistics, in eval mode."""
-
-    module = cls(c)
-    module.running_mean.copy_(torch.randn(c))
-    module.running_var.copy_(torch.rand(c) + 0.5)
-
-    return module.eval()
-
-
 CASES = [
     Case("layernorm", lambda: nn.LayerNorm(6), (6,), 1),
     Case("layernorm-positions", lambda: nn.LayerNorm(6), (3, 6), 1),
@@ -52,10 +43,10 @@ CASES = [
     Case("groupnorm-one-group", lambda: nn.GroupNorm(1, 6), (6, 4), None),
     Case("groupnorm-per-channel", lambda: nn.GroupNorm(6, 6), (6, 4), None),
     Case("groupnorm-no-positions", lambda: nn.GroupNorm(2, 6), (6,), None),
-    Case("batchnorm1d", lambda: batchnorm(nn.BatchNorm1d, 6), (6,), None),
-    Case("batchnorm1d-length", lambda: batchnorm(nn.BatchNorm1d, 6), (6, 5), None),
-    Case("batchnorm2d", lambda: batchnorm(nn.BatchNorm2d, 6), (6, 3, 3), None),
-    Case("batchnorm3d", lambda: batchnorm(nn.BatchNorm3d, 6), (6, 2, 2, 2), None),
+    Case("batchnorm1d", lambda: batchnorm(6, nn.BatchNorm1d), (6,), None),
+    Case("batchnorm1d-length", lambda: batchnorm(6, nn.BatchNorm1d), (6, 5), None),
+    Case("batchnorm2d", lambda: batchnorm(6, nn.BatchNorm2d), (6, 3, 3), None),
+    Case("batchnorm3d", lambda: batchnorm(6, nn.BatchNorm3d), (6, 2, 2, 2), None),
 ]
 
 IDS = [c.id for c in CASES]
@@ -493,7 +484,7 @@ def fused_net(norm: type[nn.BatchNorm2d]) -> nn.Sequential:
     model = nn.Sequential(
         OrderedDict(
             conv=nn.Conv2d(3, 6, 3, padding=1),
-            bnact=batchnorm(norm, 6),
+            bnact=batchnorm(6, norm),
             pool=nn.AdaptiveAvgPool2d(1),
             flat=nn.Flatten(),
             fc=nn.Linear(6, 4),

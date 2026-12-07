@@ -8,7 +8,7 @@ of the masked loss, from `torch.func`.
 import pytest
 import torch
 import torch.nn.functional as F
-from reference import dense_ggn
+from reference import dense_ggn, per_example_hessian
 from torch import Tensor, nn
 from use_cases import CausalLM
 
@@ -60,38 +60,19 @@ def seg_case():
 CASES = {"lm": lm_case, "seg": seg_case}
 
 
-def masked_hessians(f: Tensor, y: Tensor, lik: hk.Categorical) -> Tensor:
-    """Per-example Hessians `[N, K, K]` of the cross-entropy summed over the kept positions."""
-
-    hessians = []
-
-    for i in range(f.shape[0]):
-        keep = y[i] != lik.ignore_index
-        target = y[i].where(keep, 0)
-
-        def loss(fi: Tensor, keep: Tensor = keep, target: Tensor = target) -> Tensor:
-            fi = fi.unsqueeze(0)
-            per = F.cross_entropy(
-                fi if lik.class_dim == 1 else fi.transpose(1, -1),
-                target.unsqueeze(0),
-                reduction="none",
-            )
-
-            return (per[0] * keep).sum()
-
-        k = f[i].numel()
-        hessians.append(torch.func.hessian(loss)(f[i].detach()).reshape(k, k))
-
-    return torch.stack(hessians)
-
-
 def reference(model, x, y, lik, layers) -> dict[str, Tensor]:
-    """The dense GGN diagonal of the masked loss, by layer path and `weight`/`bias`."""
+    """The dense GGN diagonal of the cross-entropy summed over the kept positions, by layer
+    path and `weight`/`bias`."""
 
     with torch.no_grad():
         f = model(x)
 
-    diag = dense_ggn(model, None, x, masked_hessians(f, y, lik))
+    def loss(f: Tensor, y: Tensor) -> Tensor:
+        logits = f.movedim(lik.class_dim, 1)
+
+        return F.cross_entropy(logits, y, ignore_index=lik.ignore_index, reduction="sum")
+
+    diag = dense_ggn(model, None, x, per_example_hessian(loss, f, y))
 
     return {k: v for k, v in diag.items() if k.rpartition(".")[0] in layers}
 

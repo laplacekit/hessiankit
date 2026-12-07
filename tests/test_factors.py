@@ -388,21 +388,6 @@ def test_from_dense_bad_shape_raises():
         hk.from_dense(torch.eye(4, dtype=DT), (4,))
 
 
-def test_public_names():
-    for name in [
-        "Grouping",
-        "Kind",
-        "OutputFactors",
-        "categorical",
-        "bernoulli",
-        "gaussian",
-        "from_dense",
-    ]:
-        assert name in hk.__all__
-
-    assert hk.__all__ == sorted(hk.__all__)
-
-
 def test_output_factors_bad_shapes_raise():
     with pytest.raises(hk.FactorError, match="vectors"):
         hk.OutputFactors(torch.ones(3))

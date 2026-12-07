@@ -197,12 +197,12 @@ def encoder() -> UseCase:
 
 
 class CausalLM(nn.Module):
-    """A one-block causal language model from `nn.Linear`, vocabulary 200: `[N, T, V]`.
+    """A one-block causal language model from `nn.Linear`: logits `[N, T, V]`.
 
     With `tied`, the output layer shares its weight with the embedding.
     """
 
-    def __init__(self, vocab: int = 200, d: int = 8, tied: bool = False) -> None:
+    def __init__(self, vocab: int = 20, d: int = 8, tied: bool = False) -> None:
         super().__init__()
         self.embed = nn.Embedding(vocab, d)
         self.norm = nn.LayerNorm(d)
@@ -227,14 +227,16 @@ class CausalLM(nn.Module):
         return self.lm_head(h)
 
 
-def lm(tied: bool = False) -> UseCase:
+def lm(tied: bool = False, vocab: int = 20) -> UseCase:
+    """A causal LM on 4 tokens of `vocab` classes: 4 x 20 = 80 exact passes, so MC."""
+
     torch.manual_seed(0)
-    model = CausalLM(tied=tied).to(DT)
+    model = CausalLM(vocab, tied=tied).to(DT)
     batches = []
 
     for lengths in ([4, 2, 3], [1, 4, 4]):
-        x = padded(3, 4, lengths, 200)
-        y = torch.randint(0, 200, (3, 4)).where(x["mask"], -100)
+        x = padded(3, 4, lengths, vocab)
+        y = torch.randint(0, vocab, (3, 4)).where(x["mask"], -100)
         batches.append((x, y))
 
     return UseCase(

@@ -9,6 +9,7 @@ sections and titles. `make docs` runs it after `quarto render`.
 Usage: `python docs/llms_txt.py` from the repository root.
 """
 
+import functools
 import re
 import tomllib
 from pathlib import Path
@@ -159,17 +160,24 @@ REFERENCE_PAGES = {
 }
 
 
-def reference_description(href: str) -> str:
-    """The first paragraph of the docstring a reference page shows."""
+@functools.cache
+def package():
+    """The `hessiankit` package as griffe reads it, loaded once."""
 
     import griffe
+
+    return griffe.load("hessiankit")
+
+
+def reference_description(href: str) -> str:
+    """The first paragraph of the docstring a reference page shows."""
 
     stem = Path(href).stem
 
     if stem in REFERENCE_PAGES:
         return REFERENCE_PAGES[stem]
 
-    docstring = griffe.load("hessiankit")[stem].docstring
+    docstring = package()[stem].docstring
 
     if docstring is None:
         return ""

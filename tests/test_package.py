@@ -1,22 +1,51 @@
+import doctest
+import importlib
 import pathlib
+import pkgutil
 import re
 
 import pytest
 
+import hessiankit as hk
+
 ROOT = pathlib.Path(__file__).parents[1]
+
+MODULES = ["hessiankit", *(f"hessiankit.{m.name}" for m in pkgutil.iter_modules(hk.__path__))]
+
+# Modules whose docstrings hold examples; each must run at least one.
+WITH_EXAMPLES = {
+    "hessiankit.defaults",
+    "hessiankit.factors",
+    "hessiankit.front",
+    "hessiankit.likelihoods",
+    "hessiankit.lowrank",
+    "hessiankit.reductions",
+    "hessiankit.results",
+    "hessiankit.testing",
+}
 
 
 def test_public_names():
-    import hessiankit as hk
+    expected = """
+        HessiankitError UnsupportedLayerError CaptureError FunctionalReuseError FactorError
+        Bernoulli Categorical FromHessian FromLoss Fisher Gaussian Likelihood
+        Batch LayerInfo Plan diagonal kfac plan
+        Capture Diagonal KFAC Layer Reduction Requirements estimate
+        Grouping Kind OutputFactors categorical bernoulli gaussian from_dense
+    """
 
-    assert set(hk.__all__) >= {
-        "HessiankitError",
-        "UnsupportedLayerError",
-        "CaptureError",
-        "FunctionalReuseError",
-        "FactorError",
-    }
+    assert set(hk.__all__) >= set(expected.split())
+    assert hk.__all__ == sorted(hk.__all__)
+    assert [name for name in hk.__all__ if not hasattr(hk, name)] == []
     assert issubclass(hk.FunctionalReuseError, hk.CaptureError)
+
+
+@pytest.mark.parametrize("name", MODULES)
+def test_docstring_examples_run(name):
+    result = doctest.testmod(importlib.import_module(name))
+
+    assert result.failed == 0
+    assert result.attempted > 0 or name not in WITH_EXAMPLES
 
 
 def names_private_torch(line: str) -> bool:

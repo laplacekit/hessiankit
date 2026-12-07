@@ -3,7 +3,7 @@ import warnings
 
 import pytest
 import torch
-from reference import dense_ggn
+from reference import cauchy, dense_ggn
 from torch import nn
 
 import hessiankit as hk
@@ -40,10 +40,6 @@ def autograd_scores(loss, f, y):
     return torch.stack(out)
 
 
-def cauchy(f, y):
-    return torch.log1p((y - f) ** 2).sum()
-
-
 def mlp(dtype=DT, out=3):
     torch.manual_seed(0)
 
@@ -56,7 +52,6 @@ def mlp(dtype=DT, out=3):
 def test_is_a_public_likelihood():
     lik = hk.FromLoss(nn.HuberLoss(reduction="sum"))
 
-    assert "FromLoss" in hk.__all__
     assert isinstance(lik, hk.Likelihood)
     assert lik.fishers() == frozenset({"exact", "empirical"})
     assert lik.output_mask(torch.randn(3, 2), torch.randn(3, 2)) is None

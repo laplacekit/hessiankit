@@ -2,9 +2,10 @@
 
 The site hides warnings (`warning: false` in `_quarto.yml`), so a page that hands
 hessiankit a model in training mode would render without showing the warning. This runs
-the README's example, the home page's and every docs page in one subprocess, with the
-training-mode warning recorded, and fails on any page that raises it. A page whose
-docs-only dependency (`transformers`, `matplotlib`, ...) isn't installed is skipped.
+the home page's example and every docs page in one subprocess, with the training-mode
+warning recorded, and fails on any page that raises it (`test_readme` checks the
+README's). A page whose docs-only dependency (`transformers`, `matplotlib`, ...) isn't
+installed is skipped.
 """
 
 import json
@@ -62,10 +63,9 @@ def python_block(text: str) -> str:
 def test_docs_examples_run_in_eval_mode(tmp_path):
     pages = sorted(DOCS.glob("quickstart/*.py")) + sorted(DOCS.glob("use_cases/*.py"))
 
-    for name, source in (("readme", ROOT / "README.md"), ("index", DOCS / "index.qmd")):
-        script = tmp_path / f"{name}.py"
-        script.write_text(python_block(source.read_text()))
-        pages.append(script)
+    script = tmp_path / "index.py"
+    script.write_text(python_block((DOCS / "index.qmd").read_text()))
+    pages.append(script)
 
     done = subprocess.run(
         [sys.executable, "-c", RUNNER, *map(str, pages)],
@@ -83,4 +83,4 @@ def test_docs_examples_run_in_eval_mode(tmp_path):
 
     assert errors == {}
     assert training == {}
-    assert any(p.endswith("readme.py") for p in ran) and any(p.endswith("index.py") for p in ran)
+    assert any(p.endswith("index.py") for p in ran)

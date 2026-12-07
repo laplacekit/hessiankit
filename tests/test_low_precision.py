@@ -6,15 +6,16 @@ so the error measured is the error of the low-precision passes alone.
 """
 
 import warnings
-from collections.abc import Callable
 from copy import deepcopy
-from dataclasses import dataclass
 from typing import Any
 
 import pytest
 import torch
 import torch.nn.functional as F
+from nets import Tied, batchnorm
+from reference import ekfac_matrix, relative, softmax_hessian
 from torch import Tensor, nn
+from use_cases import UseCase
 
 import hessiankit as hk
 
@@ -50,42 +51,17 @@ class Block(nn.Module):
         return self.head(h)
 
 
-def batchnorm(c: int) -> nn.BatchNorm2d:
-    """A BatchNorm with random running statistics."""
-
-    module = nn.BatchNorm2d(c)
-    module.running_mean.copy_(torch.randn(c))
-    module.running_var.copy_(torch.rand(c) + 0.5)
-
-    return module
-
-
-@dataclass
-class Case:
-    """A float64 model in eval mode, its batches and what the front door needs."""
-
-    model: nn.Module
-    batches: list[tuple[Any, Tensor]]
-    forward: Callable[[nn.Module, Any], Tensor] | None = None
-    position_mask: Callable[[Any], Tensor] | None = None
-
-    def kwargs(self) -> dict:
-        kw = {"forward": self.forward, "position_mask": self.position_mask}
-
-        return {k: v for k, v in kw.items() if v is not None}
-
-
-def mlp() -> Case:
+def mlp() -> UseCase:
     torch.manual_seed(0)
     model = nn.Sequential(
         nn.Linear(6, 16), nn.Tanh(), nn.Linear(16, 16), nn.Tanh(), nn.Linear(16, 5)
     )
     batches = [(torch.randn(8, 6), torch.randint(0, 5, (8,))) for _ in range(2)]
 
-    return Case(model.to(DT).eval(), batches)
+    return UseCase(model.to(DT).eval(), batches, hk.Categorical())
 
 
-def conv() -> Case:
+def conv() -> UseCase:
     torch.manual_seed(0)
     model = nn.Sequential(
         nn.Conv2d(2, 4, 3, padding=1),
@@ -99,10 +75,10 @@ def conv() -> Case:
     )
     batches = [(torch.randn(6, 2, 6, 6), torch.randint(0, 5, (6,))) for _ in range(2)]
 
-    return Case(model.to(DT).eval(), batches)
+    return UseCase(model.to(DT).eval(), batches, hk.Categorical())
 
 
-def block() -> Case:
+def block() -> UseCase:
     torch.manual_seed(0)
     model = Block()
     batches = []
@@ -111,9 +87,10 @@ def block() -> Case:
         mask = torch.arange(5)[None, :] < torch.tensor(lengths)[:, None]
         batches.append(({"x": torch.randn(4, 5, 6), "mask": mask}, torch.randint(0, 4, (4, 5))))
 
-    return Case(
+    return UseCase(
         model.to(DT).eval(),
         batches,
+        hk.Categorical(),
         forward=lambda m, x: m(x["x"], x["mask"]),
         position_mask=lambda x: x["mask"],
     )
@@ -131,26 +108,23 @@ def cast(x: Any, dtype: torch.dtype) -> Any:
     return x.to(dtype) if x.is_floating_point() else x
 
 
-def pair(name: str, low: torch.dtype) -> tuple[Case, Case]:
+def pair(name: str, low: torch.dtype) -> tuple[UseCase, UseCase]:
     """The case in `low`, and in float64 with the same rounded weights and inputs."""
 
     case = CASES[name]()
     model = deepcopy(case.model).to(low)
     batches = [(cast(x, low), y) for x, y in case.batches]
-    lowered = Case(model, batches, case.forward, case.position_mask)
+    lowered = UseCase(model, batches, case.likelihood, case.forward, case.position_mask)
 
-    reference = Case(
+    reference = UseCase(
         deepcopy(model).to(DT),
         [(cast(x, DT), y) for x, y in batches],
+        case.likelihood,
         case.forward,
         case.position_mask,
     )
 
     return lowered, reference
-
-
-def relative(got: Tensor, want: Tensor) -> float:
-    return ((got.to(DT) - want).norm() / want.norm()).item()
 
 
 def tensors(result: hk.Result) -> dict[str, Tensor]:
@@ -193,9 +167,9 @@ def compare(got: hk.Result, want: hk.Result, low: torch.dtype) -> dict[str, floa
     return errors
 
 
-def run(method: str, case: Case, **options) -> hk.Result:
+def run(method: str, case: UseCase, **options) -> hk.Result:
     return getattr(hk, method)(
-        case.model, case.batches, hk.Categorical(), fisher="exact", **case.kwargs(), **options
+        case.model, case.batches, case.likelihood, fisher="exact", **case.kwargs(), **options
     )
 
 
@@ -206,7 +180,8 @@ def run(method: str, case: Case, **options) -> hk.Result:
 def test_matches_float64_with_the_same_weights(method, name, low, dtype):
     lowered, reference = pair(name, low)
 
-    got = run(method, lowered, dtype=dtype)
+    # float64 is the default dtype, so it isn't passed.
+    got = run(method, lowered, **({} if dtype == DT else {"dtype": dtype}))
     want = run(method, reference)
 
     assert not got.uncovered
@@ -263,25 +238,6 @@ def test_plan_covers_every_parameter(name, low):
     assert set(plan.layers) == {n.rpartition(".")[0] for n, _ in lowered.model.named_parameters()}
 
 
-def dense_ekfac(e: hk.LayerEKFAC) -> Tensor:
-    """`(Q_G ⊗ Q_A) diag(scale) (Q_G ⊗ Q_A)^T` in float64, which doesn't depend on the bases.
-
-    Stacked bases (a norm layer, one group per channel) give one block per group.
-    """
-
-    if e.qa.ndim == 2:
-        q = torch.kron(e.qg.to(DT), e.qa.to(DT))
-
-        return q @ torch.diag(e.scale.to(DT).flatten()) @ q.T
-
-    blocks = [
-        dense_ekfac(hk.LayerEKFAC(qa, qg, scale, e.total_weight))
-        for qa, qg, scale in zip(e.qa, e.qg, e.scale, strict=True)
-    ]
-
-    return torch.block_diag(*blocks)
-
-
 @pytest.mark.parametrize("name", list(CASES))
 def test_ekfac_matches_a_float64_ekfac(name):
     lowered, reference = pair(name, torch.bfloat16)
@@ -292,7 +248,7 @@ def test_ekfac_matches_a_float64_ekfac(name):
     assert got.ekfac.keys() == want.ekfac.keys()
 
     errors = {
-        n: relative(dense_ekfac(got.ekfac[n]), dense_ekfac(want.ekfac[n])) for n in want.ekfac
+        n: relative(ekfac_matrix(got.ekfac[n]), ekfac_matrix(want.ekfac[n])) for n in want.ekfac
     }
     print(f"bf16 dense EKFAC worst: {max(errors.values()):.2e}")
 
@@ -316,8 +272,10 @@ def test_logits_cast_to_float32(method):
     torch.manual_seed(0)
     model = Upcast().to(torch.bfloat16).eval()
     batches = [(torch.randn(8, 6, dtype=torch.bfloat16), torch.randint(0, 5, (8,)))]
-    lowered = Case(model, batches)
-    reference = Case(deepcopy(model).to(DT), [(x.to(DT), y) for x, y in batches])
+    lowered = UseCase(model, batches, hk.Categorical())
+    reference = UseCase(
+        deepcopy(model).to(DT), [(x.to(DT), y) for x, y in batches], hk.Categorical()
+    )
 
     got = run(method, lowered)
     want = run(method, reference)
@@ -343,6 +301,7 @@ def test_compute_sums_a_low_precision_model_in_float32():
                 layers=layers,
                 diagonal=True,
                 kfac="expand",
+                reductions={"dense": hk.Dense()},
                 dtype=dtype,
             )
 
@@ -351,9 +310,14 @@ def test_compute_sums_a_low_precision_model_in_float32():
     got = total(lowered.model, None)
     same = total(lowered.model, torch.float32)
 
+    assert got.dense.keys() == set(layers)
+
     for key, t in tensors(got).items():
         assert t.dtype == torch.float32
         torch.testing.assert_close(t, tensors(same)[key], rtol=0, atol=0)
+
+    for d in got.dense.values():
+        assert d.total_weight.dtype == torch.float32
 
     want = total(reference.model, None)
     compare(got, want, torch.bfloat16)
@@ -565,19 +529,6 @@ def test_a_layernorm_subclass_in_bfloat16_is_left_out_or_warns():
     assert "1" in hk.plan(model.float(), (x.float(), y.float()), hk.Gaussian()).layers
 
 
-class Tied(nn.Module):
-    """Two Linear layers with one weight."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.a = nn.Linear(5, 5)
-        self.b = nn.Linear(5, 5)
-        self.b.weight = self.a.weight
-
-    def forward(self, x: Tensor) -> Tensor:
-        return self.b(torch.tanh(self.a(x)))
-
-
 class ScaledReuse(nn.Module):
     """A weight used again outside its layer, at a tenth."""
 
@@ -630,7 +581,7 @@ def tanh_norm_net() -> nn.Module:
 def test_moderate_reuse_is_caught_in_bfloat16(make, layers, match):
     torch.manual_seed(0)
     model = make().to(torch.bfloat16).eval()
-    shape = (8, 2, 4, 4) if make is tanh_norm_net else (8, 5 if make is Tied else 4)
+    shape = (8, 2, 4, 4) if make is tanh_norm_net else (8, 4)
     x = torch.randn(shape, dtype=torch.bfloat16)
     y = torch.randint(0, 3, (8,))
 
@@ -646,12 +597,6 @@ def test_moderate_reuse_is_caught_in_bfloat16(make, layers, match):
 
 
 # Likelihoods other than Categorical ---------------------------------------------------------
-
-
-def softmax_hessian(f: Tensor, y: Tensor | None) -> Tensor:
-    p = f.softmax(-1)
-
-    return torch.diag_embed(p) - p[..., :, None] * p[..., None, :]
 
 
 LIKELIHOODS = {

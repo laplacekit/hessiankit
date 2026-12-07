@@ -3,23 +3,12 @@ import warnings
 import pytest
 import torch
 from curvlinops import KFACLinearOperator
-from nets import make
+from nets import ClassFirst, make
 from torch import nn
 
 import hessiankit as hk
 
 DT = torch.float64
-
-
-class ClassFirst(nn.Module):
-    """Moves the class axis of a `[N, T, C]` model to dim 1, as `nn.CrossEntropyLoss` wants."""
-
-    def __init__(self, inner: nn.Module) -> None:
-        super().__init__()
-        self.inner = inner
-
-    def forward(self, x):
-        return self.inner(x).transpose(1, 2)
 
 
 def setup(net_name: str, lik: str):

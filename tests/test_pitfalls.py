@@ -9,26 +9,13 @@ import warnings
 import pytest
 import torch
 import use_cases
-from nets import make
+from nets import categorical, make, mlp_case
 from torch import nn
 
 import hessiankit as hk
 
 DT = torch.float64
 ROOT = pathlib.Path(__file__).parents[1]
-
-
-def mlp_case(train: bool = False):
-    torch.manual_seed(0)
-    model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 3)).to(DT)
-    model.train(train)
-    batch = (torch.randn(6, 4, dtype=DT), torch.randint(0, 3, (6,)))
-
-    return model, batch
-
-
-def categorical(f):
-    return hk.categorical(f, kind="exact")
 
 
 def training_warnings(record):
@@ -128,12 +115,14 @@ def test_version():
 # Train mode ------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("method", ["kfac", "diagonal", "estimate"])
+@pytest.mark.parametrize("method", ["kfac", "diagonal", "ekfac", "dense", "estimate"])
 def test_front_door_warns_once_in_training_mode(method):
     model, batch = mlp_case(train=True)
     calls = {
         "kfac": lambda: hk.kfac(model, [batch, batch], hk.Categorical()),
         "diagonal": lambda: hk.diagonal(model, [batch, batch], hk.Categorical()),
+        "ekfac": lambda: hk.ekfac(model, [batch, batch], hk.Categorical()),
+        "dense": lambda: hk.dense(model, [batch, batch], hk.Categorical()),
         "estimate": lambda: hk.estimate(
             model, [batch, batch], hk.Categorical(), {"d": hk.Diagonal()}
         ),
@@ -237,8 +226,15 @@ def test_bernoulli_refuses_targets_outside_zero_one(fisher):
     y[2] = -100
     hk.diagonal(model, [(x, y)], hk.Bernoulli(ignore_index=-100), fisher=fisher)
 
-    with pytest.raises(hk.FactorError, match=r"\[0, 1\]"):
+    with pytest.raises(hk.FactorError, match=r"labels in \[0, 1\]"):
         hk.bernoulli(torch.zeros(4, 1), kind=fisher, targets=y.float())
+
+    with pytest.raises(hk.FactorError, match=r"labels in \[0, 1\]"):
+        hk.Bernoulli().factors(torch.zeros(4, 1, dtype=DT), y, fisher=fisher)
+
+    # Soft labels pass.
+    soft = torch.tensor([[0.3], [1.0], [0.0], [0.5]], dtype=DT)
+    hk.bernoulli(torch.zeros(4, 1, dtype=DT), kind=fisher, targets=soft)
 
 
 # The Fisher actually used ----------------------------------------------------------------

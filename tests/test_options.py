@@ -3,24 +3,13 @@ computation."""
 
 import pytest
 import torch
-from nets import make
+from nets import categorical, make, mlp_case
+from reference import softmax_hessian
 from torch import Tensor, nn
 
 import hessiankit as hk
 
 DT = torch.float64
-
-
-def mlp_case():
-    torch.manual_seed(0)
-    model = nn.Sequential(nn.Linear(4, 8), nn.ReLU(), nn.Linear(8, 3)).to(DT).eval()
-    batch = (torch.randn(6, 4, dtype=DT), torch.randint(0, 3, (6,)))
-
-    return model, batch
-
-
-def categorical(f):
-    return hk.categorical(f, kind="exact")
 
 
 # Literal options ------------------------------------------------------------------------
@@ -66,14 +55,6 @@ def test_from_hessian_refuses_an_unknown_grouping():
 
 
 # FromHessian with a zero eigenvalue ------------------------------------------------------
-
-
-def softmax_hessian(f: Tensor, y: Tensor | None) -> Tensor:
-    """The cross-entropy's Hessian in the logits: PSD, with a zero eigenvalue."""
-
-    p = f.softmax(-1)
-
-    return torch.diag_embed(p) - p.unsqueeze(-1) * p.unsqueeze(-2)
 
 
 @pytest.mark.parametrize("seed", range(5))
@@ -178,21 +159,6 @@ def test_plan_notes_training_mode():
 
 
 # Smaller refusals ------------------------------------------------------------------------
-
-
-def test_bernoulli_empirical_refuses_targets_outside_0_1():
-    f = torch.randn(4, 1, dtype=DT)
-
-    with pytest.raises(hk.FactorError, match=r"labels in \[0, 1\]"):
-        hk.bernoulli(f, kind="empirical", targets=torch.tensor([[1.0], [2.0], [0.0], [1.0]]))
-
-    with pytest.raises(hk.FactorError, match=r"labels in \[0, 1\]"):
-        hk.Bernoulli().factors(f, torch.full((4, 1), -100.0), fisher="empirical")
-
-    # Soft labels and void labels with ignore_index pass.
-    hk.bernoulli(f, kind="empirical", targets=torch.tensor([[0.3], [1.0], [0.0], [0.5]]))
-    y = torch.tensor([[1.0], [-100.0], [0.0], [1.0]])
-    hk.Bernoulli(ignore_index=-100).factors(f, y, fisher="empirical")
 
 
 @pytest.mark.parametrize("bad", [float("nan"), -1.0])

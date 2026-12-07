@@ -5,6 +5,7 @@ from dataclasses import dataclass
 import pytest
 import torch
 import use_cases
+from nets import layer_of
 from reference import ggn_block, outer_sum
 from test_reductions import DenseBlock
 from torch import nn
@@ -244,17 +245,6 @@ def test_check_reduction_takes_a_float32_tolerance():
     check_reduction(Drifting(), case.model, case.batches[0], case.likelihood, float32_rtol=0.1)
 
 
-def test_docstring_examples_run():
-    import doctest
-
-    import hessiankit.testing
-
-    result = doctest.testmod(hessiankit.testing)
-
-    assert result.attempted >= 2
-    assert result.failed == 0
-
-
 # reference(block, layer) ---------------------------------------------------------------
 
 
@@ -286,20 +276,6 @@ def test_reference_gets_each_layer():
 # matrix_order ----------------------------------------------------------------------------
 
 
-def _layer(module, d_in, groups=1):
-    return hk.Layer(
-        name="0",
-        module=module,
-        weight_shape=tuple(module.weight.shape),
-        d_in=d_in,
-        d_out=module.weight.shape[0],
-        groups=groups,
-        has_bias=module.bias is not None,
-        dtype=DT,
-        device=torch.device("cpu"),
-    )
-
-
 ORDER_CASES = {
     "linear": (lambda: nn.Linear(5, 4), (5,), 5, 1),
     "linear without bias": (lambda: nn.Linear(5, 4, bias=False), (5,), 5, 1),
@@ -313,7 +289,7 @@ def test_matrix_order_reorders_the_dense_block_into_gradient_matrices(name):
     torch.manual_seed(0)
     module = make().to(DT)
     model = nn.Sequential(module, nn.Flatten()).eval()
-    layer = _layer(module, d_in, groups)
+    layer = layer_of(model, "0", groups)
     n = 7
     x = torch.randn(n, *shape, dtype=DT)
     v = torch.randn_like(model(x))
