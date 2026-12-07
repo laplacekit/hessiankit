@@ -277,14 +277,10 @@ def _front(
         if len(forms) == 1:
             form_used = forms.pop()
 
-    return Result(
-        diagonal=total.diagonal,
+    return replace(
+        total,
         kron=krons,
-        ekfac=total.ekfac,
-        dense=total.dense,
         uncovered=dict(plan.uncovered),
-        extra=total.extra,
-        reductions=total.reductions,
         fisher=plan.fisher,
         mc_samples=plan.mc_samples if plan.fisher == "mc" else None,
         form=form_used,
@@ -297,8 +293,8 @@ def _first_reductions(
     """The reductions of the first batch.
 
     For KFAC the first batch also gives each layer's coherence `r`, and both forms where
-    one may be picked (one output position under `"auto"`, or a reduce given by layer), so
-    `_choose_forms` keeps either without another backward pass.
+    one may be picked (one output position under `"auto"` and a layer with several, or a
+    reduce given by layer), so `_choose_forms` keeps either without another backward pass.
     """
 
     if method == "diagonal":
@@ -318,7 +314,10 @@ def _first_reductions(
 
     by_layer = isinstance(form, Mapping) and "reduce" in form.values()
 
-    if by_layer or (plan.form == "auto" and plan.output_positions == 1):
+    # With one position per layer, the two forms are the same.
+    several = any(info.positions > 1 for info in plan.layers.values())
+
+    if by_layer or (plan.form == "auto" and plan.output_positions == 1 and several):
         todo["reduce"] = KFAC("reduce", a_positions="support")
 
     return todo

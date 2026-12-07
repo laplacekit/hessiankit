@@ -268,19 +268,16 @@ class Diagonal:
 
         c = capture
         layer = c.layer
-        x = c.x[..., :-1] if layer.has_bias else c.x
-        wd, bd = diagonal_sum(
-            c.d, x, c.weight * c.sign, layer.groups, layer.has_bias, self.chunk_bytes
-        )
+        out = diagonal_sum(c.d, c.x, c.weight * c.sign, self.chunk_bytes)
         bias = state.bias
 
-        if bias is not None and bd is not None:
-            bias = bias + bd
+        if bias is not None:
+            out, bias = out[:, :-1], bias + out[:, -1]
 
         # The examples count once per batch, not once per output factor.
         total = state.total_weight + c.weight.sum() if c.last else state.total_weight
 
-        return LayerDiagonal(state.weight + wd.reshape(layer.weight_shape), bias, total)
+        return LayerDiagonal(state.weight + out.reshape(layer.weight_shape), bias, total)
 
     def merge(self, a: LayerDiagonal, b: LayerDiagonal, /) -> LayerDiagonal:
         """`a + b`."""
@@ -419,8 +416,7 @@ class KFAC:
             m = torch.where(none, m, reached)
             t = m.sum(1)
 
-        x = c.x[..., :-1] if c.layer.has_bias else c.x
-        a = state.a + kfac_a(x, m, c.weight, t, form, c.layer.has_bias, separate)
+        a = state.a + kfac_a(c.x, m, c.weight, t, form, separate)
 
         return LayerKron(a, g, state.total_weight + c.weight.sum(), form=form)
 

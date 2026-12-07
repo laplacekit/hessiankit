@@ -55,7 +55,7 @@ Form = Literal["auto", "expand", "reduce"] | Mapping[str, KFACType]
 or a form by layer path (the layers not listed take `"auto"`)."""
 
 
-def form_for(r: float | None, p: int) -> Literal["expand", "reduce"] | None:
+def form_for(r: float | None, p: int) -> KFACType | None:
     """The form `form="auto"` takes for coherence `r` with `p` output positions per example.
 
     Reduce only for an output with one position and `r > REDUCE_COHERENCE`. With several

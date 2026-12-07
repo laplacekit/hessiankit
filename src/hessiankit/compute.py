@@ -217,39 +217,28 @@ def compute(
                 f"in reductions=, put it on hk.KFAC(..., {option}={value!r}) there"
             )
 
-    if a_positions is not None and a_positions not in get_args(APositions):
-        raise ConfigurationError(f"a_positions must be 'all' or 'support'; got {a_positions!r}")
+    # The reductions check their own options, the diagonal's also when it isn't asked for.
+    shorthands: dict[str, tuple[str, Reduction]] = {}
+    diagonal_reduction = Diagonal(chunk_bytes)
 
-    if conv_groups is not None and conv_groups not in get_args(ConvGroups):
-        raise ConfigurationError(
-            f"conv_groups must be 'separate' or 'average'; got {conv_groups!r}"
-        )
+    if diagonal:
+        shorthands["diagonal"] = ("diagonal=True", diagonal_reduction)
 
-    if isinstance(chunk_bytes, bool) or chunk_bytes < 1:
-        raise ConfigurationError(f"chunk_bytes must be at least 1; got {chunk_bytes}")
+    if kfac is not None:
+        kron = KFAC(kfac, a_positions or "all", conv_groups or "separate")
+        shorthands["kron"] = ("kfac=", kron)
 
     given_reductions = {} if reductions is None else reductions
     _check_mapping(given_reductions)
     todo: dict[str, Reduction] = dict(given_reductions)
 
-    for name, wanted, flag, reduction in (
-        ("diagonal", diagonal, "diagonal=True", lambda: Diagonal(chunk_bytes)),
-        (
-            "kron",
-            kfac is not None,
-            "kfac=",
-            lambda: KFAC(kfac or "expand", a_positions or "all", conv_groups or "separate"),
-        ),
-    ):
-        if not wanted:
-            continue
-
+    for name, (flag, reduction) in shorthands.items():
         if name in todo:
             raise ConfigurationError(
                 f"{flag} is short for reductions[{name!r}], which is given too; pass one of them"
             )
 
-        todo[name] = reduction()
+        todo[name] = reduction
 
     def given(f: Tensor, positions: Mapping[str, int]) -> Masks:
         return masks, output_mask, event_axes, None
@@ -368,9 +357,17 @@ def _run(
         if fac.signs is not None and bool((fac.signs < 0).any()):
             _check_signs(reductions)
 
-        unchecked = {layer.name for layer in found} if check_reuse else set()
         specs = {
-            layer.name: _layer(layer, copies, raw[layer.name], dt, f.device) for layer in found
+            layer.name: layer_view(
+                layer.name,
+                layer.module,
+                copies[layer.weight],
+                layer.bias is not None,
+                raw[layer.name],
+                dt,
+                f.device,
+            )
+            for layer in found
         }
         xs = {layer.name: _with_bias(raw[layer.name], layer.bias is not None) for layer in found}
 
@@ -378,7 +375,7 @@ def _run(
             xs[name] = xs[name] * keep[:, :, None, None]
 
         # Only the layers still to check keep their input without the masks and bias column.
-        raw = {name: x for name, x in raw.items() if name in unchecked}
+        raw = raw if check_reuse else {}
         states = {
             r: {name: red.init(spec) for name, spec in specs.items()}
             for r, red in reductions.items()
@@ -390,7 +387,14 @@ def _run(
 
         for e in range(fac.num):
             vector = fac.vectors[e].to(f.dtype)
-            grads = backward(run, vector, copies, found, e == fac.num - 1, create_graph)
+            checking = {
+                n: copies[n]
+                for layer in found
+                if layer.name in raw
+                for n in (layer.weight, layer.bias)
+                if n is not None
+            }
+            grads = backward(run, vector, checking, found, e == fac.num - 1, create_graph)
             s = ones
 
             if fac.signs is not None:
@@ -405,15 +409,13 @@ def _run(
                 # dtype they were captured in.
                 captured = run.grads[name].dtype
 
-                if name in unchecked and _skips_reuse_check(layer, captured):
+                if name in raw and _skips_reuse_check(layer, captured):
                     _warn_unchecked(layer, captured)
-                    unchecked.discard(name)
                     del raw[name]
 
                 tol = _reuse_tolerance(captured)
 
-                if name in unchecked and reuse_check(layer, d, raw[name], grads, tol):
-                    unchecked.discard(name)
+                if name in raw and reuse_check(layer, d, raw[name], grads, tol):
                     del raw[name]
 
                 if name in deleted:
@@ -546,25 +548,25 @@ def _check_signs(reductions: Mapping[str, Reduction]) -> None:
         )
 
 
-def _layer(
-    layer: Resolved,
-    copies: Mapping[str, Tensor],
+def layer_view(
+    name: str,
+    module: nn.Module,
+    weight: Tensor,
+    has_bias: bool,
     x: Tensor,
     dtype: torch.dtype,
     device: torch.device,
 ) -> Layer:
-    """The public view of a requested layer, from its input `[N, T, G, D_in]`."""
-
-    weight = copies[layer.weight]
+    """The public view of a requested layer, from its weight and input `[N, T, G, D_in]`."""
 
     return Layer(
-        name=layer.name,
-        module=layer.module,
+        name=name,
+        module=module,
         weight_shape=tuple(weight.shape),
         d_in=x.shape[-1],
         d_out=weight.numel() // x.shape[-1],
         groups=x.shape[2],
-        has_bias=layer.bias is not None,
+        has_bias=has_bias,
         dtype=dtype,
         device=device,
     )

@@ -213,7 +213,8 @@ def check_reduction(
 
     _check_reduction_type(reduction, "reduction")
     inputs, targets, weights = _unpack(batch, 0)
-    n = _batch_size(inputs)
+    first = _first_tensor(inputs)
+    n = first.shape[0]
 
     if n < 3:
         raise ConfigurationError(f"check_reduction needs a batch of at least 3 examples; got {n}")
@@ -222,7 +223,7 @@ def check_reduction(
     batch64 = _cast((inputs, targets, weights), torch.float64)
 
     if batch64[2] is None:
-        ones = torch.ones(n, dtype=torch.float64, device=_device(inputs))
+        ones = torch.ones(n, dtype=torch.float64, device=first.device)
         batch64 = (batch64[0], batch64[1], ones)
 
     laws = _Laws(reduction, model64, layers, forward, position_mask, rules, rtol)
@@ -540,30 +541,19 @@ def _keys(value: Any) -> list[Any]:
     return sorted(value, key=repr) if isinstance(value, Mapping) else []
 
 
-def _batch_size(inputs: Any) -> int:
-    """The batch size of a tensor, or of the first tensor in a mapping, tuple or list."""
+def _first_tensor(inputs: Any) -> Tensor:
+    """The inputs if a tensor, else the first tensor in a mapping, tuple or list."""
 
     if isinstance(inputs, Tensor):
-        return inputs.shape[0]
+        return inputs
 
     values = list(inputs.values()) if isinstance(inputs, Mapping) else list(inputs)
 
     for value in values:
         if isinstance(value, Tensor):
-            return value.shape[0]
+            return value
 
     raise ConfigurationError("check_reduction needs inputs with a tensor, the batch first")
-
-
-def _device(inputs: Any) -> torch.device:
-    """The device of the first tensor of the inputs."""
-
-    if isinstance(inputs, Tensor):
-        return inputs.device
-
-    values = list(inputs.values()) if isinstance(inputs, Mapping) else list(inputs)
-
-    return next(v.device for v in values if isinstance(v, Tensor))
 
 
 def _cat(a: Any, b: Any) -> Any:

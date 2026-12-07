@@ -6,7 +6,7 @@ with `T_n = 0` gets weight 0.
 """
 
 import math
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from typing import Literal
 
 import torch
@@ -227,46 +227,55 @@ def counted(m: Tensor, w: Tensor) -> tuple[Tensor, Tensor]:
     return t, torch.where(t > 0, w, torch.zeros_like(w))
 
 
-def diagonal_sum(
-    d: Tensor, x: Tensor, ws: Tensor, groups: int, has_bias: bool, chunk_bytes: int
-) -> tuple[Tensor, Tensor | None]:
+def per_example(dg: Tensor, x: Tensor, chunk_bytes: int) -> Iterator[tuple[slice, Tensor]]:
+    """The per-example gradient matrices, a chunk of examples at a time.
+
+    Args:
+        dg: Output gradients by group, `[N, T, G, O]`.
+        x: Inputs `[N, T, G, K]`.
+        chunk_bytes: Upper bound on the bytes of the gradients of one chunk. At least one
+            example is always taken.
+
+    Yields:
+        The chunk's rows and its gradients `sum_t dg_nt x_nt^T`, `[n, G, O, K]`.
+    """
+
+    n, _, groups, o = dg.shape
+    chunk = max(1, chunk_bytes // (groups * o * x.shape[-1] * dg.element_size()))
+
+    for i in range(0, n, chunk):
+        rows = slice(i, i + chunk)
+
+        yield rows, torch.einsum("ntgo,ntgi->ngoi", dg[rows], x[rows])
+
+
+def diagonal_sum(d: Tensor, x: Tensor, ws: Tensor, chunk_bytes: int) -> Tensor:
     """`sum_n ws_n (per-example gradient)^2` for one output factor.
 
     Args:
         d: Output gradients `[N, T, D_out]`, zero at masked positions.
-        x: Inputs `[N, T, G, D_in]`, without a bias column.
+        x: Inputs `[N, T, G, K]`, the bias column included.
         ws: Weight times sign per example, `[N]`.
-        groups: `G`.
-        has_bias: Whether to return the bias part.
         chunk_bytes: Upper bound on the bytes of per-example gradients held at once when
             `T > 1`. At least one example is always taken.
 
     Returns:
-        The weight part `[D_out, D_in]` and the bias part `[D_out]` or `None`.
+        `[D_out, K]`, the bias last.
     """
 
     n, t, d_out = d.shape
-    d_in = x.shape[-1]
-    dg = d.reshape(n, t, groups, d_out // groups)
+    dg = d.unflatten(-1, (x.shape[2], -1))
 
     if t == 1:
-        weight = torch.einsum("n,ngo,ngi->goi", ws, dg[:, 0] ** 2, x[:, 0] ** 2)
-        bias = torch.einsum("n,no->o", ws, d[:, 0] ** 2) if has_bias else None
-
-        return weight.reshape(d_out, d_in), bias
+        return torch.einsum("n,ngo,ngi->goi", ws, dg[:, 0] ** 2, x[:, 0] ** 2).flatten(0, 1)
 
     # Several positions: the per-example gradient sums over positions before squaring.
-    per_example = d_out * d_in * d.element_size()
-    chunk = max(1, chunk_bytes // per_example)
-    weight = d.new_zeros(groups, d_out // groups, d_in)
+    out = d.new_zeros(x.shape[2], d_out // x.shape[2], x.shape[-1])
 
-    for i in range(0, n, chunk):
-        grad = torch.einsum("ntgo,ntgi->ngoi", dg[i : i + chunk], x[i : i + chunk])
-        weight = weight + torch.einsum("n,ngoi->goi", ws[i : i + chunk], grad**2)
+    for rows, grad in per_example(dg, x, chunk_bytes):
+        out = out + torch.einsum("n,ngoi->goi", ws[rows], grad**2)
 
-    bias = torch.einsum("n,no->o", ws, d.sum(1) ** 2) if has_bias else None
-
-    return weight.reshape(d_out, d_in), bias
+    return out.flatten(0, 1)
 
 
 def kfac_a(
@@ -275,54 +284,39 @@ def kfac_a(
     w: Tensor,
     t: Tensor,
     kfac: Literal["expand", "reduce"],
-    has_bias: bool,
     separate: bool = True,
 ) -> Tensor:
-    """The input factor `A`, the bias column last.
+    """The input factor `A`.
 
     Expand: `sum_n w_n / T_n sum_t m_nt x_nt x_nt^T`. Reduce: `sum_n w_n xbar_n xbar_n^T`,
     `xbar_n` the mean of `x_nt` over the unmasked positions. With `G > 1` groups and
-    `separate`, one `A` per group from that group's inputs, `[G, D_in (+1), D_in (+1)]`;
-    else the input is averaged over its groups first, as in Curvlinops 3.0.1.
+    `separate`, one `A` per group from that group's inputs, `[G, K, K]`; else the input is
+    averaged over its groups first, as in Curvlinops 3.0.1.
 
     Args:
-        x: Inputs `[N, T, G, D_in]`, without a bias column.
+        x: Inputs `[N, T, G, K]`, the bias column included.
         m: Position mask `[N, T]`.
         w: Weights `[N]`, 0 for the examples left out.
         t: `T_n`, `[N]`.
         kfac: `"expand"` or `"reduce"`.
-        has_bias: Whether to append the bias column.
         separate: One `A` per group, rather than one of the inputs averaged over groups.
     """
 
     per = 1 / t.clamp_min(1)
+    grouped = separate and x.shape[2] > 1
 
-    if separate and x.shape[2] > 1:
-        if has_bias:
-            x = torch.cat([x, x.new_ones(*x.shape[:-1], 1)], -1)
-
-        if kfac == "expand":
-            coef = (w * per).unsqueeze(1) * m
-
-            return torch.einsum("nt,ntgi,ntgj->gij", coef, x, x)
-
-        mean = torch.einsum("nt,ntgi->ngi", m, x) * per[:, None, None]
-
-        return torch.einsum("n,ngi,ngj->gij", w, mean, mean)
-
-    x = x.mean(2)
-
-    if has_bias:
-        x = torch.cat([x, x.new_ones(*x.shape[:-1], 1)], -1)
+    if not grouped:
+        x = x.mean(2, keepdim=True)
 
     if kfac == "expand":
         coef = (w * per).unsqueeze(1) * m
+        out = torch.einsum("nt,ntgi,ntgj->gij", coef, x, x)
 
-        return torch.einsum("nt,nti,ntj->ij", coef, x, x)
+    else:
+        mean = torch.einsum("nt,ntgi->ngi", m, x) * per[:, None, None]
+        out = torch.einsum("n,ngi,ngj->gij", w, mean, mean)
 
-    mean = torch.einsum("nt,nti->ni", m, x) * per.unsqueeze(1)
-
-    return torch.einsum("n,ni,nj->ij", w, mean, mean)
+    return out if grouped else out[0]
 
 
 def kfac_g(d: Tensor, w: Tensor, kfac: Literal["expand", "reduce"], groups: int = 1) -> Tensor:
@@ -338,22 +332,14 @@ def kfac_g(d: Tensor, w: Tensor, kfac: Literal["expand", "reduce"], groups: int 
         groups: The groups to split `D_out` into; 1 gives the full `G`.
     """
 
-    if groups > 1:
-        dg = d.unflatten(-1, (groups, -1))
+    dg = d.unflatten(-1, (groups, -1))
 
-        if kfac == "expand":
-            return torch.einsum("n,ntgo,ntgp->gop", w, dg, dg)
+    if kfac == "reduce":
+        dg = dg.sum(1, keepdim=True)
 
-        total = dg.sum(1)
+    out = torch.einsum("n,ntgo,ntgp->gop", w, dg, dg)
 
-        return torch.einsum("n,ngo,ngp->gop", w, total, total)
-
-    if kfac == "expand":
-        return torch.einsum("n,nto,ntp->op", w, d, d)
-
-    total = d.sum(1)
-
-    return torch.einsum("n,no,np->op", w, total, total)
+    return out if groups > 1 else out[0]
 
 
 def coherent(d: Tensor, w: Tensor) -> tuple[Tensor, Tensor]:
@@ -392,7 +378,7 @@ def ekfac_sum(
         `[G, D_out / G, K]` for one basis per group, else `[D_out, K]`.
     """
 
-    n, t, d_out = d.shape
+    _, t, d_out = d.shape
     groups, k = x.shape[2], x.shape[3]
     dg = d.unflatten(-1, (groups, -1))  # [N, T, G, D_out / G]
 
@@ -400,13 +386,11 @@ def ekfac_sum(
     # groups, so it is formed per example before the output basis.
     if qa.dim() == 2 and groups > 1:
         xr = torch.einsum("ntgi,iq->ntgq", x, qa)
-        chunk = max(1, chunk_bytes // (d_out * k * d.element_size()))
         out = d.new_zeros(d_out, k)
 
-        for i in range(0, n, chunk):
-            grad = torch.einsum("ntgo,ntgq->ngoq", dg[i : i + chunk], xr[i : i + chunk])
+        for rows, grad in per_example(dg, xr, chunk_bytes):
             p = torch.einsum("op,noq->npq", qg, grad.flatten(1, 2))
-            out = out + torch.einsum("n,npq->pq", ws[i : i + chunk], p**2)
+            out = out + torch.einsum("n,npq->pq", ws[rows], p**2)
 
         return out
 
@@ -420,14 +404,13 @@ def ekfac_sum(
 
     if t == 1:
         out = torch.einsum("n,ngp,ngq->gpq", ws, dr[:, 0] ** 2, xr[:, 0] ** 2)
+
     else:
         # Several positions: the gradient sums over positions before squaring.
-        chunk = max(1, chunk_bytes // (d_out * k * d.element_size()))
         out = d.new_zeros(groups, d_out // groups, k)
 
-        for i in range(0, n, chunk):
-            p = torch.einsum("ntgp,ntgq->ngpq", dr[i : i + chunk], xr[i : i + chunk])
-            out = out + torch.einsum("n,ngpq->gpq", ws[i : i + chunk], p**2)
+        for rows, p in per_example(dr, xr, chunk_bytes):
+            out = out + torch.einsum("n,ngpq->gpq", ws[rows], p**2)
 
     return out if stacked else out[0]
 
@@ -447,16 +430,12 @@ def dense_sum(d: Tensor, x: Tensor, ws: Tensor, chunk_bytes: int = 2**28) -> Ten
         `g`'s rows from its own inputs `x[:, :, g]`, so the entries between groups are kept.
     """
 
-    n, _, d_out = d.shape
-    groups, k = x.shape[2], x.shape[3]
-    size = d_out * k
-    dg = d.unflatten(-1, (groups, -1))  # [N, T, G, D_out / G]
-    chunk = max(1, chunk_bytes // (size * d.element_size()))
+    size = d.shape[2] * x.shape[3]
+    dg = d.unflatten(-1, (x.shape[2], -1))  # [N, T, G, D_out / G]
     out = d.new_zeros(size, size)
 
-    for i in range(0, n, chunk):
-        grad = torch.einsum("ntgo,ntgi->ngoi", dg[i : i + chunk], x[i : i + chunk])
-        flat = grad.reshape(grad.shape[0], size)
-        out = out + (flat * ws[i : i + chunk, None]).T @ flat
+    for rows, grad in per_example(dg, x, chunk_bytes):
+        flat = grad.flatten(1)
+        out = out + (flat * ws[rows, None]).T @ flat
 
     return out

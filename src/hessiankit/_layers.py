@@ -10,6 +10,8 @@ from torch.utils.hooks import RemovableHandle
 
 from hessiankit._capture import (
     Resolved,
+    _aliases,
+    _full,
     _reuse_tolerance,
     _skips_reuse_check,
     check_reuse,
@@ -141,8 +143,8 @@ def inherited(model: nn.Module, rules: Mapping[type[nn.Module], LayerRule]) -> d
         if set(own) - {"weight", "bias"} or not all(p.requires_grad for p in own.values()):
             continue
 
-        bias = _join(name, "bias") if "bias" in own else None
-        found[id(sub)] = Resolved(name, sub, rules[owner], _join(name, "weight"), bias, owner)
+        bias = _full(name, "bias") if "bias" in own else None
+        found[id(sub)] = Resolved(name, sub, rules[owner], _full(name, "weight"), bias, owner)
 
     return found
 
@@ -202,18 +204,14 @@ def choose(
     """The layers to compute for, and every trainable parameter they leave, with the reason."""
 
     named = dict(model.named_parameters(remove_duplicate=False))
-    names_of: dict[int, list[str]] = {}
-
-    for pname, param in named.items():
-        names_of.setdefault(id(param), []).append(pname)
-
+    names_of = _aliases(named)
     why: dict[str, str | None] = {}
 
     for path, sub in modules.items():
         why[path] = why_not(path, sub, run, rules, names_of)
 
     chosen = list(layers) if layers is not None else [n for n, w in why.items() if w is None]
-    covered = {_join(n, p) for n in chosen for p, _ in modules[n].named_parameters(recurse=False)}
+    covered = {_full(n, p) for n in chosen for p, _ in modules[n].named_parameters(recurse=False)}
     uncovered: dict[str, str] = {}
 
     for pname, param in named.items():
@@ -337,10 +335,7 @@ def candidates(
     than once, the output doesn't depend on it, its rule refuses its input).
     """
 
-    names_of: dict[int, list[str]] = {}
-
-    for pname, param in model.named_parameters(remove_duplicate=False):
-        names_of.setdefault(id(param), []).append(pname)
+    names_of = _aliases(dict(model.named_parameters(remove_duplicate=False)))
 
     return {
         path: sub
@@ -355,7 +350,3 @@ def _has_rule_and_weight(module: nn.Module, rules: Mapping[type[nn.Module], Laye
     own = dict(module.named_parameters(recurse=False))
 
     return _rule_for(module, rules) is not None and "weight" in own
-
-
-def _join(prefix: str, name: str) -> str:
-    return f"{prefix}.{name}" if prefix else name

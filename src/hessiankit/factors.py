@@ -127,12 +127,7 @@ class OutputFactors:
 
         target = self.vectors.shape[1:]
 
-        try:
-            fits = torch.broadcast_shapes(mask.shape, target) == target
-        except RuntimeError:
-            fits = False
-
-        if not fits:
+        if not _broadcasts(mask.shape, target):
             raise FactorError(
                 f"mask of shape {tuple(mask.shape)} does not broadcast to "
                 f"[N, *output_shape] = {tuple(target)}; add singleton axes where it is constant"
@@ -141,14 +136,52 @@ class OutputFactors:
         return OutputFactors(self.vectors * mask.to(self.vectors.dtype), self.signs)
 
 
+def _check_grouping(grouping: str) -> None:
+    """Raise on an unknown `grouping`."""
+
+    if grouping not in get_args(Grouping):
+        raise ConfigurationError(f"grouping must be one of {get_args(Grouping)}; got {grouping!r}")
+
+
+def _broadcasts(shape: tuple[int, ...], target: tuple[int, ...]) -> bool:
+    """Whether a tensor of `shape` broadcasts to `target`."""
+
+    try:
+        return torch.broadcast_shapes(shape, target) == target
+    except RuntimeError:
+        return False
+
+
+def _axis(f: Tensor, dim: int, name: str) -> int:
+    """`dim` as a non-negative axis of `f`, not the batch axis."""
+
+    if f.ndim == 1:
+        raise FactorError(
+            f"f of shape {tuple(f.shape)} has only the batch axis, so it has no {name} axis; "
+            f"return [N, 1] from the model (f.unsqueeze(-1)), one output per example"
+        )
+
+    if not -f.ndim <= dim < f.ndim:
+        raise FactorError(
+            f"{name} {dim} is out of range for f of shape {tuple(f.shape)} "
+            f"(valid: {-f.ndim} to {f.ndim - 1})"
+        )
+
+    axis = dim % f.ndim
+
+    if axis == 0:
+        raise FactorError(f"{name} must not be the batch axis (0)")
+
+    return axis
+
+
 def _check_options(f: Tensor, kind: str, grouping: str, mc_samples: int) -> None:
     """Raise on an unknown option or an output without a batch axis and an output axis."""
 
     if kind not in get_args(Kind):
         raise ConfigurationError(f"kind must be one of {get_args(Kind)}; got {kind!r}")
 
-    if grouping not in get_args(Grouping):
-        raise ConfigurationError(f"grouping must be one of {get_args(Grouping)}; got {grouping!r}")
+    _check_grouping(grouping)
 
     if mc_samples < 1:
         raise ConfigurationError(f"mc_samples must be at least 1; got {mc_samples}")
@@ -283,17 +316,7 @@ def categorical(
     # In at least float32, rounded once at the end: a bfloat16 softmax is coarse.
     out, f = f.dtype, f.to(_working(f.dtype))
 
-    if not -f.ndim <= class_dim < f.ndim:
-        raise FactorError(
-            f"class_dim {class_dim} is out of range for f of shape {tuple(f.shape)} "
-            f"(valid: {-f.ndim} to {f.ndim - 1})"
-        )
-
-    cd = class_dim % f.ndim
-
-    if cd == 0:
-        raise FactorError("class_dim must not be the batch axis (0)")
-
+    cd = _axis(f, class_dim, "class_dim")
     p = f.movedim(cd, -1).softmax(-1)
     c = p.shape[-1]
     shape = f.shape[:cd] + f.shape[cd + 1 :]
@@ -425,12 +448,7 @@ def gaussian(
     out, f = f.dtype, f.to(_working(f.dtype))
     sd = torch.as_tensor(sigma, dtype=f.dtype, device=f.device)
 
-    try:
-        fits = torch.broadcast_shapes(sd.shape, f.shape) == f.shape
-    except RuntimeError:
-        fits = False
-
-    if not fits:
+    if not _broadcasts(sd.shape, f.shape):
         raise FactorError(
             f"sigma of shape {tuple(sd.shape)} does not broadcast to f of shape {tuple(f.shape)}"
         )

@@ -6,6 +6,7 @@ import torch
 from torch import Tensor
 
 from hessiankit.errors import ArgumentTypeError, ConfigurationError, FactorError
+from hessiankit.factors import _working
 from hessiankit.results import LayerDense, LayerEKFAC, LayerLowRank
 
 
@@ -54,7 +55,7 @@ def low_rank(
         tensor([3., 2.])
     """
 
-    dense = _kind(blocks)
+    _check_blocks(blocks)
     _check_k(k)
 
     values: dict[str, Tensor] = {}
@@ -64,10 +65,10 @@ def low_rank(
         _check_finite(name, block)
 
         if isinstance(block, LayerDense):
-            matrix = block.matrix.to(_at_least_float32(block.matrix.dtype))
+            matrix = block.matrix.to(_working(block.matrix.dtype))
             values[name], vectors[name] = torch.linalg.eigh(matrix)
         else:
-            values[name] = block.scale.to(_at_least_float32(block.scale.dtype)).reshape(-1)
+            values[name] = block.scale.to(_working(block.scale.dtype)).reshape(-1)
 
     chosen = _top(values, k)
     out: dict[str, LayerLowRank] = {}
@@ -75,10 +76,9 @@ def low_rank(
     for name, block in blocks.items():
         index = chosen[name].to(values[name].device)
 
-        if dense:
+        if isinstance(block, LayerDense):
             picked = vectors[name][:, index]
         else:
-            assert isinstance(block, LayerEKFAC)
             picked = _ekfac_vectors(block, index, values[name].dtype)
 
         out[name] = LayerLowRank(picked, values[name][index], block.total_weight)
@@ -86,8 +86,8 @@ def low_rank(
     return out
 
 
-def _kind(blocks: object) -> bool:
-    """Whether `blocks` holds dense blocks (else EKFAC); raises unless all are one kind."""
+def _check_blocks(blocks: object) -> None:
+    """Raise unless `blocks` is a non-empty mapping of blocks of one kind."""
 
     if not isinstance(blocks, Mapping):
         raise ArgumentTypeError(
@@ -119,8 +119,6 @@ def _kind(blocks: object) -> bool:
             f"result.ekfac or result.dense alone"
         )
 
-    return LayerDense in kinds
-
 
 def _check_k(k: object) -> None:
     if isinstance(k, bool) or not isinstance(k, int):
@@ -140,10 +138,6 @@ def _check_finite(name: str, block: LayerEKFAC | LayerDense) -> None:
             f"blocks[{name!r}] holds NaN or inf, so its eigenvalues can't be ranked; check "
             f"the model's outputs and the likelihood on the data that went into it"
         )
-
-
-def _at_least_float32(dtype: torch.dtype) -> torch.dtype:
-    return torch.promote_types(dtype, torch.float32)
 
 
 def _top(values: Mapping[str, Tensor], k: int) -> dict[str, Tensor]:

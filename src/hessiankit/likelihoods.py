@@ -22,6 +22,9 @@ from hessiankit.factors import (
     Fisher,
     Grouping,
     OutputFactors,
+    _axis,
+    _broadcasts,
+    _check_grouping,
     _from_sqrt,
     bernoulli,
     categorical,
@@ -65,29 +68,6 @@ class Likelihood(Protocol):
     def fishers(self) -> frozenset[Fisher]:
         """The kinds `factors` can give."""
         ...
-
-
-def _axis(f: Tensor, dim: int, name: str) -> int:
-    """`dim` as a non-negative axis of `f`, not the batch axis."""
-
-    if f.ndim == 1:
-        raise FactorError(
-            f"f of shape {tuple(f.shape)} has only the batch axis, so it has no {name} axis; "
-            f"return [N, 1] from the model (f.unsqueeze(-1)), one output per example"
-        )
-
-    if not -f.ndim <= dim < f.ndim:
-        raise FactorError(
-            f"{name} {dim} is out of range for f of shape {tuple(f.shape)} "
-            f"(valid: {-f.ndim} to {f.ndim - 1})"
-        )
-
-    axis = dim % f.ndim
-
-    if axis == 0:
-        raise FactorError(f"{name} must not be the batch axis (0)")
-
-    return axis
 
 
 def _keep(targets: Tensor, shape: torch.Size, ignore_index: float) -> Tensor:
@@ -356,12 +336,7 @@ class Gaussian:
         sigma = self.sigma
 
         if isinstance(sigma, Tensor):
-            try:
-                fits = torch.broadcast_shapes(sigma.shape, f.shape) == f.shape
-            except RuntimeError:
-                fits = False
-
-            if not fits:
+            if not _broadcasts(sigma.shape, f.shape):
                 raise FactorError(
                     f"sigma of shape {tuple(sigma.shape)} does not broadcast to f of shape "
                     f"{tuple(f.shape)}"
@@ -397,13 +372,6 @@ def _last_axes(f: Tensor, event_dims: int) -> tuple[int, ...]:
         )
 
     return tuple(range(f.ndim - event_dims, f.ndim))
-
-
-def _check_grouping(grouping: str) -> None:
-    """Raise on an unknown `grouping`."""
-
-    if grouping not in get_args(Grouping):
-        raise ConfigurationError(f"grouping must be one of {get_args(Grouping)}; got {grouping!r}")
 
 
 def _hessian_factors(h: Tensor, f: Tensor, start: int, grouping: Grouping) -> OutputFactors:

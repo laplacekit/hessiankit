@@ -54,7 +54,7 @@ from hessiankit._form import (
     ratio,
 )
 from hessiankit._layers import Call, candidates, check_names, choose, probe
-from hessiankit.compute import Masks, _check_reductions, _run
+from hessiankit.compute import Masks, _check_reductions, _run, layer_view
 from hessiankit.errors import CaptureError, ConfigurationError, FactorError
 from hessiankit.factors import Fisher, Grouping, OutputFactors
 from hessiankit.likelihoods import Likelihood
@@ -573,28 +573,19 @@ def make_plan(
 
         rule.check(sub, run.inputs[id(sub)], name)
         x = rule.inputs(sub, run.inputs[id(sub)])
-        weight = sub.get_parameter("weight")
-        bias = dict(sub.named_parameters(recurse=False)).get("bias")
-        d_in = x.shape[-1]
-        count = weight.numel() + (0 if bias is None else bias.numel())
-        a = d_in + (bias is not None)
-        t = x.shape[1]
-        kind = _mask_kind(t, p, pm_t, has_om)
-        d_out = weight.numel() // d_in
-        groups = x.shape[2]
-        infos[name] = LayerInfo(
-            type(sub).__name__, t, count, a, d_out // groups, kind, groups=groups
+        has_bias = dict(sub.named_parameters(recurse=False)).get("bias") is not None
+        spec = layer_view(
+            name, sub, sub.get_parameter("weight"), has_bias, x, dtype, torch.device("meta")
         )
-        specs[name] = Layer(
-            name=name,
-            module=sub,
-            weight_shape=tuple(weight.shape),
-            d_in=d_in,
-            d_out=d_out,
-            groups=groups,
-            has_bias=bias is not None,
-            dtype=dtype,
-            device=torch.device("meta"),
+        specs[name] = spec
+        infos[name] = LayerInfo(
+            type(sub).__name__,
+            x.shape[1],
+            spec.num_parameters,
+            spec.d_in + spec.has_bias,
+            spec.d_out // spec.groups,
+            _mask_kind(x.shape[1], p, pm_t, has_om),
+            groups=spec.groups,
         )
 
     kind, reason, samples, passes = _fisher(
@@ -607,7 +598,7 @@ def make_plan(
             '(inputs, targets), or fisher="exact" or "mc"'
         )
 
-    chosen_form: Literal["auto", "expand", "reduce"] | None = None
+    chosen_form: FormOption | None = None
     form_reason = None
     signed = False
 

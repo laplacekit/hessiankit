@@ -38,11 +38,13 @@ class Forward:
     """What the forward pass left: the output, each layer's input, and a slot for gradients.
 
     The tensor hooks on the layers' outputs write into `grads` during each backward pass.
+    `zeros` holds the zero added to each layer's output (see `forward`).
     """
 
     output: Tensor
     inputs: Mapping[str, Tensor]
     grads: dict[str, Tensor]
+    zeros: list[Tensor]
 
 
 def resolve(
@@ -173,11 +175,13 @@ def forward(
 ) -> Forward:
     """Run `call` once with forward hooks on the requested layers.
 
-    Each hook saves the layer's input and registers a tensor hook on its output, which
-    records the gradient there in every later backward pass. A tensor hook gives the
-    gradient of the output as the layer returned it, also when a later op changes it in
-    place. The forward hooks are removed before this returns or raises. Inputs and
-    gradients are saved detached, unless `keep_graph`.
+    Each hook saves the layer's input, adds a zero that requires grad to its output, and
+    registers a tensor hook on the sum, which records the gradient there in every later
+    backward pass. A tensor hook gives the gradient of the output as the layer returned it,
+    also when a later op changes it in place. Through the zeros, `backward` reaches every
+    layer without computing the gradients of parameters it doesn't need. The forward hooks
+    are removed before this returns or raises. Inputs and gradients are saved detached,
+    unless `keep_graph`.
     """
 
     def keep(t: Tensor) -> Tensor:
@@ -186,14 +190,15 @@ def forward(
     calls = {layer.name: 0 for layer in layers}
     saved: dict[str, Tensor] = {}
     grads: dict[str, Tensor] = {}
+    zeros: list[Tensor] = []
     handles: list[RemovableHandle] = []
 
-    def hook_for(name: str) -> Callable[[nn.Module, tuple[Any, ...], Any], None]:
-        def hook(_: nn.Module, args: tuple[Any, ...], out: Any) -> None:
+    def hook_for(name: str) -> Callable[[nn.Module, tuple[Any, ...], Any], Tensor | None]:
+        def hook(_: nn.Module, args: tuple[Any, ...], out: Any) -> Tensor | None:
             calls[name] += 1
 
             if calls[name] > 1:
-                return
+                return None
 
             if not args or not isinstance(args[0], Tensor):
                 raise CaptureError(f"{name}: needs its input as the first positional tensor")
@@ -203,8 +208,15 @@ def forward(
 
             saved[name] = keep(args[0])
 
-            if out.requires_grad:
-                out.register_hook(lambda g: grads.__setitem__(name, keep(g)))
+            if not out.requires_grad:
+                return None
+
+            zero = torch.zeros((), dtype=out.dtype, device=out.device, requires_grad=True)
+            zeros.append(zero)
+            out = out + zero
+            out.register_hook(lambda g: grads.__setitem__(name, keep(g)))
+
+            return out
 
         return hook
 
@@ -227,18 +239,18 @@ def forward(
         if count != 1:
             raise CaptureError(f"{name} ran {count} times in the forward pass; it must run once")
 
-    return Forward(output, saved, grads)
+    return Forward(output, saved, grads, zeros)
 
 
 def backward(
     run: Forward,
     vector: Tensor,
-    copies: Mapping[str, Tensor],
+    params: Mapping[str, Tensor],
     layers: Sequence[Resolved],
     last: bool,
     create_graph: bool = False,
 ) -> dict[str, Tensor | None]:
-    """Backpropagate one output factor; return autograd's gradient of each requested parameter.
+    """Backpropagate one output factor; return autograd's gradient of each of `params`.
 
     The tensor hooks fill `run.grads` with each layer's output gradient. A layer whose hook
     did not fire is not reached by the output. With `create_graph`, the backward pass is
@@ -247,12 +259,12 @@ def backward(
 
     unreached = [layer.name for layer in layers]
 
-    if run.output.requires_grad:
+    if run.output.requires_grad and run.zeros:
         run.grads.clear()
-        names = list(copies)
+        names = list(params)
         grads = torch.autograd.grad(
             run.output,
-            [copies[n] for n in names],
+            run.zeros + [params[n] for n in names],
             grad_outputs=vector,
             retain_graph=create_graph or not last,
             create_graph=create_graph,
@@ -261,7 +273,7 @@ def backward(
         unreached = [layer.name for layer in layers if layer.name not in run.grads]
 
         if not unreached:
-            return dict(zip(names, grads, strict=True))
+            return dict(zip(names, grads[len(run.zeros) :], strict=True))
 
     raise CaptureError(f"the outputs don't depend on {', '.join(unreached)}")
 
