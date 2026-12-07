@@ -1,7 +1,7 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/wordmark-dark.svg">
-    <img alt="hessiankit" src="docs/assets/wordmark-light.svg" width="330">
+    <source media="(prefers-color-scheme: dark)" srcset="https://hessiankit.laplacekit.org/assets/wordmark-dark.svg">
+    <img alt="hessiankit" src="https://hessiankit.laplacekit.org/assets/wordmark-light.svg" width="330">
   </picture>
 </p>
 
@@ -18,7 +18,7 @@ Its only dependency is PyTorch.
   <br>
   <img alt="Python 3.11+" src="https://img.shields.io/badge/python-3.11%2B-3776ab?style=for-the-badge&logo=python&logoColor=white">
   <img alt="PyTorch 2.15+" src="https://img.shields.io/badge/pytorch-2.15%2B-ee4c2c?style=for-the-badge&logo=pytorch&logoColor=white">
-  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-555555?style=for-the-badge"></a>
+  <a href="https://github.com/laplacekit/hessiankit/blob/main/LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-555555?style=for-the-badge"></a>
 </p>
 
 ## Install

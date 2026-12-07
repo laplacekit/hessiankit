@@ -1,7 +1,7 @@
 [project]
 name = "hessiankit"
 version = "0.1.0"
-description = "The exact GGN diagonal, KFAC and EKFAC of PyTorch models, for the Laplace approximation."
+description = "The exact GGN diagonal, KFAC, EKFAC, dense blocks and low-rank approximations of PyTorch models, for the Laplace approximation."
 readme = "README.md"
 authors = [{ name = "Agustinus Kristiadi", email = "agustinus@kristia.de" }]
 license = "MIT"
@@ -9,12 +9,16 @@ license-files = ["LICENSE"]
 requires-python = ">=3.11"
 classifiers = [
   "Development Status :: 3 - Alpha",
+  "Intended Audience :: Science/Research",
   "Operating System :: OS Independent",
   "Programming Language :: Python :: 3.11",
   "Programming Language :: Python :: 3.12",
   "Programming Language :: Python :: 3.13",
   "Programming Language :: Python :: 3.14",
+  "Topic :: Scientific/Engineering :: Artificial Intelligence",
+  "Typing :: Typed",
 ]
+keywords = ["pytorch", "hessian", "laplace approximation", "kfac", "ggn", "fisher"]
 dependencies = ["torch>=2.15"]
 
 [project.urls]
