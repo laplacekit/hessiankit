@@ -303,8 +303,10 @@ def why_not(
     dtype = run.unchecked.get(id(sub))
 
     if dtype is not None:
+        owner = _rule_owner(sub, rules)
+        assert owner is not None  # only modules with an inherited rule are unchecked
         return (
-            f"its class {type(sub).__name__} subclasses nn.LayerNorm, whose rule can't be "
+            f"its class {type(sub).__name__} subclasses {shown(owner)}, whose rule can't be "
             f"checked in {dtype}; run the model in float32 to cover it"
         )
 

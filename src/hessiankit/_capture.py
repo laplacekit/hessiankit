@@ -368,15 +368,22 @@ def _reuse_tolerance(dtype: torch.dtype) -> float:
 
 
 def _skips_reuse_check(layer: Resolved, dtype: torch.dtype) -> bool:
-    """Whether `check_reuse` can't run on the layer in `dtype`: a LayerNorm in half precision.
+    """Whether `check_reuse` can't run on the layer in `dtype`: LayerNorm or token ids, in half.
+
+    That is a LayerNorm, or a layer on token ids (`nn.Embedding`), in bfloat16 or float16.
 
     torch's backward of `nn.LayerNorm` sums the weight's and bias's gradients over the rows
-    in the model's dtype. In bfloat16 and float16 that sum stagnates once the running total
-    outgrows its terms, so autograd's own gradient, the check's reference, can be off by
-    more than half at 65,536 rows. The other rules' gradients stay accurate.
+    in the model's dtype, and `nn.Embedding`'s sums the gradients of each token's row over
+    its positions in the batch. In bfloat16 and float16 that sum stagnates once the running
+    total outgrows its terms, so autograd's own gradient, the check's reference, can be off
+    by more than half: at 65,536 rows for LayerNorm, by 31% for a token repeated 1,000
+    times with gradients of one sign (a pooled classifier). The other rules' gradients stay
+    accurate.
     """
 
-    return isinstance(layer.rule, LayerNormRule) and dtype in (torch.bfloat16, torch.float16)
+    coarse = isinstance(layer.rule, LayerNormRule) or one_hot(layer.rule)
+
+    return coarse and dtype in (torch.bfloat16, torch.float16)
 
 
 def check_reuse(

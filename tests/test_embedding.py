@@ -6,6 +6,7 @@ one-hot floats to an `nn.Linear(V, E, bias=False)` holding the transposed weight
 """
 
 import re
+import warnings
 
 import pytest
 import torch
@@ -580,3 +581,58 @@ def test_embedding_subclass_with_another_forward_is_uncovered():
 
     assert list(r.diagonal) == ["head"]
     assert "subclasses nn.Embedding, but its output isn't" in r.uncovered["embed.weight"]
+
+
+# Low precision ---------------------------------------------------------------------------------
+
+
+class Pooled(nn.Module):
+    """Embedding, mean over the tokens, a linear head: logits `[N, C]`."""
+
+    def __init__(self):
+        super().__init__()
+        self.embed = nn.Embedding(V, E)
+        self.head = nn.Linear(E, C)
+
+    def forward(self, ids: Tensor) -> Tensor:
+        return self.head(torch.tanh(self.embed(ids).mean(1)))
+
+
+def test_bfloat16_diagonal_of_a_plain_embedding_with_a_row_repeated_1000_times():
+    # Pooled over the tokens, every position of a row gets the same gradient. torch's
+    # bfloat16 embedding backward sums them in bfloat16, too coarse for the gradient check
+    # (31% off at 1,000), so the check is skipped for a plain nn.Embedding, without a warning.
+    torch.manual_seed(0)
+    model = Pooled().to(torch.bfloat16).eval()
+    ids = torch.full((4, 1000), 3)
+    y = labels(4)
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", hk.HessiankitWarning)
+        got = hk.diagonal(model, [(ids, y)], hk.Categorical(), fisher="exact", dtype=DT)
+
+    want = hk.diagonal(model.to(DT), [(ids, y)], hk.Categorical(), fisher="exact")
+
+    torch.testing.assert_close(
+        got.diagonal["embed"].weight, want.diagonal["embed"].weight, rtol=0.05, atol=1e-8
+    )
+
+
+class Renamed(nn.Embedding):
+    """A subclass with `nn.Embedding`'s own forward."""
+
+
+def test_bfloat16_embedding_subclass_is_left_out_and_warns_when_named():
+    model = token_net()
+    model.embed = Renamed(V, E).to(DT)
+    model = model.to(torch.bfloat16)
+    data = [(token_ids(N, T), labels(N, T))]
+
+    r = hk.diagonal(model, data, hk.Categorical(), fisher="exact")
+
+    assert list(r.diagonal) == ["head"]
+    assert "Renamed subclasses nn.Embedding" in r.uncovered["embed.weight"]
+    assert "bfloat16" in r.uncovered["embed.weight"]
+
+    with pytest.warns(hk.HessiankitWarning, match=r"embed: .*nn\.Embedding"):
+        hk.diagonal(model, data, hk.Categorical(), fisher="exact", layers=["embed"])

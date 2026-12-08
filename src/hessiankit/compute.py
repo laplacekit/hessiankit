@@ -727,20 +727,22 @@ def _with_bias(x: Tensor, has_bias: bool) -> Tensor:
 
 
 def _warn_unchecked(layer: Resolved, dtype: torch.dtype) -> None:
-    """Warn that `check_reuse` is skipped on a LayerNorm subclass in half precision.
+    """Warn that `check_reuse` is skipped on a LayerNorm or embedding subclass, in half.
 
-    A plain `nn.LayerNorm` runs torch's own forward, so only a weight also used elsewhere
-    would go unnoticed, and it gets no warning.
+    A plain `nn.LayerNorm` or `nn.Embedding` runs torch's own forward, so only a weight also
+    used elsewhere would go unnoticed, and it gets no warning.
     """
 
-    if type(layer.module) is nn.LayerNorm:
+    parent = nn.Embedding if one_hot(layer.rule) else nn.LayerNorm
+
+    if type(layer.module) is parent:
         return
 
     warnings.warn(
         f"{layer.name}: the gradient check (check_reuse) is skipped in {dtype}, where torch's "
-        f"LayerNorm backward is too coarse to compare with, so a forward of "
-        f"{type(layer.module).__name__} that isn't nn.LayerNorm's goes unnoticed. Run the "
-        f"model in float32 to check it",
+        f"nn.{parent.__name__} backward is too coarse to compare with, so a forward of "
+        f"{type(layer.module).__name__} that isn't nn.{parent.__name__}'s goes unnoticed. "
+        f"Run the model in float32 to check it",
         HessiankitWarning,
         stacklevel=2,
     )
