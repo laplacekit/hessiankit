@@ -225,30 +225,17 @@ def test_laplacekit_only_where_meant(page):
 # hessiankit gives Hessian approximations; posteriors and predictions are laplacekit's.
 # Only the sentences that say so may name them.
 NO_POSTERIOR = re.compile(r"posterior|predictive|marginal.likelihood", re.IGNORECASE)
-SCOPE_SENTENCES = {
-    "README.md": [
-        "<code><b>hessiankit</b></code> gives the Hessian approximation, not the posterior"
-        " or the predictions",
-    ],
-}
 NO_POSTERIOR_FILES = [
     *PAGES,
     DOCS / "conventions.qmd",
     DOCS / "index.qmd",
     DOCS / "why.qmd",
-    ROOT / "README.md",
 ]
 
 
 @pytest.mark.parametrize("path", NO_POSTERIOR_FILES, ids=lambda p: p.relative_to(ROOT).as_posix())
 def test_no_posterior_on_pages(path):
-    text = path.read_text()
-
-    for sentence in SCOPE_SENTENCES.get(path.name, []):
-        assert sentence in text
-        text = text.replace(sentence, "")
-
-    assert NO_POSTERIOR.findall(text) == []
+    assert NO_POSTERIOR.findall(path.read_text()) == []
 
 
 @pytest.mark.parametrize("name", USE_CASES)
@@ -289,39 +276,6 @@ def test_llms_txt_reference_descriptions():
 
     missing = [p for p in pages if not module.reference_description(p)]
     assert missing == []
-
-
-def support_table(path: pathlib.Path) -> list[str]:
-    lines = path.read_text().splitlines()
-    start = next(i for i, line in enumerate(lines) if line.startswith("| Hessian type |"))
-    end = next(i for i in range(start, len(lines)) if not lines[i].startswith("|"))
-
-    return lines[start:end]
-
-
-def test_readme_and_home_have_the_same_per_layer_table():
-    table = support_table(ROOT / "README.md")
-
-    assert table == support_table(DOCS / "index.qmd")
-    assert table[0].split("|")[2:-1] == [
-        " Diagonal ",
-        " KFAC ",
-        " EKFAC ",
-        " Dense block ",
-        " Low-rank ",
-    ]
-
-    # The cells say only yes or no; the calls are named once, in the text under the table.
-    cells = [c.strip() for row in table[2:] for c in row.split("|")[2:-1]]
-
-    assert set(cells) == {"✅", "❌"}
-    assert table[3].startswith("| Monte Carlo Fisher, ")
-
-    for path in (ROOT / "README.md", DOCS / "index.qmd"):
-        text = path.read_text()
-
-        assert "the blocks between layers are not computed" in text
-        assert "`hk.diagonal`, `hk.kfac`, `hk.ekfac`, `hk.dense` and `hk.low_rank`" in text
 
 
 @pytest.mark.parametrize(

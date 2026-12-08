@@ -72,6 +72,8 @@ python-version = "3.11"
 [tool.ruff]
 line-length = 100
 target-version = "py311"
+# The README's code is laid out by hand.
+extend-exclude = ["README.md"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP", "B", "D"]

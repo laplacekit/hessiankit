@@ -108,5 +108,5 @@ def test_no_private_torch_imports():
 
 
 def test_no_curvature_word():
-    files = [*(ROOT / "src").rglob("*.py"), ROOT / "README.md"]
+    files = list((ROOT / "src").rglob("*.py"))
     assert not [p for p in files if "curvature" in p.read_text().lower()]

@@ -3,9 +3,8 @@
 The site hides warnings (`warning: false` in `_quarto.yml`), so a page that hands
 hessiankit a model in training mode would render without showing the warning. This runs
 the home page's example and every docs page in one subprocess, with the training-mode
-warning recorded, and fails on any page that raises it (`test_readme` checks the
-README's). A page whose docs-only dependency (`transformers`, `matplotlib`, ...) isn't
-installed is skipped.
+warning recorded, and fails on any page that raises it. A page whose docs-only
+dependency (`transformers`, `matplotlib`, ...) isn't installed is skipped.
 """
 
 import json

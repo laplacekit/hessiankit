@@ -37,15 +37,14 @@ Each row is a Hessian type, the matrix being approximated, and each column a fac
 | Monte Carlo Fisher, `fisher="mc"` | ✅ | ✅ | ✅ | ✅ | ✅ |
 | Empirical Fisher, `fisher="empirical"` | ✅ | ✅ | ✅ | ✅ | ✅ |
 | GGN of any loss, `hk.FromLoss`, `hk.FromHessian` | ✅ | ✅ | ✅ | ✅ | ✅ |
-| Signed GGN, for a loss that isn't convex (its output Hessian has negative eigenvalues) | ✅ | ❌ | ❌ | ✅ | ✅ |
-| Full Hessian, with the network's second derivatives (`torch.func.hessian` on small models) | ❌ | ❌ | ❌ | ❌ | ❌ |
+| Signed GGN, for a loss that isn't convex (its output Hessian has negative eigenvalues) | ✅ | ➖ | ➖ | ✅ | ✅ |
 
 The columns are the calls `hk.diagonal`, `hk.kfac`, `hk.ekfac`, `hk.dense` and `hk.low_rank`.
 Each of the first four takes `model, batches, likelihood` and the row's `fisher=` (`"exact"` where the row names none).
 `hk.low_rank(result, k)` takes the `ekfac` or `dense` blocks of a result and needs no pass of its own.
 `hk.FromHessian` gives only the GGN, and `hk.FromLoss` the GGN and the empirical Fisher.
 KFAC refuses a signed GGN with a `FactorError`, since it needs a positive semidefinite matrix, and so does `hk.ekfac`, whose first pass is KFAC; `hk.low_rank` then takes the `dense` blocks.
-The full Hessian isn't computed at all: it needs the network's second derivatives, which **hessiankit** never takes.
+The full Hessian, with the network's second derivatives, is out of scope: `torch.func.hessian` gives it on small models, and **hessiankit** approximates the GGN and Fisher instead.
 Every factorization is per layer: the blocks between layers are not computed, and `hessiankit.testing.dense_ggn` gives each layer's block from `torch.func` as a reference on small models.
 The Quickstart has a page per [Hessian type](quickstart/factors.py) and per [Hessian factorization](quickstart/diagonal.py).
 

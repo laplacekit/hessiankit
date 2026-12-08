@@ -254,8 +254,7 @@ make docs-pages  # Cloudflare's build: frozen outputs only, no torch, own .venv-
   No import of a private name (`torch._*`, `torch.utils._*`) in `src/`; a
   guard test enforces it.
 - **Words.** Say Hessian, GGN, Fisher, output factors. A guard test in
-  `tests/test_package.py` rejects the umbrella term for them in `src/` and the
-  README.
+  `tests/test_package.py` rejects the umbrella term for them in `src/`.
 - **No global state.** No registries keyed by names; rules are passed as a
   mapping. No string dispatch beyond typed `Literal` options.
 - **Never mutate the model.** Remove hooks in `finally`, also on errors.
