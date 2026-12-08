@@ -7,9 +7,12 @@ one-hot floats to an `nn.Linear(V, E, bias=False)` holding the transposed weight
 
 import pytest
 import torch
-from torch import nn
+import torch.nn.functional as F
+from reference import dense_ggn, softmax_hessian
+from torch import Tensor, nn
 
 import hessiankit as hk
+from hessiankit.testing import check_reduction
 
 # The rule ----------------------------------------------------------------------------------
 
@@ -58,3 +61,315 @@ def test_rule_takes_one_example_of_id_zero_unordered_flat_ids_and_sparse():
     rule.check(nn.Embedding(7, 3), torch.tensor([0]), "e")
     rule.check(nn.Embedding(7, 3), torch.tensor([2, 0, 1]), "e")
     rule.check(nn.Embedding(7, 3, sparse=True), torch.tensor([[1, 2]]), "e")
+
+
+# The diagonal from ids -----------------------------------------------------------------------
+
+DT = torch.float64
+V, E, C, N, T = 7, 3, 4, 5, 6
+RULES = {**hk.DEFAULT_RULES, nn.Embedding: hk.EmbeddingRule()}
+LAYERS = ["embed", "head"]
+
+
+class TokenNet(nn.Module):
+    """Token embedding, tanh, a linear head: logits `[N, T, C]` (or `[N, C]` on `[N]` ids)."""
+
+    def __init__(self, vocab: int = V, padding_idx: int | None = None, sparse: bool = False):
+        super().__init__()
+        self.embed = nn.Embedding(vocab, E, padding_idx=padding_idx, sparse=sparse)
+        self.head = nn.Linear(E, C)
+
+    def features(self, ids: Tensor) -> Tensor:
+        return self.embed(ids)
+
+    def forward(self, ids: Tensor) -> Tensor:
+        return self.head(torch.tanh(self.features(ids)))
+
+
+class OneHotTwin(nn.Module):
+    """`TokenNet` on one-hot floats: `nn.Linear(V, E, bias=False)` holds the weight's transpose."""
+
+    def __init__(self, net: TokenNet):
+        super().__init__()
+        vocab = net.embed.num_embeddings
+        self.embed = nn.Linear(vocab, E, bias=False).to(DT)
+        self.head = nn.Linear(E, C).to(DT)
+        self.pad = net.embed.padding_idx
+
+        with torch.no_grad():
+            self.embed.weight.copy_(net.embed.weight.T)
+            self.head.load_state_dict(net.head.state_dict())
+
+    def features(self, ids: Tensor) -> Tensor:
+        x = F.one_hot(ids.long(), self.embed.in_features).to(DT)
+
+        if self.pad is not None:
+            x = x * (ids != self.pad).unsqueeze(-1)
+
+        return self.embed(x)
+
+    def forward(self, ids: Tensor) -> Tensor:
+        return self.head(torch.tanh(self.features(ids)))
+
+
+class Stacked(nn.Module):
+    """Both halves `x[:, 0]` and `x[:, 1]` of `[N, 2, T]` through one call of `net`'s layers."""
+
+    def __init__(self, net: nn.Module):
+        super().__init__()
+        self.net = net
+
+    def forward(self, x: Tensor) -> Tensor:
+        n = x.shape[0]
+        h = self.net.features(torch.cat([x[:, 0], x[:, 1]]))
+
+        return self.net.head(torch.tanh(h.reshape(2, n, *h.shape[1:]).sum(0)))
+
+
+def token_net(**kw) -> TokenNet:
+    torch.manual_seed(0)
+
+    return TokenNet(**kw).to(DT).eval()
+
+
+def token_ids(*shape: int, vocab: int = V) -> Tensor:
+    ids = torch.randint(0, vocab, shape, generator=torch.Generator().manual_seed(1))
+
+    if ids.ndim == 2:
+        ids[0, 1] = ids[0, 0]  # a token twice in one example
+
+    return ids
+
+
+def labels(*shape: int) -> Tensor:
+    return torch.randint(0, C, shape, generator=torch.Generator().manual_seed(2))
+
+
+def exact(f: Tensor) -> hk.OutputFactors:
+    return hk.categorical(f, kind="exact")
+
+
+def seq_hessian(f: Tensor) -> Tensor:
+    """The cross-entropy's Hessian per example over all its outputs: `[N, T C, T C]`."""
+
+    h = softmax_hessian(f.detach())
+
+    if h.ndim == 3:
+        return h
+
+    return torch.stack([torch.block_diag(*hn) for hn in h])
+
+
+def diagonal(model: nn.Module, x: Tensor, layers=("embed",), **kw) -> hk.Result:
+    kw.setdefault("rules", RULES)
+
+    return hk.compute(
+        model, None, x, kw.pop("factors", exact), layers=list(layers), diagonal=True, **kw
+    )
+
+
+@pytest.mark.parametrize("shape", [(N, T), (N,)], ids=["positions", "flat"])
+def test_diagonal_is_the_dense_ggn_diagonal(shape):
+    model = token_net()
+    ids = token_ids(*shape)
+
+    got = diagonal(model, ids, LAYERS)
+    want = dense_ggn(model, None, ids, seq_hessian(model(ids)))
+
+    assert got.diagonal["embed"].weight.shape == (V, E)
+    assert got.diagonal["embed"].bias is None
+    torch.testing.assert_close(got.diagonal["embed"].weight, want["embed.weight"])
+    torch.testing.assert_close(got.diagonal["head"].weight, want["head.weight"])
+
+
+def _both(option: str, model: nn.Module, twin: nn.Module) -> tuple[hk.Result, hk.Result]:
+    """The same call on the embedding and on its one-hot twin."""
+
+    ids, y = token_ids(N, T), labels(N, T)
+    gen = torch.Generator().manual_seed(3)
+    mask = torch.rand(N, T, generator=gen) > 0.3
+
+    if option == "stacked":
+        x = torch.stack([ids, token_ids(N, T).flip(0)], 1)
+
+        return (
+            diagonal(Stacked(model), x, layers=["net.embed", "net.head"], stacked={"net.embed": 2}),
+            diagonal(Stacked(twin), x, layers=["net.embed", "net.head"], stacked={"net.embed": 2}),
+        )
+
+    if option in ("position_mask", "void"):
+        y = y.masked_fill(~mask, -100) if option == "void" else y
+        pm = {"position_mask": lambda x: mask} if option == "position_mask" else {}
+        kw = {"layers": LAYERS, "fisher": "exact", "rules": RULES, **pm}
+
+        return (
+            hk.diagonal(model, [(ids, y)], hk.Categorical(ignore_index=-100), **kw),
+            hk.diagonal(twin, [(ids, y)], hk.Categorical(ignore_index=-100), **kw),
+        )
+
+    kw = {}
+
+    if option == "weights":
+        kw["weights"] = torch.tensor([1.0, 0.0, 2.0, 3.0, 0.5], dtype=DT)
+    elif option == "masks":
+        kw["masks"] = {"embed": mask, "head": mask}
+    elif option == "signed":
+        a = torch.randn(N, T * C, T * C, generator=gen, dtype=DT)
+        h = a + a.transpose(1, 2)
+        kw["factors"] = lambda f: hk.from_dense(h, (T, C))
+    elif option == "create_graph":
+        kw["create_graph"] = True
+
+    return diagonal(model, ids, LAYERS, **kw), diagonal(twin, ids, LAYERS, **kw)
+
+
+@pytest.mark.parametrize(
+    "option",
+    ["plain", "weights", "masks", "position_mask", "void", "stacked", "signed", "create_graph"],
+)
+def test_diagonal_equals_the_one_hot_twin(option):
+    model = token_net()
+    twin = OneHotTwin(model).eval()
+
+    got, want = _both(option, model, twin)
+    prefix = "net." if option == "stacked" else ""
+    emb, head = f"{prefix}embed", f"{prefix}head"
+
+    if option == "create_graph":
+        assert got.diagonal[emb].weight.requires_grad
+
+    torch.testing.assert_close(got.diagonal[emb].weight, want.diagonal[emb].weight.T)
+    torch.testing.assert_close(got.diagonal[head].weight, want.diagonal[head].weight)
+    torch.testing.assert_close(got.diagonal[emb].total_weight, want.diagonal[emb].total_weight)
+
+
+def test_padding_row_is_zero_and_the_rest_is_the_twin_without_those_positions():
+    model = token_net(padding_idx=2)
+    twin = OneHotTwin(model).eval()
+    ids = token_ids(N, T)
+    ids[:, 0] = 2
+
+    got = diagonal(model, ids)
+    want = diagonal(twin, ids)
+
+    assert bool((got.diagonal["embed"].weight[2] == 0).all())
+    torch.testing.assert_close(got.diagonal["embed"].weight, want.diagonal["embed"].weight.T)
+
+
+def test_all_padding_batch_adds_zero():
+    model = token_net(padding_idx=2)
+    ids = torch.full((N, T), 2)
+
+    got = diagonal(model, ids, LAYERS, check_reuse=False)
+
+    assert bool((got.diagonal["embed"].weight == 0).all())
+    assert got.diagonal["embed"].total_weight.item() == N
+
+
+def test_large_vocabulary_equals_the_twin():
+    # The twin's one-hot input fits at this size (3.2M entries); the embedding never builds
+    # one. Rows of tokens the batch doesn't use are exactly zero.
+    vocab = 50_000
+    model = token_net(vocab=vocab)
+    twin = OneHotTwin(model).eval()
+    ids = token_ids(4, 16, vocab=vocab)
+
+    got = diagonal(model, ids).diagonal["embed"].weight
+    want = diagonal(twin, ids).diagonal["embed"].weight.T
+
+    used = torch.zeros(vocab, dtype=torch.bool)
+    used[ids.flatten()] = True
+
+    torch.testing.assert_close(got[used], want[used])
+    assert bool((got[~used] == 0).all())
+
+
+def test_check_reduction_of_the_diagonal_on_an_embedding():
+    model = token_net()
+
+    check_reduction(
+        hk.Diagonal(),
+        model,
+        (token_ids(N, T), labels(N, T)),
+        hk.Categorical(),
+        reference=lambda block, layer: torch.diagonal(block).reshape(layer.weight_shape),
+        view=lambda s: s.weight,
+        layers=["embed"],
+        rules=RULES,
+    )
+
+
+def test_user_reduction_with_one_hot_gets_ids():
+    seen = []
+
+    class Seen:
+        requires = hk.Requirements(one_hot=True)
+
+        def init(self, layer):
+            return None
+
+        def update(self, state, capture):
+            layer = capture.layer
+            seen.append((layer.one_hot, layer.d_in, layer.d_out, layer.groups, layer.has_bias))
+            seen.append((capture.x.dtype, tuple(capture.x.shape), tuple(capture.d.shape)))
+
+            return state
+
+        def merge(self, a, b):
+            return a
+
+    model = token_net()
+    ids = token_ids(N, T)
+    hk.compute(model, None, ids, exact, layers=["embed"], reductions={"s": Seen()}, rules=RULES)
+
+    assert seen[0] == (True, V, E, 1, False)
+    assert seen[1] == (torch.int64, (N, T), (N, T, E))
+
+
+def test_reductions_without_ids_refuse_an_embedding():
+    model = token_net()
+
+    with pytest.raises(
+        hk.ConfigurationError, match=r"embed: .*reductions\['kron'\].*KFAC.*hk\.diagonal"
+    ):
+        hk.compute(
+            model, None, token_ids(N, T), exact, layers=["embed"], kfac="expand", rules=RULES
+        )
+
+
+class FunctionalHead(nn.Module):
+    """An embedding whose weight a functional head uses too, outside the embedding's call."""
+
+    def __init__(self):
+        super().__init__()
+        self.embed = nn.Embedding(V, E)
+
+    def forward(self, ids: Tensor) -> Tensor:
+        return F.linear(torch.tanh(self.embed(ids)), self.embed.weight[:C])
+
+
+def test_embedding_weight_used_by_a_functional_head_raises_naming_layers():
+    torch.manual_seed(0)
+    model = FunctionalHead().to(DT).eval()
+
+    with pytest.raises(hk.FunctionalReuseError, match=r"embed\.weight.*layers="):
+        diagonal(model, token_ids(N, T))
+
+
+def test_sparse_embedding_passes_the_gradient_check():
+    ids = token_ids(N, T)
+
+    got = diagonal(token_net(sparse=True), ids)
+    want = diagonal(token_net(), ids)
+
+    torch.testing.assert_close(got.diagonal["embed"].weight, want.diagonal["embed"].weight)
+
+
+def test_int32_ids_equal_int64():
+    model = token_net()
+    ids = token_ids(N, T)
+
+    got = diagonal(model, ids.int())
+    want = diagonal(model, ids)
+
+    torch.testing.assert_close(got.diagonal["embed"].weight, want.diagonal["embed"].weight)

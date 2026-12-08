@@ -19,7 +19,14 @@ from typing import ClassVar, Literal, Protocol, TypeVar, get_args, runtime_check
 import torch
 from torch import Tensor, nn
 
-from hessiankit._reduce import dense_sum, diagonal_sum, ekfac_sum, kfac_a, kfac_g
+from hessiankit._reduce import (
+    dense_sum,
+    diagonal_sum,
+    ekfac_sum,
+    kfac_a,
+    kfac_g,
+    one_hot_diagonal_sum,
+)
 from hessiankit.errors import ConfigurationError
 from hessiankit.factors import Grouping
 from hessiankit.results import LayerDense, LayerDiagonal, LayerEKFAC, LayerKron
@@ -51,10 +58,16 @@ class Requirements:
             exact for any reduction) or `"columns"` (fewer factors, exact for KFAC's expand
             form when positions don't interact, an approximation otherwise). `None` takes
             `"full"`. `compute` takes the factors as given.
+        one_hot: Whether the reduction takes layers whose rule hands over token ids
+            (`nn.Embedding` under `hk.EmbeddingRule`): `Capture.x` is then ids `[N, T]`.
+            With `False`, `compute` raises `ConfigurationError` for such a layer before any
+            backward pass, and the one-call functions leave it out under `layers=None`. The
+            diagonal sets `True`.
     """
 
     signs_allowed: bool = True
     grouping: Grouping | None = None
+    one_hot: bool = False
 
 
 @dataclass(frozen=True)
@@ -78,6 +91,10 @@ class Layer:
         transposed: Whether the weight is stored `[d_in, d_out]` (its rule's `transposed`,
             as GPT-2's `Conv1D` under `LinearRule(transposed=True)`), so that it flattens
             to the transpose of `[d_out, d_in]`.
+        one_hot: Whether the rule hands over token ids (its `one_hot`): the layer is linear
+            in one-hot inputs of size `d_in`, `groups` is 1, it has no bias, and
+            `Capture.x` holds the ids. An `nn.Embedding` has `d_in = V`, `d_out = E` and
+            `transposed`.
         num_parameters: `P`, the entries of the weight and the bias (a property).
     """
 
@@ -91,6 +108,7 @@ class Layer:
     dtype: torch.dtype
     device: torch.device
     transposed: bool = False
+    one_hot: bool = False
 
     @property
     def num_parameters(self) -> int:
@@ -128,7 +146,9 @@ class Capture:
     Attributes:
         layer: The layer (`Layer`): its name, module, sizes and the dtype of the results.
         x: The inputs, `[N, T, G, D_in + 1]` with a column of ones last when the layer has a
-            bias, else `[N, T, G, D_in]`. Zero at removed positions.
+            bias, else `[N, T, G, D_in]`. Zero at removed positions. For a layer whose rule
+            hands over token ids (`layer.one_hot`), the ids `[N, T]` (int64; `-1` adds to no
+            row), not masked: removed positions are zero in `d`.
         d: The output gradients for this factor, `[N, T, D_out]`. Zero at removed
             positions, and zero wherever the factor doesn't reach.
         sign: `[N]`, the factor's sign per example: +1, or -1 for factors of an indefinite
@@ -250,7 +270,7 @@ class Diagonal:
     """
 
     chunk_bytes: int = 2**28
-    requires: ClassVar[Requirements] = Requirements(signs_allowed=True)
+    requires: ClassVar[Requirements] = Requirements(signs_allowed=True, one_hot=True)
 
     def __post_init__(self) -> None:
         if isinstance(self.chunk_bytes, bool) or self.chunk_bytes < 1:
@@ -272,14 +292,21 @@ class Diagonal:
 
         c = capture
         layer = c.layer
-        out = diagonal_sum(c.d, c.x, c.weight * c.sign, self.chunk_bytes)
         bias = state.bias
 
-        if bias is not None:
-            out, bias = out[:, :-1], bias + out[:, -1]
+        if layer.one_hot:
+            # [d_in, d_out]: the weight's own layout when transposed, as an embedding's.
+            out = one_hot_diagonal_sum(c.x, c.d, c.weight * c.sign, layer.d_in)
+            out = out if layer.transposed else out.T
 
-        if layer.transposed:
-            out = out.T
+        else:
+            out = diagonal_sum(c.d, c.x, c.weight * c.sign, self.chunk_bytes)
+
+            if bias is not None:
+                out, bias = out[:, :-1], bias + out[:, -1]
+
+            if layer.transposed:
+                out = out.T
 
         # The examples count once per batch, not once per output factor.
         total = state.total_weight + c.weight.sum() if c.last else state.total_weight

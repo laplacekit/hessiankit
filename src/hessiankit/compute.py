@@ -29,6 +29,7 @@ from hessiankit.errors import (
     ConfigurationError,
     FactorError,
     HessiankitWarning,
+    UnsupportedLayerError,
 )
 from hessiankit.factors import OutputFactors
 from hessiankit.reductions import (
@@ -44,7 +45,7 @@ from hessiankit.reductions import (
     Reduction,
 )
 from hessiankit.results import Result
-from hessiankit.rules import DEFAULT_RULES, LayerRule, transposed
+from hessiankit.rules import DEFAULT_RULES, LayerRule, one_hot, transposed
 
 
 def compute(
@@ -385,6 +386,7 @@ def _run(
 
     _check_reductions(reductions)
     found = resolve(module, layers, rules)
+    _check_one_hot(found, reductions)
     copies_of = check_stacked(stacked, layers)
     call_params, copies = parameters(module, params, found, create_graph)
 
@@ -408,7 +410,8 @@ def _run(
             layer.rule.check(layer.module, run.inputs[layer.name], layer.name)
 
         for layer in found:
-            x = layer.rule.inputs(layer.module, run.inputs[layer.name]).to(dt)
+            x = layer.rule.inputs(layer.module, run.inputs[layer.name])
+            x = x if one_hot(layer.rule) else x.to(dt)
             raw[layer.name] = unstack(layer.name, x, n, copies_of.get(layer.name, 1))
 
         # Masks and weights, then the factors: everything is checked before any backward.
@@ -444,13 +447,21 @@ def _run(
                 dt,
                 f.device,
                 transposed(layer.rule),
+                one_hot(layer.rule),
             )
             for layer in found
         }
-        xs = {layer.name: _with_bias(raw[layer.name], layer.bias is not None) for layer in found}
+        # Token ids go as they are: no bias column, and removed positions are zero in `d`.
+        xs = {
+            layer.name: raw[layer.name]
+            if one_hot(layer.rule)
+            else _with_bias(raw[layer.name], layer.bias is not None)
+            for layer in found
+        }
 
         for name, keep in deleted.items():
-            xs[name] = xs[name] * keep[:, :, None, None]
+            if not specs[name].one_hot:
+                xs[name] = xs[name] * keep[:, :, None, None]
 
         # Only the layers still to check keep their input without the masks and bias column.
         raw = raw if check_reuse else {}
@@ -611,6 +622,35 @@ def _check_mapping(reductions: object) -> None:
         )
 
 
+def _check_one_hot(found: Sequence[Resolved], reductions: Mapping[str, Reduction]) -> None:
+    """Refuse a layer whose rule gives token ids for a reduction that doesn't take them.
+
+    Raises:
+        UnsupportedLayerError: Such a layer has a bias.
+        ConfigurationError: A reduction's `requires.one_hot` is `False`.
+    """
+
+    for layer in found:
+        if not one_hot(layer.rule):
+            continue
+
+        if layer.bias is not None:
+            raise UnsupportedLayerError(
+                f"{layer.name}: its rule gives token ids (one_hot), and a layer on one-hot "
+                f"inputs takes no bias; {layer.bias} is one"
+            )
+
+        for name, red in reductions.items():
+            if red.requires.one_hot:
+                continue
+
+            raise ConfigurationError(
+                f"{layer.name}: its rule gives token ids (one_hot), which reductions[{name!r}] "
+                f"({type(red).__name__}) doesn't take; hk.diagonal (hk.Diagonal) covers it. "
+                f"Leave {layer.name} out of layers=, or compute it in a call of its own"
+            )
+
+
 def _check_signs(reductions: Mapping[str, Reduction]) -> None:
     """Refuse negative signs for a reduction that doesn't take them, before any backward."""
 
@@ -636,11 +676,32 @@ def layer_view(
     dtype: torch.dtype,
     device: torch.device,
     transposed: bool = False,
+    one_hot: bool = False,
 ) -> Layer:
     """The public view of a requested layer, from its weight and input `[N, T, G, D_in]`.
 
-    `transposed` is the rule's: the weight is stored `[D_in, D_out]`.
+    `transposed` and `one_hot` are the rule's: the weight is stored `[D_in, D_out]`, and
+    `x` is token ids `[N, T]`, whose sizes come from the weight `[D_in, D_out]` (transposed)
+    or `[D_out, D_in]`.
     """
+
+    if one_hot:
+        rows, cols = weight.shape
+        d_in, d_out = (rows, cols) if transposed else (cols, rows)
+
+        return Layer(
+            name=name,
+            module=module,
+            weight_shape=tuple(weight.shape),
+            d_in=d_in,
+            d_out=d_out,
+            groups=1,
+            has_bias=False,
+            dtype=dtype,
+            device=device,
+            transposed=transposed,
+            one_hot=True,
+        )
 
     return Layer(
         name=name,

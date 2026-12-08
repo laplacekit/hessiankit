@@ -278,6 +278,32 @@ def diagonal_sum(d: Tensor, x: Tensor, ws: Tensor, chunk_bytes: int) -> Tensor:
     return out.flatten(0, 1)
 
 
+def one_hot_diagonal_sum(ids: Tensor, d: Tensor, ws: Tensor, rows: int) -> Tensor:
+    """`sum_n ws_n (per-example gradient)^2` for one output factor, from token ids.
+
+    The layer is linear in one-hot inputs: the gradient of row `v` for example `n` is
+    `sum_{t: ids_nt = v} d_nt`. The sums run over the (example, token) pairs the batch
+    has, so memory is `O(N T E)` at any vocabulary size.
+
+    Args:
+        ids: Token ids `[N, T]` (int64); `-1` adds to no row.
+        d: Output gradients `[N, T, E]`, zero at masked positions.
+        ws: Weight times sign per example, `[N]`.
+        rows: `V`, the rows of the result.
+
+    Returns:
+        `[V, E]`.
+    """
+
+    valid = ids >= 0
+    examples = torch.arange(ids.shape[0], device=ids.device)[:, None].expand_as(ids)[valid]
+    keys, where = torch.unique(examples * rows + ids[valid], return_inverse=True)
+    sums = d.new_zeros(len(keys), d.shape[-1]).index_add(0, where, d[valid])
+    squares = ws[keys // rows, None] * sums**2
+
+    return d.new_zeros(rows, d.shape[-1]).index_add(0, keys % rows, squares)
+
+
 def kfac_a(
     x: Tensor,
     m: Tensor,

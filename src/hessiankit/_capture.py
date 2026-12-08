@@ -15,7 +15,7 @@ from hessiankit.errors import (
     FunctionalReuseError,
     UnsupportedLayerError,
 )
-from hessiankit.rules import LayerNormRule, LayerRule, _rule_owner, transposed
+from hessiankit.rules import LayerNormRule, LayerRule, _rule_owner, one_hot, transposed
 
 
 @dataclass(frozen=True)
@@ -395,13 +395,18 @@ def check_reuse(
     """
 
     d, x = d.detach(), x.detach()
-    n, t, groups, d_in = x.shape
-    d_out = d.shape[-1]
-    rebuilt = torch.einsum("ntgo,ntgi->goi", d.reshape(n, t, groups, -1), x)
-    parts = [(layer.weight, rebuilt.reshape(d_out, d_in))]
 
-    if layer.bias is not None:
-        parts.append((layer.bias, d.sum((0, 1))))
+    if one_hot(layer.rule):
+        parts = [(layer.weight, _one_hot_gradient(layer, d, x))]
+
+    else:
+        n, t, groups, d_in = x.shape
+        d_out = d.shape[-1]
+        rebuilt = torch.einsum("ntgo,ntgi->goi", d.reshape(n, t, groups, -1), x)
+        parts = [(layer.weight, rebuilt.reshape(d_out, d_in))]
+
+        if layer.bias is not None:
+            parts.append((layer.bias, d.sum((0, 1))))
 
     pairs = []
     tiny = 0.0
@@ -414,6 +419,10 @@ def check_reuse(
 
         tiny = max(tiny, torch.finfo(theirs.dtype).tiny)
         theirs = theirs.detach()
+
+        # A sparse embedding's (nn.Embedding(sparse=True)) gradient.
+        if theirs.is_sparse:
+            theirs = theirs.to_dense()
 
         if full == layer.weight and transposed(layer.rule):
             theirs = theirs.T
@@ -438,10 +447,23 @@ def check_reuse(
                 f"{full}: autograd's gradient differs from the one built from the layer's "
                 f"input and output gradient; is it used outside {layer.name}'s call "
                 f"(functional reuse or a tied weight), or does the layer's rule arrange its "
-                f"inputs or grads in another order than the weight?{_parent_hint(layer)}"
+                f"inputs or grads in another order than the weight?{_parent_hint(layer)} "
+                f"Leave {layer.name} out of layers= (with layers=None, pass hk.plan(...)'s "
+                f"layers without it)"
             )
 
     return seen
+
+
+def _one_hot_gradient(layer: Resolved, d: Tensor, ids: Tensor) -> Tensor:
+    """The weight gradient of a layer on one-hot inputs, `[D_out, D_in]`: `d` added into rows."""
+
+    shape = layer.module.get_parameter("weight").shape
+    rows = shape[0] if transposed(layer.rule) else shape[1]
+    valid = ids >= 0
+    rebuilt = d.new_zeros(rows, d.shape[-1]).index_add(0, ids[valid], d[valid])
+
+    return rebuilt.T
 
 
 def _parent_hint(layer: Resolved) -> str:
