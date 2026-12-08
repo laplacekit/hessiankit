@@ -1,6 +1,6 @@
 [project]
 name = "hessiankit"
-version = "0.2.0"
+version = "0.3.0"
 description = "The exact GGN diagonal, KFAC, EKFAC, dense blocks and low-rank approximations of PyTorch models, for the Laplace approximation."
 readme = "README.md"
 authors = [{ name = "Agustinus Kristiadi", email = "agustinus@kristia.de" }]
