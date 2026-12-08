@@ -59,7 +59,7 @@ from hessiankit.errors import CaptureError, ConfigurationError, FactorError
 from hessiankit.factors import Fisher, Grouping, OutputFactors
 from hessiankit.likelihoods import Likelihood
 from hessiankit.reductions import KFACType, Layer, Reduction
-from hessiankit.rules import LayerRule, _rule_for
+from hessiankit.rules import LayerRule, _rule_for, transposed
 
 Method = Literal["kfac", "ekfac", "diagonal", "dense", "estimate"]
 """What to compute: KFAC factors, EKFAC (two passes), the exact GGN diagonal,
@@ -577,7 +577,14 @@ def make_plan(
         x = unstack(name, rule.inputs(sub, run.inputs[id(sub)]), f.shape[0], copies_of.get(name, 1))
         has_bias = dict(sub.named_parameters(recurse=False)).get("bias") is not None
         spec = layer_view(
-            name, sub, sub.get_parameter("weight"), has_bias, x, dtype, torch.device("meta")
+            name,
+            sub,
+            sub.get_parameter("weight"),
+            has_bias,
+            x,
+            dtype,
+            torch.device("meta"),
+            transposed(rule),
         )
         specs[name] = spec
         infos[name] = LayerInfo(

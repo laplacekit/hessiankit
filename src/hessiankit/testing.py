@@ -605,8 +605,9 @@ def matrix_order(layer: Layer) -> Tensor:
     `dense_ggn`'s blocks and `LayerDiagonal.flat()` put the weight first, flattened
     row-major, then the bias. The per-example gradient of `Capture`'s docstring,
     `grad.reshape(N, -1)`, is in the order of its matrices `[G, D_out / G, D_in (+1)]`:
-    row by row, each row's bias entry last. With `p = matrix_order(layer)`, `block[p][:, p]`
-    is a `[P, P]` block in the gradient-matrix order and `v[p]` a vector;
+    row by row, each row's bias entry last. A `transposed` weight is stored `[D_in, D_out]`,
+    so its row-major entries are the matrix's columns. With `p = matrix_order(layer)`,
+    `block[p][:, p]` is a `[P, P]` block in the gradient-matrix order and `v[p]` a vector;
     `torch.argsort(p)` goes back.
 
     Args:
@@ -628,7 +629,11 @@ def matrix_order(layer: Layer) -> Tensor:
     """
 
     rows = layer.d_out * layer.d_in
-    order = torch.arange(rows).reshape(layer.d_out, layer.d_in)
+
+    if layer.transposed:
+        order = torch.arange(rows).reshape(layer.d_in, layer.d_out).T
+    else:
+        order = torch.arange(rows).reshape(layer.d_out, layer.d_in)
 
     if layer.has_bias:
         bias = torch.arange(rows, rows + layer.d_out)

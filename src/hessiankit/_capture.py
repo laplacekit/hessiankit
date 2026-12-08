@@ -15,7 +15,7 @@ from hessiankit.errors import (
     FunctionalReuseError,
     UnsupportedLayerError,
 )
-from hessiankit.rules import LayerNormRule, LayerRule, _rule_owner
+from hessiankit.rules import LayerNormRule, LayerRule, _rule_owner, transposed
 
 
 @dataclass(frozen=True)
@@ -413,7 +413,12 @@ def check_reuse(
             raise FunctionalReuseError(f"{full} has no gradient though {layer.name} ran")
 
         tiny = max(tiny, torch.finfo(theirs.dtype).tiny)
-        pairs.append((full, mine, theirs.detach().reshape(mine.shape).to(mine.dtype)))
+        theirs = theirs.detach()
+
+        if full == layer.weight and transposed(layer.rule):
+            theirs = theirs.T
+
+        pairs.append((full, mine, theirs.reshape(mine.shape).to(mine.dtype)))
 
     # One scale for the whole layer: a bias whose gradient is zero up to rounding (the key
     # bias of attention, which softmax ignores) is compared against the weight's too.

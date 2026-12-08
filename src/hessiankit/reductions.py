@@ -75,6 +75,9 @@ class Layer:
         dtype: The dtype of the results, `compute`'s `dtype`. `x` and `d` come in it.
         device: The device of the results. `meta` when `hk.plan` or `hk.estimate` sizes the
             states (see `Reduction`).
+        transposed: Whether the weight is stored `[d_in, d_out]` (its rule's `transposed`,
+            as GPT-2's `Conv1D` under `LinearRule(transposed=True)`), so that it flattens
+            to the transpose of `[d_out, d_in]`.
         num_parameters: `P`, the entries of the weight and the bias (a property).
     """
 
@@ -87,6 +90,7 @@ class Layer:
     has_bias: bool
     dtype: torch.dtype
     device: torch.device
+    transposed: bool = False
 
     @property
     def num_parameters(self) -> int:
@@ -273,6 +277,9 @@ class Diagonal:
 
         if bias is not None:
             out, bias = out[:, :-1], bias + out[:, -1]
+
+        if layer.transposed:
+            out = out.T
 
         # The examples count once per batch, not once per output factor.
         total = state.total_weight + c.weight.sum() if c.last else state.total_weight

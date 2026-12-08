@@ -32,6 +32,10 @@ class LayerRule(Protocol):
     `g * D_out / G` to `(g + 1) * D_out / G - 1`. With `d` the grads reshaped to
     `[N, T, G, D_out / G]`, the weight gradient flattened to `[D_out, D_in]` is
     `einsum("ntgo,ntgi->goi", d, inputs)` reshaped to `[D_out, D_in]`.
+
+    The layer's weight flattens row-major to that `[D_out, D_in]`. A rule for a weight
+    stored `[D_in, D_out]` (GPT-2's `Conv1D`; `G` must be 1) sets an attribute
+    `transposed = True`; a rule without the attribute is taken as not transposed.
     """
 
     def check(self, module: nn.Module, x: Tensor, name: str, /) -> None:
@@ -52,14 +56,40 @@ class LinearRule:
     """Rule for `nn.Linear` on inputs `[N, D]` or `[N, *positions, D]`.
 
     `T` is the product of the position sizes (1 for `[N, D]`) and `G` is 1.
+
+    With `transposed=True` it takes a layer of another class that computes
+    `x @ weight + bias` with its weight stored `[in, out]`, as GPT-2's `Conv1D`; pass it for
+    that class through `rules=`. KFAC, EKFAC, the dense blocks and low-rank vectors stay in
+    the gradient-matrix order `[D_out, D_in]`, the transpose of that weight; the diagonal
+    comes in the weight's own shape.
+
+    Attributes:
+        transposed: Whether the weight is stored `[in, out]` instead of `nn.Linear`'s
+            `[out, in]`.
+
+    Examples:
+        >>> import hessiankit as hk
+        >>> from transformers.pytorch_utils import Conv1D  # doctest: +SKIP
+        >>> rules = {**hk.DEFAULT_RULES, Conv1D: hk.LinearRule(transposed=True)}  # doctest: +SKIP
     """
 
-    def check(self, module: nn.Module, x: Tensor, name: str, /) -> None:
-        """Refuse a module that isn't `nn.Linear` and inputs with fewer than 2 dimensions."""
+    transposed: bool = False
 
-        if not isinstance(module, nn.Linear):
+    def check(self, module: nn.Module, x: Tensor, name: str, /) -> None:
+        """Refuse inputs with fewer than 2 dimensions, and a module that isn't `nn.Linear`.
+
+        With `transposed`, refuse a module whose weight isn't `[in, out]` with `in` the
+        input's last size, instead of one that isn't `nn.Linear`.
+        """
+
+        if self.transposed:
+            _check_transposed(module, x, name)
+
+        elif not isinstance(module, nn.Linear):
             raise UnsupportedLayerError(
-                f"{name}: LinearRule needs an nn.Linear, got {type(module).__name__}"
+                f"{name}: LinearRule needs an nn.Linear, got {type(module).__name__}; for a "
+                f"layer computing x @ weight + bias with its weight stored [in, out] (GPT-2's "
+                f"Conv1D), pass LinearRule(transposed=True)"
             )
 
         if x.ndim < 2:
@@ -202,33 +232,66 @@ class RMSNormRule:
     """Rule for the weight of `nn.RMSNorm` on inputs `[N, *positions, *shape]`.
 
     As `LayerNormRule`, with the input divided by its root mean square.
+
+    With `eps` given it also takes an RMSNorm of another class, as Llama's `LlamaRMSNorm`:
+    one that scales `x / sqrt(mean(x^2) + eps)` over the trailing axes of its weight's shape
+    by the weight (or by `1 + weight`, as Gemma's), with no bias. Pass it for that class
+    through `rules=`.
+
+    Attributes:
+        eps: The epsilon under the root. `None` reads `nn.RMSNorm`'s `eps`; a given one
+            is used for every class, `nn.RMSNorm` too.
+
+    Examples:
+        >>> import hessiankit as hk
+        >>> from transformers.models.llama.modeling_llama import LlamaRMSNorm  # doctest: +SKIP
+        >>> rules = {**hk.DEFAULT_RULES, LlamaRMSNorm: hk.RMSNormRule(eps=1e-6)}  # doctest: +SKIP
     """
 
-    def check(self, module: nn.Module, x: Tensor, name: str, /) -> None:
-        """Refuse a module that isn't `nn.RMSNorm` and inputs without a batch axis."""
+    eps: float | None = None
 
-        if not isinstance(module, nn.RMSNorm):
+    def check(self, module: nn.Module, x: Tensor, name: str, /) -> None:
+        """Refuse another class than `nn.RMSNorm` without `eps`, and a mismatched input.
+
+        The input's trailing axes must be the weight's shape.
+        """
+
+        if not isinstance(module, nn.RMSNorm) and self.eps is None:
             raise UnsupportedLayerError(
-                f"{name}: RMSNormRule needs an nn.RMSNorm, got {type(module).__name__}"
+                f"{name}: RMSNormRule() reads the epsilon of an nn.RMSNorm, and "
+                f"{type(module).__name__} isn't one; pass RMSNormRule(eps=...) with its "
+                f"epsilon"
             )
 
-        _check_trailing(module.normalized_shape, x, name)
+        weight = getattr(module, "weight", None)
+
+        if not isinstance(weight, Tensor):
+            raise UnsupportedLayerError(f"{name}: RMSNormRule needs a weight; it has none")
+
+        _check_trailing(self._shape(module), x, name)
 
     def inputs(self, module: nn.Module, x: Tensor, /) -> Tensor:
         """The normalized input as `[N, T, C, 1]`."""
 
-        assert isinstance(module, nn.RMSNorm)
+        shape = self._shape(module)
+        eps = self.eps if self.eps is not None else getattr(module, "eps", None)
+        x_hat = F.rms_norm(x, shape, eps=eps)
 
-        x_hat = F.rms_norm(x, module.normalized_shape, eps=module.eps)
-
-        return _trailing(x_hat, module.normalized_shape)[..., None]
+        return _trailing(x_hat, shape)[..., None]
 
     def grads(self, module: nn.Module, g: Tensor, /) -> Tensor:
         """The output gradient as `[N, T, C]`."""
 
-        assert isinstance(module, nn.RMSNorm)
+        return _trailing(g, self._shape(module))
 
-        return _trailing(g, module.normalized_shape)
+    @staticmethod
+    def _shape(module: nn.Module) -> tuple[int, ...]:
+        """The normalized shape: `nn.RMSNorm`'s own, else the weight's."""
+
+        if isinstance(module, nn.RMSNorm):
+            return tuple(module.normalized_shape)
+
+        return tuple(module.get_parameter("weight").shape)
 
 
 @dataclass(frozen=True)
@@ -405,6 +468,26 @@ def _patches(
     n, _, t = patches.shape
 
     return patches.reshape(n, groups, -1, t).permute(0, 3, 1, 2)
+
+
+def transposed(rule: LayerRule) -> bool:
+    """Whether `rule` declares its layer's weight stored `[D_in, D_out]` (see `LayerRule`)."""
+
+    return getattr(rule, "transposed", False) is True
+
+
+def _check_transposed(module: nn.Module, x: Tensor, name: str) -> None:
+    """Refuse a module whose weight isn't `[in, out]` with `in` the input's last size."""
+
+    weight = getattr(module, "weight", None)
+    shape = tuple(weight.shape) if isinstance(weight, Tensor) else None
+
+    if shape is None or len(shape) != 2 or x.ndim < 1 or x.shape[-1] != shape[0]:
+        shown = "no weight" if shape is None else f"[in, out] = {list(shape)}"
+        raise UnsupportedLayerError(
+            f"{name}: LinearRule(transposed=True) needs a weight [in, out] whose in is the "
+            f"input's last size; got {shown} and an input of shape {tuple(x.shape)}"
+        )
 
 
 DEFAULT_RULES: Mapping[type[nn.Module], LayerRule] = MappingProxyType(

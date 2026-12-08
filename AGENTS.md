@@ -105,7 +105,11 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   their parent's (a norm with a fused activation), frozen layers, tied weights,
   layers that run more than once and layers the output doesn't depend on (an
   auxiliary head). Trainable ones are reported, never dropped
-  silently. A `LayerRule` passed through `rules=` covers a new layer type.
+  silently. A `LayerRule` passed through `rules=` covers a new layer type;
+  GPT-2's `Conv1D` takes `hk.LinearRule(transposed=True)` (a weight stored
+  `[in, out]`; `Layer.transposed`, the diagonal in the weight's shape, the
+  rest in `[D_out, D_in]` order) and a norm class such as `LlamaRMSNorm`
+  takes `hk.RMSNormRule(eps=...)`.
 - **Low precision:** bfloat16 and float16 models, and float32 models under
   `torch.autocast`, run through `hk.kfac`, `hk.diagonal` and the other
   one-call functions. The passes run in the

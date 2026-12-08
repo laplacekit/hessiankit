@@ -362,7 +362,7 @@ A run of the model in float32, on a small batch, gives the full check on every l
 
 Left out of the one-call functions' default layers (when `layers=` isn't given) and listed in `result.uncovered` with the reason:
 
-- Layers without a rule: everything but `nn.Linear`, `nn.Conv1d`, `nn.Conv2d`, the norms of [Norm layers](#norm-layers) and their subclasses. That leaves out `nn.Embedding`, `nn.MultiheadAttention`, `nn.Conv3d`, `nn.ConvTranspose2d`, GPT-2's `Conv1D` and a model's own norm class, like Llama's `LlamaRMSNorm`. A subclass takes its parent's rule. A `LayerRule` in `rules=` covers any of them ([Your own layers](quickstart/layers.py)).
+- Layers without a rule: everything but `nn.Linear`, `nn.Conv1d`, `nn.Conv2d`, the norms of [Norm layers](#norm-layers) and their subclasses. That leaves out `nn.Embedding`, `nn.MultiheadAttention`, `nn.Conv3d`, `nn.ConvTranspose2d`, GPT-2's `Conv1D` and a model's own norm class, like Llama's `LlamaRMSNorm`. A subclass takes its parent's rule. A `LayerRule` in `rules=` covers any of them ([Your own layers](quickstart/layers.py)); `Conv1D` takes `hk.LinearRule(transposed=True)` and `LlamaRMSNorm` takes `hk.RMSNormRule(eps=...)`.
 - Subclasses whose output isn't their parent's, such as a norm with a fused activation (timm's `BatchNormAct2d`): the gradient check finds them on the first batch. Named in `layers=`, they raise `FunctionalReuseError`.
 - A subclass of `nn.LayerNorm` in bfloat16 or float16, which the gradient check can't run on (see [Low precision](#low-precision)). Named in `layers=`, it is computed with a `HessiankitWarning`.
 - A BatchNorm in training mode or without running statistics, which its rule refuses.

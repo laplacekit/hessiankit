@@ -10,7 +10,7 @@
 # A rule has three methods.
 # `check` raises `UnsupportedLayerError` for a layer or input the rule can't handle, `inputs` gives the layer's input as `[N, T, G, D_in]`, and `grads` gives the gradient at its output as `[N, T, D_out]`.
 # `T` is the number of positions in an example (here the output voxels), and `G` the number of groups of output channels.
-# The weight gradient of one position is then the outer product of the two, so the weight must flatten to `[D_out, D_in]` in the same order as the input.
+# The weight gradient of one position is then the outer product of the two, so the weight must flatten to `[D_out, D_in]` in the same order as the input (a rule whose layer stores it as `[D_in, D_out]` sets `transposed = True`).
 # For a convolution, `D_in` is a patch of the input: `C_in / G` channels times `kd * kh * kw` taps, channel-major, the order `weight.flatten(1)` gives for a `[C_out, C_in / G, kd, kh, kw]` kernel.
 # `F.unfold` only cuts patches from images, so we slide a window along each of the three axes with `Tensor.unfold`.
 
@@ -156,3 +156,25 @@ except hk.FunctionalReuseError as error:
 # %% [markdown]
 # `check_reuse=False` turns the gradient check off.
 # It can't catch everything: a rule that permutes the positions of `inputs` and `grads` the same way passes it, and gives the right diagonal anyway.
+
+# %% [markdown]
+# ## Layers of other libraries
+#
+# Some layers of other libraries compute what a built-in rule computes, and the built-in rule takes them with an option.
+# GPT-2's `Conv1D` computes `x @ weight + bias` with its weight stored `[in, out]`, the transpose of `nn.Linear`'s.
+# Llama's `LlamaRMSNorm` is an RMSNorm of its own class that keeps its epsilon as `variance_epsilon`:
+#
+# ```python
+# from transformers.models.llama.modeling_llama import LlamaRMSNorm
+# from transformers.pytorch_utils import Conv1D
+#
+# rules = {
+#     **hk.DEFAULT_RULES,
+#     Conv1D: hk.LinearRule(transposed=True),
+#     LlamaRMSNorm: hk.RMSNormRule(eps=model.config.rms_norm_eps),
+# }
+# result = hk.kfac(model, batches, likelihood, rules=rules)
+# ```
+#
+# With `transposed=True`, KFAC's factors, EKFAC, the dense blocks and the low-rank vectors are in the order of `[D_out, D_in]`, the transpose of the stored weight; the diagonal comes in the weight's own shape.
+# The gradient check refuses a layer whose autograd gradient isn't the one the rule rebuilds.

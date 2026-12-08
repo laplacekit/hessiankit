@@ -44,7 +44,7 @@ from hessiankit.reductions import (
     Reduction,
 )
 from hessiankit.results import Result
-from hessiankit.rules import DEFAULT_RULES, LayerRule
+from hessiankit.rules import DEFAULT_RULES, LayerRule, transposed
 
 
 def compute(
@@ -443,6 +443,7 @@ def _run(
                 raw[layer.name],
                 dt,
                 f.device,
+                transposed(layer.rule),
             )
             for layer in found
         }
@@ -634,8 +635,12 @@ def layer_view(
     x: Tensor,
     dtype: torch.dtype,
     device: torch.device,
+    transposed: bool = False,
 ) -> Layer:
-    """The public view of a requested layer, from its weight and input `[N, T, G, D_in]`."""
+    """The public view of a requested layer, from its weight and input `[N, T, G, D_in]`.
+
+    `transposed` is the rule's: the weight is stored `[D_in, D_out]`.
+    """
 
     return Layer(
         name=name,
@@ -647,6 +652,7 @@ def layer_view(
         has_bias=has_bias,
         dtype=dtype,
         device=device,
+        transposed=transposed,
     )
 
 
