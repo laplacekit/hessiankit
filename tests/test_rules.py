@@ -147,8 +147,10 @@ def test_default_rules_is_read_only():
         nn.BatchNorm1d,
         nn.BatchNorm2d,
         nn.BatchNorm3d,
+        nn.Embedding,
     }
     assert isinstance(hk.DEFAULT_RULES[nn.Linear], hk.LinearRule)
+    assert isinstance(hk.DEFAULT_RULES[nn.Embedding], hk.EmbeddingRule)
     assert isinstance(hk.DEFAULT_RULES[nn.Conv1d], hk.Conv1dRule)
     assert isinstance(hk.DEFAULT_RULES[nn.Conv2d], hk.Conv2dRule)
 

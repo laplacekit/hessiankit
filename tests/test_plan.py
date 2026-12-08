@@ -33,7 +33,7 @@ EXPECTED = {
     ),
     "encoder": (
         ["norm", *ATTENTION, "head"],
-        {"embed.weight": "no rule for Embedding"},
+        {"embed.weight": "takes token ids, which KFAC doesn't; hk.diagonal covers it"},
         "exact",
         "auto",
         3,
@@ -41,7 +41,7 @@ EXPECTED = {
     ),
     "lm": (
         ["norm", *ATTENTION, "up", "down", "lm_head"],
-        {"embed.weight": "no rule for Embedding"},
+        {"embed.weight": "takes token ids, which KFAC doesn't; hk.diagonal covers it"},
         "mc",
         "auto",
         4,
@@ -49,7 +49,7 @@ EXPECTED = {
     ),
     "lm_tied": (
         ["norm", *ATTENTION, "up", "down"],
-        {"embed.weight": "no rule for Embedding", "lm_head.weight": "tied to embed.weight"},
+        {"embed.weight": "tied to lm_head.weight", "lm_head.weight": "tied to embed.weight"},
         "mc",
         "auto",
         4,
@@ -61,7 +61,7 @@ EXPECTED = {
     "pooled_cnn": (["0", "2", "6"], {}, "exact", "auto", 10, 1),
     "pooled_llm": (
         ["body.norm", "body.q", "body.k", "body.v", "body.o", "body.up", "body.down", "score"],
-        {"body.embed.weight": "no rule for Embedding"},
+        {"body.embed.weight": "takes token ids, which KFAC doesn't; hk.diagonal covers it"},
         "exact",
         "auto",
         3,

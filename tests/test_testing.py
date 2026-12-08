@@ -34,8 +34,10 @@ def test_dense_ggn_equals_the_reference_block(name):
     assert list(got) == layers
     run = case.forward or (lambda m, x: m(x))
 
+    params = dict(case.model.named_parameters())
+
     for layer in layers:
-        names = [f"{layer}.weight", f"{layer}.bias"]
+        names = [n for n in (f"{layer}.weight", f"{layer}.bias") if n in params]
         want = ggn_block(case.model, run, x, hessian, names)
 
         torch.testing.assert_close(got[layer], want)

@@ -19,7 +19,7 @@ from hessiankit._capture import (
     shown,
 )
 from hessiankit.errors import FunctionalReuseError, UnsupportedLayerError
-from hessiankit.rules import LayerRule, _rule_for, _rule_owner
+from hessiankit.rules import LayerRule, _rule_for, _rule_owner, one_hot
 
 Call = Callable[[Mapping[str, Tensor], Any], Any]
 
@@ -200,15 +200,23 @@ def choose(
     run: Probe,
     layers: Sequence[str] | None,
     rules: Mapping[type[nn.Module], LayerRule],
+    *,
+    without_ids: str | None,
+    copies: Mapping[str, int],
 ) -> tuple[list[str], dict[str, str]]:
-    """The layers to compute for, and every trainable parameter they leave, with the reason."""
+    """The layers to compute for, and every trainable parameter they leave, with the reason.
+
+    `without_ids` names a requested reduction that doesn't take token ids, as the reasons
+    show it, or is `None` when all do. `copies` is `stacked`: the copies of each example a
+    layer sees.
+    """
 
     named = dict(model.named_parameters(remove_duplicate=False))
     names_of = _aliases(named)
     why: dict[str, str | None] = {}
 
     for path, sub in modules.items():
-        why[path] = why_not(path, sub, run, rules, names_of)
+        why[path] = why_not(path, sub, run, rules, names_of, without_ids=without_ids, copies=copies)
 
     chosen = list(layers) if layers is not None else [n for n, w in why.items() if w is None]
     covered = {_full(n, p) for n in chosen for p, _ in modules[n].named_parameters(recurse=False)}
@@ -249,8 +257,17 @@ def why_not(
     run: Probe,
     rules: Mapping[type[nn.Module], LayerRule],
     names_of: Mapping[int, list[str]],
+    *,
+    without_ids: str | None = None,
+    copies: Mapping[str, int] | None = None,
 ) -> str | None:
-    """Why the default leaves module `path` out, or `None` when it takes it."""
+    """Why the default leaves module `path` out, or `None` when it takes it.
+
+    A layer whose input doesn't have one row per example (`k N` for `k` copies, see
+    `stacked`) is left out: its output gradient is summed over the examples it is shared
+    by. So is a layer whose rule gives token ids when `without_ids` names a reduction that
+    doesn't take them.
+    """
 
     reason = static_reason(path, sub, rules, names_of)
 
@@ -275,6 +292,14 @@ def why_not(
     except UnsupportedLayerError as error:
         return f"its rule refuses its input: {error}"
 
+    rows = _rows_reason(path, rule.inputs(sub, run.inputs[id(sub)]), run, copies or {})
+
+    if rows is not None:
+        return rows
+
+    if one_hot(rule) and without_ids is not None:
+        return f"takes token ids, which {without_ids} doesn't; hk.diagonal covers it"
+
     dtype = run.unchecked.get(id(sub))
 
     if dtype is not None:
@@ -292,6 +317,31 @@ def why_not(
         )
 
     return None
+
+
+def _rows_reason(path: str, x: Tensor, run: Probe, copies: Mapping[str, int]) -> str | None:
+    """Why a layer's input `x` (as its rule gives it) isn't one row per example, or `None`."""
+
+    if not isinstance(run.output, Tensor) or run.output.ndim == 0:
+        return None
+
+    n, k = run.output.shape[0], copies.get(path, 1)
+    rows = x.shape[0]
+
+    if rows == k * n:
+        return None
+
+    if rows % n == 0:
+        return (
+            f"its input has {rows} rows for {n} examples; for a layer that sees each example "
+            f"{rows // n} times, stacked as torch.cat of {rows // n} blocks on dim 0, pass "
+            f"stacked={{{path!r}: {rows // n}}}"
+        )
+
+    return (
+        f"its input has {rows} row{'s' if rows != 1 else ''}, not one per example ({n}): "
+        f"shared by the batch, as a position embedding"
+    )
 
 
 def static_reason(
@@ -327,21 +377,29 @@ def static_reason(
 
 
 def candidates(
-    model: nn.Module, rules: Mapping[type[nn.Module], LayerRule]
+    model: nn.Module, rules: Mapping[type[nn.Module], LayerRule], *, ids: bool
 ) -> dict[str, nn.Module]:
     """The modules the default can take, by path, judged without a forward pass.
 
     A superset of the default's layers: the probe can still leave one out (it ran other
-    than once, the output doesn't depend on it, its rule refuses its input).
+    than once, the output doesn't depend on it, its rule refuses its input). With
+    `ids=False` (a reduction that doesn't take token ids), modules whose rule gives token
+    ids are left out.
     """
 
     names_of = _aliases(dict(model.named_parameters(remove_duplicate=False)))
+    found: dict[str, nn.Module] = {}
 
-    return {
-        path: sub
-        for path, sub in model.named_modules(remove_duplicate=False)
-        if static_reason(path, sub, rules, names_of) is None
-    }
+    for path, sub in model.named_modules(remove_duplicate=False):
+        rule = _rule_for(sub, rules)
+
+        if static_reason(path, sub, rules, names_of) is not None or rule is None:
+            continue
+
+        if ids or not one_hot(rule):
+            found[path] = sub
+
+    return found
 
 
 def _has_rule_and_weight(module: nn.Module, rules: Mapping[type[nn.Module], LayerRule]) -> bool:

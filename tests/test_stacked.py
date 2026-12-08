@@ -223,10 +223,13 @@ def test_plan_counts_the_copies_as_positions():
 
 
 def test_plan_without_stacked_names_the_option():
+    # Under layers=None the layer is left out, with the option in the reason.
     stacked, _, x = models()
 
-    with pytest.raises(hk.CaptureError, match=r"stacked=\{'enc': 2\}"):
-        hk.plan(stacked, batches(x)[0], hk.Categorical())
+    p = hk.plan(stacked, batches(x)[0], hk.Categorical())
+
+    assert "enc" not in p.layers
+    assert "pass stacked={'enc': 2}" in p.uncovered["enc.weight"]
 
 
 def test_one_call_stacked_on_an_uncomputed_layer_raises():

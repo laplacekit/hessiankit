@@ -593,6 +593,7 @@ DEFAULT_RULES: Mapping[type[nn.Module], LayerRule] = MappingProxyType(
         nn.BatchNorm1d: BatchNormRule(),
         nn.BatchNorm2d: BatchNormRule(),
         nn.BatchNorm3d: BatchNormRule(),
+        nn.Embedding: EmbeddingRule(),
     }
 )
 """The built-in rules by layer type. Read-only: to add a rule, pass a new mapping.

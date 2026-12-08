@@ -5,6 +5,8 @@ references are the dense GGN from `torch.func` (`tests/reference.py`) and a twin
 one-hot floats to an `nn.Linear(V, E, bias=False)` holding the transposed weight.
 """
 
+import re
+
 import pytest
 import torch
 import torch.nn.functional as F
@@ -373,3 +375,208 @@ def test_int32_ids_equal_int64():
     want = diagonal(model, ids)
 
     torch.testing.assert_close(got.diagonal["embed"].weight, want.diagonal["embed"].weight)
+
+
+# The default layers ----------------------------------------------------------------------------
+
+
+def batches(model_ids: Tensor | None = None) -> list[tuple[Tensor, Tensor]]:
+    return [(token_ids(N, T) if model_ids is None else model_ids, labels(N, T))]
+
+
+def no_ids(method: str) -> str:
+    return f"takes token ids, which {method} doesn't; hk.diagonal covers it"
+
+
+def test_diagonal_covers_the_embedding_and_the_others_list_it():
+    model = token_net()
+    lik = hk.Categorical()
+
+    r = hk.diagonal(model, batches(), lik, fisher="exact")
+
+    assert list(r.diagonal) == ["embed", "head"]
+    assert r.uncovered == {}
+    assert list(hk.plan(model, batches()[0], lik, method="diagonal").layers) == LAYERS
+
+    for call, method in ((hk.kfac, "KFAC"), (hk.ekfac, "EKFAC"), (hk.dense, "Dense")):
+        r = call(model, batches(), lik)
+
+        assert r.uncovered == {"embed.weight": no_ids(method)}, method
+
+    p = hk.plan(model, batches()[0], lik)
+
+    assert list(p.layers) == ["head"]
+    assert dict(p.uncovered) == {"embed.weight": no_ids("KFAC")}
+
+
+def test_estimate_and_check_reduction_with_kfac_list_the_embedding():
+    model = token_net()
+    lik = hk.Categorical()
+
+    r = hk.estimate(model, batches(), lik, {"kron": hk.KFAC("expand")})
+
+    assert list(r.kron) == ["head"]
+    assert r.uncovered == {"embed.weight": no_ids("KFAC")}
+
+    r = hk.estimate(model, batches(), lik, {"kron": hk.KFAC("expand"), "diagonal": hk.Diagonal()})
+
+    assert r.uncovered == {"embed.weight": no_ids("KFAC")}
+
+    r = hk.estimate(model, batches(), lik, {"diagonal": hk.Diagonal()})
+
+    assert list(r.diagonal) == LAYERS
+
+    check_reduction(hk.KFAC("expand"), model, batches()[0], lik)
+
+
+def test_naming_the_embedding_for_kfac_raises_before_data():
+    model = token_net()
+
+    with pytest.raises(hk.ConfigurationError, match=r"embed: .*KFAC.*hk\.diagonal"):
+        hk.kfac(model, batches(), hk.Categorical(), layers=["embed"])
+
+    with pytest.raises(hk.ConfigurationError, match=r"embed: .*Dense.*hk\.diagonal"):
+        hk.plan(model, batches()[0], hk.Categorical(), method="dense", layers=["embed", "head"])
+
+
+def test_dense_size_check_leaves_a_large_embedding_out():
+    torch.manual_seed(0)
+    model = TokenNet(vocab=50_000).to(DT).eval()
+
+    r = hk.dense(model, batches(token_ids(N, T, vocab=50_000)), hk.Categorical())
+
+    assert list(r.dense) == ["head"]
+    assert r.uncovered == {"embed.weight": no_ids("Dense")}
+
+
+class GPTLike(nn.Module):
+    """Token and position embeddings; positions as Hugging Face passes them (`[1, T]`) or as
+    nanoGPT does (`torch.arange(T)`, no batch axis)."""
+
+    def __init__(self, batch_axis: bool = True, length: int = T):
+        super().__init__()
+        self.wte = nn.Embedding(V, E)
+        self.wpe = nn.Embedding(length, E)
+        self.head = nn.Linear(E, C)
+        self.batch_axis = batch_axis
+
+    def forward(self, ids: Tensor) -> Tensor:
+        pos = torch.arange(ids.shape[1])
+        pos = pos[None] if self.batch_axis else pos
+
+        return self.head(torch.tanh(self.wte(ids) + self.wpe(pos)))
+
+
+def gpt(batch_axis: bool = True, length: int = T) -> GPTLike:
+    torch.manual_seed(0)
+
+    return GPTLike(batch_axis, length).to(DT).eval()
+
+
+@pytest.mark.parametrize(
+    "batch_axis,length,reason",
+    [
+        (True, T, r"its input has 1 row, not one per example \(5\): shared by the batch"),
+        (False, N, r"its rule refuses its input: wpe: its ids are 0, 1, \.\.\., 4 .*arange"),
+        (False, 2 * N, r"its rule refuses its input: wpe: .*arange"),
+        (False, 3, r"its rule refuses its input: wpe: .*arange"),
+    ],
+    ids=["hugging-face", "nanogpt-t-n", "nanogpt-t-2n", "nanogpt-t-3"],
+)
+def test_position_embedding_shared_by_the_batch_is_uncovered(batch_axis, length, reason):
+    model = gpt(batch_axis, length)
+    ids = token_ids(N, length)
+
+    r = hk.diagonal(model, [(ids, labels(N, length))], hk.Categorical(), fisher="exact")
+
+    assert list(r.diagonal) == ["wte", "head"]
+    assert set(r.uncovered) == {"wpe.weight"}
+    assert re.search(reason, r.uncovered["wpe.weight"]), r.uncovered["wpe.weight"]
+
+
+class SharedInput(nn.Module):
+    """A linear layer on a constant `[1, D]` input, broadcast over the batch."""
+
+    def __init__(self):
+        super().__init__()
+        self.inp = nn.Linear(E, E)
+        self.bias = nn.Linear(E, E)
+        self.head = nn.Linear(E, C)
+        self.register_buffer("const", torch.ones(1, E))
+
+    def forward(self, x: Tensor) -> Tensor:
+        return self.head(torch.tanh(self.inp(x) + self.bias(self.const)))
+
+
+def test_linear_on_a_batch_shared_input_is_uncovered():
+    torch.manual_seed(0)
+    model = SharedInput().to(DT).eval()
+    x = torch.randn(N, E, dtype=DT)
+
+    r = hk.diagonal(model, [(x, labels(N))], hk.Categorical(), fisher="exact")
+
+    assert list(r.diagonal) == ["inp", "head"]
+    assert r.uncovered["bias.weight"] == (
+        "its input has 1 row, not one per example (5): shared by the batch, as a position embedding"
+    )
+
+
+class Siamese(nn.Module):
+    """One encoder on both halves of `[N, 2, D]`, stacked as `torch.cat` on dim 0."""
+
+    def __init__(self):
+        super().__init__()
+        self.enc = nn.Linear(E, E)
+        self.head = nn.Linear(E, C)
+
+    def forward(self, x: Tensor) -> Tensor:
+        n = x.shape[0]
+        h = torch.tanh(self.enc(torch.cat([x[:, 0], x[:, 1]])))
+
+        return self.head(h[:n] - h[n:])
+
+
+def test_k_n_rows_without_stacked_list_the_stacked_hint():
+    torch.manual_seed(0)
+    model = Siamese().to(DT).eval()
+    data = [(torch.randn(N, 2, E, dtype=DT), labels(N))]
+
+    r = hk.diagonal(model, data, hk.Categorical(), fisher="exact")
+
+    assert list(r.diagonal) == ["head"]
+    assert "pass stacked={'enc': 2}" in r.uncovered["enc.weight"]
+
+    r = hk.diagonal(model, data, hk.Categorical(), fisher="exact", stacked={"enc": 2})
+
+    assert list(r.diagonal) == ["enc", "head"]
+
+
+def test_named_layer_with_shared_input_raises_capture_error():
+    with pytest.raises(hk.CaptureError, match="wpe"):
+        hk.diagonal(gpt(), batches(), hk.Categorical(), layers=["wpe"])
+
+
+def test_gpt2_first_batch_of_one_then_more_raises_naming_wpe():
+    # With one example in the first batch, [1, T] is one row per example, so wpe is taken;
+    # the next batch shows it isn't.
+    ids, y = token_ids(N, T), labels(N, T)
+
+    with pytest.raises(hk.CaptureError, match="wpe"):
+        hk.diagonal(gpt(), [(ids[:1], y[:1]), (ids, y)], hk.Categorical())
+
+
+class Scaled(nn.Embedding):
+    """An embedding scaled after the lookup, as Gemma 3's: not `nn.Embedding`'s output."""
+
+    def forward(self, ids: Tensor) -> Tensor:
+        return super().forward(ids) * 2.0
+
+
+def test_embedding_subclass_with_another_forward_is_uncovered():
+    model = token_net()
+    model.embed = Scaled(V, E).to(DT)
+
+    r = hk.diagonal(model, batches(), hk.Categorical(), fisher="exact")
+
+    assert list(r.diagonal) == ["head"]
+    assert "subclasses nn.Embedding, but its output isn't" in r.uncovered["embed.weight"]

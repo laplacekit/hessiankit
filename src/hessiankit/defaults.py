@@ -54,11 +54,11 @@ from hessiankit._form import (
     ratio,
 )
 from hessiankit._layers import Call, candidates, check_names, choose, probe
-from hessiankit.compute import Masks, _check_reductions, _run, layer_view
+from hessiankit.compute import Masks, _check_one_hot, _check_reductions, _run, layer_view
 from hessiankit.errors import CaptureError, ConfigurationError, FactorError
 from hessiankit.factors import Fisher, Grouping, OutputFactors
 from hessiankit.likelihoods import Likelihood
-from hessiankit.reductions import KFACType, Layer, Reduction
+from hessiankit.reductions import KFAC, Dense, Diagonal, KFACType, Layer, Reduction
 from hessiankit.rules import LayerRule, _rule_for, one_hot, transposed
 
 Method = Literal["kfac", "ekfac", "diagonal", "dense", "estimate"]
@@ -525,10 +525,11 @@ def make_plan(
         )
 
     modules = dict(model.named_modules(remove_duplicate=False))
+    without_ids = _without_ids(method, reductions)
 
     if layers is not None:
         check_names(model, modules, layers, rules)
-        resolve(model, layers, rules)
+        _check_one_hot(resolve(model, layers, rules), _shown_reductions(method, reductions))
 
     run = probe(model, call, inputs, rules)
     f = run.output
@@ -543,7 +544,15 @@ def make_plan(
     axes, _, p = output_layout(f, likelihood)
     k = math.prod(f.shape[a] for a in axes)
 
-    chosen, uncovered = choose(model, modules, run, layers, rules)
+    chosen, uncovered = choose(
+        model,
+        modules,
+        run,
+        layers,
+        rules,
+        without_ids=without_ids,
+        copies=stacked if isinstance(stacked, Mapping) else {},
+    )
     copies_of = check_stacked(stacked, chosen)
 
     pm_t = None
@@ -696,6 +705,36 @@ def make_plan(
     )
 
 
+def _without_ids(method: Method, reductions: Mapping[str, Reduction] | None) -> str | None:
+    """A requested reduction that doesn't take token ids, as the reasons name it, or `None`."""
+
+    if reductions is not None:
+        lacking = [type(r).__name__ for r in reductions.values() if not r.requires.one_hot]
+
+        return lacking[0] if lacking else None
+
+    return {"kfac": "KFAC", "ekfac": "EKFAC", "dense": "Dense"}.get(method)
+
+
+def _shown_reductions(
+    method: Method, reductions: Mapping[str, Reduction] | None
+) -> Mapping[str, Reduction]:
+    """The reductions `method` runs, for `_check_one_hot`'s message before any pass."""
+
+    if reductions is not None:
+        return reductions
+
+    shown: dict[Method, tuple[str, Reduction]] = {
+        "kfac": ("kron", KFAC("expand")),
+        "ekfac": ("kron", KFAC("expand")),
+        "dense": ("dense", Dense()),
+        "diagonal": ("diagonal", Diagonal()),
+    }
+    name, reduction = shown[method]
+
+    return {name: reduction}
+
+
 def check_dense_size(
     model: nn.Module,
     layers: Sequence[str] | None,
@@ -714,7 +753,7 @@ def check_dense_size(
     """
 
     modules = dict(model.named_modules(remove_duplicate=False))
-    chosen = candidates(model, rules) if layers is None else {}
+    chosen = candidates(model, rules, ids=False) if layers is None else {}
 
     if layers is not None:
         chosen = {name: modules[name] for name in layers if name in modules}

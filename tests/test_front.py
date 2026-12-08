@@ -255,10 +255,11 @@ def test_overrides_reach_compute():
     assert list(r.kron) == ["2"]
     assert r.uncovered == {"0.weight": "not in layers", "0.bias": "not in layers"}
 
-    # An explicit layer the default would skip is passed to compute, which refuses it.
+    # An explicit layer the default would skip is refused before any data: KFAC takes no
+    # token ids.
     lm = use_cases.lm()
 
-    with pytest.raises(hk.UnsupportedLayerError, match="embed: no rule for Embedding"):
+    with pytest.raises(hk.ConfigurationError, match=r"embed: .*KFAC.*hk\.diagonal"):
         hk.kfac(lm.model, lm.batches, lm.likelihood, layers=["embed"], **lm.kwargs())
 
 

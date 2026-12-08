@@ -375,7 +375,6 @@ def test_results_refuse_to_merge_different_reductions():
 def test_estimate_with_the_diagonal_equals_hk_diagonal(name):
     case = use_cases.ALL[name]()
     kw = case.kwargs()
-    want = hk.diagonal(case.model, case.batches, case.likelihood, **kw)
     got = hk.estimate(
         case.model,
         case.batches,
@@ -383,9 +382,13 @@ def test_estimate_with_the_diagonal_equals_hk_diagonal(name):
         {"diagonal": hk.Diagonal(), "block": DenseBlock()},
         **kw,
     )
+    # DenseBlock takes no token ids, so the estimate leaves an embedding out; hk.diagonal
+    # alone would take it.
+    want = hk.diagonal(case.model, case.batches, case.likelihood, layers=list(got.diagonal), **kw)
+    no_ids = {p: r for p, r in got.uncovered.items() if r.startswith("takes token ids")}
 
     same(hk.Result(got.diagonal), hk.Result(want.diagonal))
-    assert got.uncovered == want.uncovered
+    assert got.uncovered == {**want.uncovered, **no_ids}
 
     # The dense block's diagonal is the diagonal, masks and all.
     for layer, block in got.extra["block"].items():
@@ -399,7 +402,7 @@ def test_estimate_equals_compute_with_the_front_doors_choices(name):
     case = use_cases.ALL[name]()
     kw = case.kwargs()
     lik = case.likelihood
-    plan = hk.plan(case.model, case.batches[0], lik, method="diagonal", **kw)
+    plan = hk.plan(case.model, case.batches[0], lik, reductions={"block": DenseBlock()}, **kw)
     got = hk.estimate(case.model, case.batches, lik, {"block": DenseBlock()}, fisher="exact", **kw)
     want = hk.Result()
 
