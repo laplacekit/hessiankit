@@ -22,7 +22,7 @@ are grouped:
 """
 
 import math
-from dataclasses import dataclass
+from collections.abc import Callable
 from typing import Literal, get_args
 
 import torch
@@ -47,36 +47,151 @@ the diagonal and KFAC's reduce form.
 """
 
 
-@dataclass(frozen=True)
 class OutputFactors:
     """Vectors at the model output whose signed outer products sum to the output Hessian.
 
-    Attributes:
+    Exact factors grouped `"full"` are kept as one square root per position, and each
+    factor is built when `vector(e)` asks for it: held at once, `P K` factors of `P`
+    positions and `K` columns take `P K` outputs. `vectors` builds them all.
+
+    Args:
         vectors: `[E, N, *output_shape]`, `E` factors for each of the `N` examples.
         signs: `[E, N]` of +1 or -1, or `None` when every sign is +1. Signs below zero come
             from an indefinite Hessian (see `from_dense`).
+
+    Attributes:
+        signs: `[E, N]` of +1 or -1, or `None` when every sign is +1.
+
+    Raises:
+        FactorError: `vectors` has fewer than 2 dimensions, or `signs` isn't `[E, N]`.
     """
 
-    vectors: Tensor
-    signs: Tensor | None = None
+    __slots__ = ("_columns", "_positions", "_vectors", "_where", "signs")
 
-    def __post_init__(self) -> None:
-        if self.vectors.ndim < 2:
+    _vectors: Tensor | None
+    _columns: Tensor | None
+    _where: Tensor | None
+    _positions: int
+    signs: Tensor | None
+
+    def __init__(self, vectors: Tensor, signs: Tensor | None = None) -> None:
+        if vectors.ndim < 2:
             raise FactorError(
-                f"vectors must be [E, N, *output_shape]; got shape {tuple(self.vectors.shape)}"
+                f"vectors must be [E, N, *output_shape]; got shape {tuple(vectors.shape)}"
             )
 
-        if self.signs is not None and self.signs.shape != self.vectors.shape[:2]:
+        self._set(vectors, None, None, 1, signs)
+
+    @classmethod
+    def _per_position(
+        cls, columns: Tensor, where: Tensor, positions: int, signs: Tensor | None
+    ) -> "OutputFactors":
+        """Factors `e = p K + k`: column `k` where `where == p`, zero elsewhere.
+
+        Args:
+            columns: `[K, N, *output_shape]`, each position's columns in place.
+            where: `[1, 1, *output_shape]`, the position of each output entry, `0` to `P - 1`.
+            positions: `P`.
+            signs: `[P K, N]`, or `None`.
+        """
+
+        out = cls.__new__(cls)
+        out._set(None, columns, where, positions, signs)
+
+        return out
+
+    def _set(
+        self,
+        vectors: Tensor | None,
+        columns: Tensor | None,
+        where: Tensor | None,
+        positions: int,
+        signs: Tensor | None,
+    ) -> None:
+        for name, value in (
+            ("_vectors", vectors),
+            ("_columns", columns),
+            ("_where", where),
+            ("_positions", positions),
+            ("signs", signs),
+        ):
+            object.__setattr__(self, name, value)
+
+        if signs is not None and tuple(signs.shape) != self.shape[:2]:
             raise FactorError(
-                f"signs must be [E, N] = {tuple(self.vectors.shape[:2])}; "
-                f"got shape {tuple(self.signs.shape)}"
+                f"signs must be [E, N] = {self.shape[:2]}; got shape {tuple(signs.shape)}"
             )
+
+    def __setattr__(self, name: str, value: object) -> None:
+        raise AttributeError(f"OutputFactors is immutable; can't set {name}")
+
+    def __repr__(self) -> str:
+        signs = None if self.signs is None else tuple(self.signs.shape)
+
+        return f"OutputFactors(shape={self.shape}, signs={signs})"
 
     @property
     def num(self) -> int:
         """The number of factors per example, `E`."""
 
-        return self.vectors.shape[0]
+        return self.shape[0]
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        """`(E, N, *output_shape)`, the shape of `vectors`, without building them."""
+
+        if self._vectors is not None:
+            return tuple(self._vectors.shape)
+
+        assert self._columns is not None
+        k = self._columns.shape[0]
+
+        return (self._positions * k, *self._columns.shape[1:])
+
+    @property
+    def vectors(self) -> Tensor:
+        """`[E, N, *output_shape]`, all factors at once.
+
+        Exact factors grouped `"full"` are built here, `E` times the output; `vector(e)`
+        builds one.
+        """
+
+        if self._vectors is not None:
+            return self._vectors
+
+        columns, where = self._parts()
+        out = where[0, 0]
+        p = torch.arange(self._positions, device=out.device).reshape(-1, *(1,) * out.ndim)
+        mask = (out == p)[:, None, None]  # [P, 1, 1, *output_shape]
+
+        return (mask * columns).reshape(self.num, *columns.shape[1:])
+
+    def vector(self, e: int) -> Tensor:
+        """Factor `e` of every example, `[N, *output_shape]`."""
+
+        if self._vectors is not None:
+            return self._vectors[e]
+
+        columns, where = self._parts()
+        p, k = divmod(e, columns.shape[0])
+
+        return columns[k] * (where[0, 0] == p)
+
+    def combine(self, weights: Tensor) -> Tensor:
+        """`sum_e weights[e, n] v_e` for every example `n`, `[N, *output_shape]`.
+
+        Args:
+            weights: `[E, N]`.
+        """
+
+        if self._vectors is not None:
+            return torch.einsum("en,en...->n...", weights, self._vectors)
+
+        columns, where = self._parts()
+        k, n = columns.shape[0], columns.shape[1]
+        w = weights.reshape(self._positions, k, n)[where[0, 0]]  # [*out, K, N]
+
+        return (columns * w.movedim((-2, -1), (0, 1))).sum(0)
 
     def dense(self) -> Tensor:
         """The matrix the factors stand for, per example: `sum_e s_e v_e v_e^T`.
@@ -92,7 +207,7 @@ class OutputFactors:
             torch.Size([2, 3, 3])
         """
 
-        e, n = self.vectors.shape[:2]
+        e, n = self.shape[:2]
         v = self.vectors.reshape(e, n, -1)
 
         if self.signs is None:
@@ -125,15 +240,52 @@ class OutputFactors:
                 "outer product by its square; per-example weights belong to the reductions"
             )
 
-        target = self.vectors.shape[1:]
+        target = self.shape[1:]
 
-        if not _broadcasts(mask.shape, target):
+        if not _broadcasts(tuple(mask.shape), target):
             raise FactorError(
                 f"mask of shape {tuple(mask.shape)} does not broadcast to "
-                f"[N, *output_shape] = {tuple(target)}; add singleton axes where it is constant"
+                f"[N, *output_shape] = {target}; add singleton axes where it is constant"
             )
 
-        return OutputFactors(self.vectors * mask.to(self.vectors.dtype), self.signs)
+        if self._vectors is not None:
+            return OutputFactors(self._vectors * mask.to(self._vectors.dtype), self.signs)
+
+        columns, where = self._parts()
+        masked = columns * mask.to(columns.dtype)
+
+        return OutputFactors._per_position(masked, where, self._positions, self.signs)
+
+    def _map(self, fn: Callable[[Tensor], Tensor]) -> "OutputFactors":
+        """Apply a change of the output's axes, `fn` on `[E, N, *output_shape]`, to every factor.
+
+        `fn` moves, splits or merges axes after the first two, which it keeps (it reads
+        their sizes from its argument), and keeps the values.
+        """
+
+        if self._vectors is not None:
+            return OutputFactors(fn(self._vectors), self.signs)
+
+        columns, where = self._parts()
+
+        return OutputFactors._per_position(fn(columns), fn(where), self._positions, self.signs)
+
+    def _cast(self, dtype: torch.dtype) -> "OutputFactors":
+        """The factors and signs in `dtype`."""
+
+        signs = None if self.signs is None else self.signs.to(dtype)
+
+        if self._vectors is not None:
+            return OutputFactors(self._vectors.to(dtype), signs)
+
+        columns, where = self._parts()
+
+        return OutputFactors._per_position(columns.to(dtype), where, self._positions, signs)
+
+    def _parts(self) -> tuple[Tensor, Tensor]:
+        assert self._columns is not None and self._where is not None
+
+        return self._columns, self._where
 
 
 def _check_grouping(grouping: str) -> None:
@@ -247,30 +399,29 @@ def _check_labels(targets: Tensor, shape: torch.Size) -> None:
         )
 
 
-def _from_sqrt(s: Tensor, grouping: Grouping) -> Tensor:
+def _from_sqrt(s: Tensor, grouping: Grouping, signs: Tensor | None = None) -> OutputFactors:
     """Turn per-position square roots into factors.
 
     Args:
         s: `[N, *pos, C, K]`, with `s s^T` the Hessian at each position.
         grouping: See `Grouping`.
+        signs: The signs of the factors, `[E, N]`, or `None`.
 
     Returns:
-        `[E, N, *pos, C]`, with `E = K` for `"columns"` and `E = P K` (`P` positions,
-        position-major) for `"full"`.
+        Factors `[E, N, *pos, C]`, with `E = K` for `"columns"` and `E = P K` (`P` positions,
+        position-major) for `"full"`. `"full"` keeps `s` and builds each factor when asked.
     """
 
+    columns = s.movedim(-1, 0).contiguous()  # [K, N, *pos, C]
+
     if grouping == "columns":
-        return s.movedim(-1, 0).contiguous()
+        return OutputFactors(columns, signs)
 
-    n, c, k = s.shape[0], s.shape[-2], s.shape[-1]
-    pos = s.shape[1:-2]
+    pos, c = s.shape[1:-2], s.shape[-2]
     p = math.prod(pos)
+    where = torch.arange(p, device=s.device).reshape(1, 1, *pos, 1).expand(1, 1, *pos, c)
 
-    flat = s.reshape(n, p, c, k)
-    eye = torch.eye(p, dtype=s.dtype, device=s.device)
-    v = torch.einsum("tu,nuck->tknuc", eye, flat)
-
-    return v.reshape(p * k, n, *pos, c)
+    return OutputFactors._per_position(columns, where, p, signs)
 
 
 def categorical(
@@ -327,7 +478,7 @@ def categorical(
     if kind == "exact":
         sp = p.sqrt()
         s = torch.diag_embed(sp) - p.unsqueeze(-1) * sp.unsqueeze(-2)
-        v = _from_sqrt(s, grouping)
+        fac = _from_sqrt(s, grouping)
 
     elif kind == "mc":
         flat = p.reshape(-1, c)
@@ -338,13 +489,13 @@ def categorical(
             onehot = torch.nn.functional.one_hot(y, c).to(p.dtype).reshape(p.shape)
             draws.append((onehot - p) / math.sqrt(mc_samples))
 
-        v = torch.stack(draws)
+        fac = OutputFactors(torch.stack(draws))
 
     else:
         y = _need_targets(targets, shape, "class indices")
-        v = (torch.nn.functional.one_hot(y.long(), c).to(p.dtype) - p).unsqueeze(0)
+        fac = OutputFactors((torch.nn.functional.one_hot(y.long(), c).to(p.dtype) - p)[None])
 
-    return OutputFactors(v.movedim(-1, cd + 1).to(out))
+    return fac._map(lambda t: t.movedim(-1, cd + 1))._cast(out)
 
 
 def bernoulli(
@@ -390,20 +541,20 @@ def bernoulli(
         _check_labels(targets, f.shape)
 
     if kind == "exact":
-        v = _from_sqrt(torch.diag_embed((p * (1 - p)).sqrt()), grouping)
+        fac = _from_sqrt(torch.diag_embed((p * (1 - p)).sqrt()), grouping)
 
     elif kind == "mc":
         draws = [
             (torch.bernoulli(p.detach(), generator=generator) - p) / math.sqrt(mc_samples)
             for _ in range(mc_samples)
         ]
-        v = torch.stack(draws)
+        fac = OutputFactors(torch.stack(draws))
 
     else:
         y = _need_targets(targets, f.shape, "labels")
-        v = (y.to(p.dtype) - p).unsqueeze(0)
+        fac = OutputFactors((y.to(p.dtype) - p).unsqueeze(0))
 
-    return OutputFactors(v.to(out))
+    return fac._cast(out)
 
 
 def gaussian(
@@ -457,7 +608,7 @@ def gaussian(
         raise FactorError("sigma must be positive")
 
     if kind == "exact":
-        v = _from_sqrt(torch.diag_embed((1 / sd).expand(f.shape)), grouping)
+        fac = _from_sqrt(torch.diag_embed((1 / sd).expand(f.shape)), grouping)
 
     elif kind == "mc":
         draws = [
@@ -465,13 +616,13 @@ def gaussian(
             / (sd * math.sqrt(mc_samples))
             for _ in range(mc_samples)
         ]
-        v = torch.stack(draws)
+        fac = OutputFactors(torch.stack(draws))
 
     else:
         y = _need_targets(targets, f.shape, "targets")
-        v = ((y.to(f.dtype) - f) / sd**2).unsqueeze(0)
+        fac = OutputFactors(((y.to(f.dtype) - f) / sd**2).unsqueeze(0))
 
-    return OutputFactors(v.to(out))
+    return fac._cast(out)
 
 
 def from_dense(hessian: Tensor, output_shape: tuple[int, ...]) -> OutputFactors:

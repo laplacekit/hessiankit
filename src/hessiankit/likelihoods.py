@@ -266,7 +266,7 @@ class Bernoulli:
             mc_samples=mc_samples,
             grouping=grouping,
         )
-        fac = OutputFactors(fac.vectors.squeeze(-1), fac.signs)
+        fac = fac._map(lambda t: t.squeeze(-1))
 
         return fac if mask is None else fac.masked(mask)
 
@@ -354,7 +354,7 @@ class Gaussian:
             grouping=grouping,
         )
 
-        return OutputFactors(fac.vectors.movedim(-1, ed + 1), fac.signs)
+        return fac._map(lambda t: t.movedim(-1, ed + 1))
 
     def fishers(self) -> frozenset[Fisher]:
         """All three kinds."""
@@ -402,19 +402,17 @@ def _hessian_factors(h: Tensor, f: Tensor, start: int, grouping: Grouping) -> Ou
     signs = signs.reshape(k, n, *pos).movedim(0, -1)  # [N, *pos, column]
 
     if grouping == "full":
-        v = _from_sqrt(s, "full")  # [P K, N, *pos, K], position-major
-        e = signs.reshape(n, p * k).T.contiguous()
+        # [P K, N, *pos, K], position-major.
+        fac = _from_sqrt(s, "full", signs.reshape(n, p * k).T.contiguous())
     elif bool((signs < 0).any()):
         plus = s * (signs > 0).unsqueeze(-2)
         minus = s * (signs < 0).unsqueeze(-2)
-        v = _from_sqrt(torch.cat([plus, minus], -1), "columns")
         ones = torch.ones(k, n, dtype=s.dtype, device=s.device)
-        e = torch.cat([ones, -ones])
+        fac = _from_sqrt(torch.cat([plus, minus], -1), "columns", torch.cat([ones, -ones]))
     else:
-        v = _from_sqrt(s, "columns")
-        e = None
+        fac = _from_sqrt(s, "columns")
 
-    return OutputFactors(v.reshape(v.shape[0], n, *pos, *event), e)
+    return fac._map(lambda t: t.reshape(*t.shape[:2], *pos, *event))
 
 
 @dataclass(frozen=True)
@@ -507,10 +505,7 @@ class FromHessian:
                 f"got shape {tuple(h.shape)}"
             )
 
-        fac = _hessian_factors(h, f, axes[0], grouping)
-        signs = None if fac.signs is None else fac.signs.to(f.dtype)
-
-        return OutputFactors(fac.vectors.to(f.dtype), signs)
+        return _hessian_factors(h, f, axes[0], grouping)._cast(f.dtype)
 
     def fishers(self) -> frozenset[Fisher]:
         """Only `"exact"`."""
@@ -690,10 +685,7 @@ class FromLoss:
             return OutputFactors(-out.reshape(f.shape).unsqueeze(0).to(f.dtype))
 
         k = math.prod(event)
-        fac = _hessian_factors(out.reshape(*lead, k, k), f, start, grouping)
-        signs = None if fac.signs is None else fac.signs.to(f.dtype)
-
-        return OutputFactors(fac.vectors.to(f.dtype), signs)
+        return _hessian_factors(out.reshape(*lead, k, k), f, start, grouping)._cast(f.dtype)
 
     def fishers(self) -> frozenset[Fisher]:
         """`"exact"` and `"empirical"`."""

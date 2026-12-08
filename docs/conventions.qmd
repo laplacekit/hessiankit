@@ -247,6 +247,7 @@ For a layer that rule 4 would refuse, such as a downsampled convolution in a seg
 ## Grouping of exact factors
 
 With several output positions, `grouping="full"` gives one factor per position and column of the square root of the output Hessian, and `grouping="columns"` gives one per column, summed over the positions.
+`"full"` keeps the square root of each position and builds a factor when its backward pass runs, so memory takes one output at a time, not $P \times C$ of them; the time is still one backward pass per factor.
 The diagonal needs `"full"`.
 KFAC with `"columns"` matches Curvlinops; with `"full"`, reduce's $G$ differs when positions share an example.
 Expand gives the same $G$ either way when the positions don't interact.

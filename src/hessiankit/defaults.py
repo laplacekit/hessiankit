@@ -902,7 +902,7 @@ def _coherence(
         # On the batch's device, as the generator kfac makes.
         gen = torch.Generator(device=f.device).manual_seed(0)
         fac = likelihood.factors(f, targets, fisher=fisher, generator=gen, grouping="full")
-        shape = fac.vectors.shape[:2]
+        shape = fac.shape[:2]
         # The sum over the factors in at least float32, rounded once at the end.
         work = torch.promote_types(f.dtype, torch.float32)
         xi = torch.randint(0, 2, shape, generator=gen, device=f.device).to(work) * 2 - 1
@@ -911,7 +911,7 @@ def _coherence(
             negative = bool((fac.signs < 0).any())
             xi = xi * fac.signs.clamp_min(0).to(work).sqrt()
 
-        v = torch.einsum("en,en...->n...", xi, fac.vectors.to(work))
+        v = fac._cast(work).combine(xi)
 
         return OutputFactors(v.unsqueeze(0).to(f.dtype))
 

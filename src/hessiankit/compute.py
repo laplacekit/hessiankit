@@ -464,7 +464,7 @@ def _run(
         ones = torch.ones(n, dtype=dt, device=f.device)
 
         for e in range(fac.num):
-            vector = fac.vectors[e].to(f.dtype)
+            vector = fac.vector(e).to(f.dtype)
             checking = {
                 n: copies[n]
                 for layer in found
@@ -686,10 +686,10 @@ def _warn_unchecked(layer: Resolved, dtype: torch.dtype) -> None:
 
 
 def _check_factors(fac: OutputFactors, f: Tensor) -> None:
-    if fac.vectors.shape[1:] != f.shape:
+    if fac.shape[1:] != tuple(f.shape):
         raise FactorError(
             f"factors must have shape [E, *output.shape] = [E, {', '.join(map(str, f.shape))}]; "
-            f"got {tuple(fac.vectors.shape)}"
+            f"got {fac.shape}"
         )
 
     if fac.num == 0:

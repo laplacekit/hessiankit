@@ -89,7 +89,9 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
 - **Exact or Monte Carlo:** exact factors take one backward pass per output
   position and class (or entry of an event), and the default switches to
   Monte Carlo above `hk.EXACT_MAX_PASSES` (64) passes on the first batch.
-  Both target the same matrix.
+  Both target the same matrix. Exact factors grouped `"full"` keep each
+  position's square root and are built one at a time
+  (`OutputFactors.vector(e)`); `.vectors` builds all `P K` at once.
   `hk.compute` with factors grouped `"columns"` gives Curvlinops' exact KFAC,
   which differs when positions interact (attention).
 - **Norms:** the weight and bias of `nn.LayerNorm`, `nn.RMSNorm`,
