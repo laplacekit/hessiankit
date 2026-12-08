@@ -4,7 +4,7 @@
 # jupyter: python3
 # ---
 #
-# **hessiankit** needs a *rule* for each layer type, which says how to read the layer's input and output gradient. It has rules for `nn.Linear`, `nn.Conv1d`, `nn.Conv2d` and the affine parameters of the torch norms (`nn.LayerNorm`, `nn.RMSNorm`, `nn.GroupNorm`, `nn.BatchNorm1d`, `2d` and `3d`).
+# **hessiankit** needs a *rule* for each layer type, which says how to read the layer's input and output gradient. It has rules for `nn.Linear`, `nn.Conv1d`, `nn.Conv2d`, the affine parameters of the torch norms (`nn.LayerNorm`, `nn.RMSNorm`, `nn.GroupNorm`, `nn.BatchNorm1d`, `2d` and `3d`), and `nn.Embedding`, for the diagonal.
 # Any other layer whose own parameters are a weight and an optional bias can get a rule too, and we write one here for `nn.Conv3d`.
 #
 # A rule has three methods.
@@ -178,3 +178,32 @@ except hk.FunctionalReuseError as error:
 #
 # With `transposed=True`, KFAC's factors, EKFAC, the dense blocks and the low-rank vectors are in the order of `[D_out, D_in]`, the transpose of the stored weight; the diagonal comes in the weight's own shape.
 # The gradient check refuses a layer whose autograd gradient isn't the one the rule rebuilds.
+#
+# ## Token ids {#token-ids}
+#
+# An `nn.Embedding` is a linear layer on one-hot inputs of size $V$, the vocabulary.
+# Those inputs would be $V$ wide at every position, so `hk.EmbeddingRule` sets `one_hot = True` and its `inputs` gives the token ids `[N, T]` instead, `-1` for a position that adds to no row.
+# The gradient of row $v$ for example $n$ is then $\sum_{t:\, i_{n,t} = v} d_{n,t}$, and the diagonal squares it per example, so memory doesn't grow with $V$.
+#
+# Only a reduction whose `requires` has `one_hot=True` takes such a layer, and among the built-ins that is `hk.Diagonal`: KFAC's $A$ of an embedding is $V \times V$.
+# `hk.kfac` lists the embedding in `uncovered`, and `hk.diagonal` covers it.
+# To have both in one pass (the diagonal for the embedding, KFAC for the rest), we give a KFAC that takes the layer and leaves it alone:
+#
+# ```python
+# class KFACSkippingIds(hk.KFAC):
+#     requires = hk.Requirements(signs_allowed=False, one_hot=True)
+#
+#     def init(self, layer):
+#         return None if layer.one_hot else super().init(layer)
+#
+#     def update(self, state, capture):
+#         return state if capture.layer.one_hot else super().update(state, capture)
+#
+#     def merge(self, a, b):
+#         return a if a is None else super().merge(a, b)
+#
+#
+# reductions = {"rest": KFACSkippingIds("expand"), "diagonal": hk.Diagonal()}
+# result = hk.estimate(model, batches, likelihood, reductions)
+# result.extra["rest"]["head"], result.diagonal["embed"]
+# ```

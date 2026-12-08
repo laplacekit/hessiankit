@@ -56,7 +56,7 @@ print(result.fisher, result.mc_samples, result.form)
 # %% [markdown]
 # `uncovered` names each parameter we left out, with the reason.
 # The result also records the Fisher, the number of Monte Carlo samples and the KFAC form it used.
-# Without `layers=`, `hk.kfac` also leaves out some trainable parameters and lists them the same way: those of an `nn.Embedding`, which has no built-in layer rule, or the trainable bias of a frozen layer.
+# Without `layers=`, `hk.kfac` also leaves out some trainable parameters and lists them the same way: those of an `nn.Embedding`, which only `hk.diagonal` takes, or the trainable bias of a frozen layer.
 #
 # ## The diagonal
 #

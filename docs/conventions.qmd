@@ -60,6 +60,24 @@ squared entry by entry, the bias part being the last column.
 This is the diagonal of $\sum_n w_n J_n^\top H_n J_n$ when the factors are exact and `grouping="full"`, with $H_n$ the Hessian of the loss over the kept output positions.
 The diagonal of the per-example average generalized Gauss-Newton matrix (GGN) is $\operatorname{diag} / W$.
 
+### Embeddings {#embeddings}
+
+An `nn.Embedding` is a linear layer on one-hot inputs of size $V$, with its weight stored $[V, E]$.
+Its rule, `hk.EmbeddingRule`, hands the reductions the token ids $i_{n,t}$ instead of the one-hot inputs, and the diagonal of row $v$ is
+
+$$
+\operatorname{diag}_v = \sum_n w_n \sum_e s_{n,e} \Big( \sum_{t:\, i_{n,t} = v} m_{n,t}\, d_{n,t,e} \Big)^2 ,
+$$
+
+summed over the (example, token) pairs of the batch, so memory doesn't grow with $V$.
+It comes in the weight's shape $[V, E]$.
+A position at `padding_idx` adds to no row, as autograd gives that row no gradient; `max_norm` (which rewrites the weight in the forward) and `scale_grad_by_freq` (which scales its gradient) are refused by the rule.
+
+Only the diagonal takes token ids: an embedding's KFAC $A$ is $V \times V$, and its dense block has $(V E)^2$ entries.
+`hk.kfac`, `hk.ekfac`, `hk.dense`, and `hk.estimate` with a reduction that doesn't take them, leave embeddings out and list them in `uncovered`; named in `layers=`, they raise `ConfigurationError`.
+A reduction takes them with `hk.Requirements(one_hot=True)`, and then gets the ids `[N, T]` in `Capture.x`.
+A KFAC subclass that sets it and leaves those layers alone gives the diagonal for the embedding and KFAC for the rest in one pass ([Your own layers](quickstart/layers.py#token-ids)).
+
 ## KFAC
 
 KFAC takes factors with positive signs only.
@@ -350,6 +368,9 @@ A custom `LayerRule` for a module that calls `F.layer_norm` in half precision ge
 The check skips an output factor whose gradients for a layer fall below the normal range of the model's dtype, where float16's rounding is coarse, and moves to the next factor; a float16 layer whose factors all give such gradients goes unchecked.
 A run of the model in float32, on a small batch, gives the full check on every layer.
 
+`nn.Embedding` in bfloat16 and float16 is the other exception, for the same reason: torch's backward sums each token's row over its positions in the model's dtype, and was 31% off in bfloat16 for a token repeated 1,000 times with gradients of one sign (a classifier pooling over the tokens).
+A plain `nn.Embedding` is covered without the check; a subclass is left out of the default layers, and named in `layers=` it is computed with a `HessiankitWarning`.
+
 ## Per-step use
 
 **hessiankit** is built for one approximation at the MAP estimate, but it works inside a training loop too, say for a KFAC optimizer.
@@ -363,9 +384,11 @@ A run of the model in float32, on a small batch, gives the full check on every l
 
 Left out of the one-call functions' default layers (when `layers=` isn't given) and listed in `result.uncovered` with the reason:
 
-- Layers without a rule: everything but `nn.Linear`, `nn.Conv1d`, `nn.Conv2d`, the norms of [Norm layers](#norm-layers) and their subclasses. That leaves out `nn.Embedding`, `nn.MultiheadAttention`, `nn.Conv3d`, `nn.ConvTranspose2d`, GPT-2's `Conv1D` and a model's own norm class, like Llama's `LlamaRMSNorm`. A subclass takes its parent's rule. A `LayerRule` in `rules=` covers any of them ([Your own layers](quickstart/layers.py)); `Conv1D` takes `hk.LinearRule(transposed=True)` and `LlamaRMSNorm` takes `hk.RMSNormRule(eps=...)`.
+- Layers without a rule: everything but `nn.Linear`, `nn.Conv1d`, `nn.Conv2d`, the norms of [Norm layers](#norm-layers) and their subclasses. That leaves out `nn.MultiheadAttention`, `nn.Conv3d`, `nn.ConvTranspose2d`, GPT-2's `Conv1D` and a model's own norm class, like Llama's `LlamaRMSNorm`. A subclass takes its parent's rule. A `LayerRule` in `rules=` covers any of them ([Your own layers](quickstart/layers.py)); `Conv1D` takes `hk.LinearRule(transposed=True)` and `LlamaRMSNorm` takes `hk.RMSNormRule(eps=...)`.
 - Subclasses whose output isn't their parent's, such as a norm with a fused activation (timm's `BatchNormAct2d`): the gradient check finds them on the first batch. Named in `layers=`, they raise `FunctionalReuseError`.
-- A subclass of `nn.LayerNorm` in bfloat16 or float16, which the gradient check can't run on (see [Low precision](#low-precision)). Named in `layers=`, it is computed with a `HessiankitWarning`.
+- `nn.Embedding`, for every Hessian type but the diagonal (see [Embeddings](#embeddings)).
+- Layers whose input doesn't have one row per example: a position embedding called on ids shared by the batch (`[1, T]`, as Hugging Face's GPT-2 and BERT pass them, or nanoGPT's `torch.arange(T)`, which `hk.EmbeddingRule` refuses), whose output gradient is summed over the examples. A layer that sees each example `k` times on dim 0 is left out the same way, with `stacked=` named in the reason. Named in `layers=`, they raise `CaptureError`. `hk.compute` trusts the rows of a named layer: an input shared by the batch with exactly $N$ rows, other than position ids $0, \dots, N - 1$, goes undetected.
+- A subclass of `nn.LayerNorm` or `nn.Embedding` in bfloat16 or float16, which the gradient check can't run on (see [Low precision](#low-precision)). Named in `layers=`, it is computed with a `HessiankitWarning`.
 - A BatchNorm in training mode or without running statistics, which its rule refuses.
 - Frozen layers, and the whole of a layer whose bias alone is frozen.
 - Tied weights, and layers that run more than once in the forward pass.

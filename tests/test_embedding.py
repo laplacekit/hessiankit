@@ -636,3 +636,51 @@ def test_bfloat16_embedding_subclass_is_left_out_and_warns_when_named():
 
     with pytest.warns(hk.HessiankitWarning, match=r"embed: .*nn\.Embedding"):
         hk.diagonal(model, data, hk.Categorical(), fisher="exact", layers=["embed"])
+
+
+# Mixing Hessian types in one pass --------------------------------------------------------------
+
+
+class KFACSkippingIds(hk.KFAC):
+    """KFAC that takes layers on token ids and leaves them alone, next to `hk.Diagonal`."""
+
+    requires = hk.Requirements(signs_allowed=False, one_hot=True)
+
+    def init(self, layer):
+        return None if layer.one_hot else super().init(layer)
+
+    def update(self, state, capture):
+        return state if capture.layer.one_hot else super().update(state, capture)
+
+    def merge(self, a, b):
+        return a if a is None else super().merge(a, b)
+
+
+def test_one_pass_kfac_and_diagonal_equals_two_calls():
+    model = token_net()
+    ids = token_ids(N, T)
+    reductions = {"rest": KFACSkippingIds("expand"), "diagonal": hk.Diagonal()}
+
+    one = hk.compute(model, None, ids, exact, layers=LAYERS, reductions=reductions)
+    kron = hk.compute(model, None, ids, exact, layers=["head"], kfac="expand")
+    diag = hk.compute(model, None, ids, exact, layers=["embed"], diagonal=True)
+
+    assert one.extra["rest"]["embed"] is None
+    torch.testing.assert_close(one.extra["rest"]["head"].a, kron.kron["head"].a)
+    torch.testing.assert_close(one.extra["rest"]["head"].g, kron.kron["head"].g)
+    torch.testing.assert_close(one.diagonal["embed"].weight, diag.diagonal["embed"].weight)
+
+
+def test_one_pass_through_estimate_over_batches():
+    # The docs' snippet: hk.estimate over two batches merges the None state of the embedding.
+    model = token_net()
+    data = batches() + batches()
+    reductions = {"rest": KFACSkippingIds("expand"), "diagonal": hk.Diagonal()}
+
+    got = hk.estimate(model, data, hk.Categorical(), reductions, fisher="exact")
+    want = hk.diagonal(model, data, hk.Categorical(), fisher="exact")
+
+    assert got.uncovered == {}
+    assert got.extra["rest"]["embed"] is None
+    assert got.extra["rest"]["head"].a.shape == (E + 1, E + 1)
+    torch.testing.assert_close(got.diagonal["embed"].weight, want.diagonal["embed"].weight)

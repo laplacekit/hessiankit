@@ -100,13 +100,24 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   (`nn.RMSNorm`, `nn.LayerNorm(bias=False)`), and `g` is `[C, 1, 1]`. A BatchNorm in
   training mode or without running statistics is refused by its rule. A norm
   without affine parameters has nothing to compute and is not a layer.
+- **Embeddings:** `nn.Embedding` has a rule, `hk.EmbeddingRule`, that hands
+  over token ids `[N, T]` (`one_hot = True`; `-1` at `padding_idx`) instead
+  of one-hot inputs. Only reductions with `Requirements(one_hot=True)` take
+  it, among the built-ins `hk.Diagonal`: its diagonal `[V, E]` sums over the
+  batch's (example, token) pairs, `O(N T E)` at any `V`. `hk.kfac`,
+  `hk.ekfac`, `hk.dense` and `hk.estimate` with another reduction list it in
+  `uncovered` ("takes token ids"); named in `layers=`, `ConfigurationError`.
+  The rule refuses `max_norm`, `scale_grad_by_freq` and 1-D ids
+  `0, ..., T - 1` (nanoGPT's `wpe(torch.arange(T))`, shared by the batch).
 - **Uncovered:** layers without a rule (anything but `nn.Linear`,
-  `nn.Conv1d`, `nn.Conv2d`, the norms above and their subclasses:
-  `nn.Embedding`, `nn.MultiheadAttention`, GPT-2's `Conv1D`, a model's own
+  `nn.Conv1d`, `nn.Conv2d`, `nn.Embedding`, the norms above and their
+  subclasses: `nn.MultiheadAttention`, GPT-2's `Conv1D`, a model's own
   norm class such as Llama's `LlamaRMSNorm`), subclasses whose output isn't
   their parent's (a norm with a fused activation), frozen layers, tied weights,
-  layers that run more than once and layers the output doesn't depend on (an
-  auxiliary head). Trainable ones are reported, never dropped
+  layers that run more than once, layers the output doesn't depend on (an
+  auxiliary head), and layers whose input (as their rule gives it) doesn't
+  have exactly `N` rows (`k N` under `stacked=`): a position embedding on
+  `[1, T]`, or `k N` rows without `stacked=`, which the reason names. Trainable ones are reported, never dropped
   silently. A `LayerRule` passed through `rules=` covers a new layer type;
   GPT-2's `Conv1D` takes `hk.LinearRule(transposed=True)` (a weight stored
   `[in, out]`; `Layer.transposed`, the diagonal in the weight's shape, the
@@ -122,11 +133,13 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   parameters with the one rebuilt from the recorded inputs and output
   gradients, and refuses the layer when they differ; its tolerance comes from
   the dtype the layer ran in (`_reuse_tolerance` in `_capture.py`): `1e-8` for float64,
-  else `max(1e-3, 2 * eps)`, so 0.0156 for bfloat16. `nn.LayerNorm` in
-  bfloat16 or float16 isn't checked (`_skips_reuse_check`): torch's
-  backward sums its gradients in that dtype and can be off by more than
-  half at 65,536 rows. A plain `nn.LayerNorm` is covered anyway; a
-  subclass is left out under `layers=None` and warns when named.
+  else `max(1e-3, 2 * eps)`, so 0.0156 for bfloat16. `nn.LayerNorm` and
+  `nn.Embedding` in bfloat16 or float16 aren't checked
+  (`_skips_reuse_check`): torch's backward sums their gradients in that
+  dtype and can be off by more than half (LayerNorm at 65,536 rows; an
+  embedding row repeated 1,000 times with gradients of one sign, 31%). A
+  plain `nn.LayerNorm` or `nn.Embedding` is covered anyway; a subclass is
+  left out under `layers=None` and warns when named.
   `tests/test_low_precision.py` checks the one-call functions against
   float64 with the same rounded weights.
 - **Results are sums.** Divide by `total_weight` for the per-example
@@ -165,7 +178,9 @@ There is no registry and no entry point.
 - **`LayerRule`** (`rules={**hk.DEFAULT_RULES, MyLayer: MyRule()}`): a layer
   type, and its subclasses unless `rules` lists them too (the first class in
   the MRO wins). `check` refuses inputs it can't handle, `inputs` gives
-  `[N, T, G, D_in]`, `grads` gives `[N, T, D_out]`. `compute` checks a rule
+  `[N, T, G, D_in]`, `grads` gives `[N, T, D_out]`. A rule for a layer on
+  one-hot inputs may set `one_hot = True` and give token ids `[N, T]`
+  from `inputs` (see Embeddings). `compute` checks a rule
   against autograd's gradient on the first factor (`check_reuse`). Test it
   against the dense GGN diagonal from `torch.func` (docs page "Your own
   layers").
@@ -177,7 +192,8 @@ There is no registry and no entry point.
   `torch.func.hessian` of the loss.
 - **`Reduction`** (`compute(reductions={name: r})`, `hk.estimate(model,
   batches, likelihood, {name: r})`): an approximation. `requires`
-  (`hk.Requirements`: `signs_allowed`, `grouping`), `init(layer)` (the zero
+  (`hk.Requirements`: `signs_allowed`, `grouping`, `one_hot` for layers on
+  token ids, whose `Capture.x` is then the ids), `init(layer)` (the zero
   for an `hk.Layer`), `update(state, capture)` (one `hk.Capture`: one layer,
   one output factor, one batch) and `merge(a, b)`. States are per-batch sums
   that form a monoid; `Result.__add__` merges them. `"diagonal"`, `"kron"`,
