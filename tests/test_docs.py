@@ -311,8 +311,17 @@ def test_readme_and_home_have_the_same_per_layer_table():
         " Low-rank ",
     ]
 
+    # The cells say only yes or no; the calls are named once, in the text under the table.
+    cells = [c.strip() for row in table[2:] for c in row.split("|")[2:-1]]
+
+    assert set(cells) == {"✅", "❌"}
+    assert table[3].startswith("| Monte Carlo Fisher, ")
+
     for path in (ROOT / "README.md", DOCS / "index.qmd"):
-        assert "the blocks between layers are not computed" in path.read_text()
+        text = path.read_text()
+
+        assert "the blocks between layers are not computed" in text
+        assert "`hk.diagonal`, `hk.kfac`, `hk.ekfac`, `hk.dense` and `hk.low_rank`" in text
 
 
 @pytest.mark.parametrize(
