@@ -15,8 +15,9 @@ import math
 from collections.abc import Mapping
 from dataclasses import dataclass
 from types import MappingProxyType
-from typing import Protocol, runtime_checkable
+from typing import ClassVar, Protocol, runtime_checkable
 
+import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
@@ -36,6 +37,12 @@ class LayerRule(Protocol):
     The layer's weight flattens row-major to that `[D_out, D_in]`. A rule for a weight
     stored `[D_in, D_out]` (GPT-2's `Conv1D`; `G` must be 1) sets an attribute
     `transposed = True`; a rule without the attribute is taken as not transposed.
+
+    A rule for a layer on one-hot inputs of size `D_in` (`nn.Embedding`) may set
+    `one_hot = True`. Its `inputs` then gives token ids `[N, T]` (int64), the index of the 1
+    at each position, `-1` for an all-zero input, in place of `[N, T, G, D_in]`; `G` is 1 and
+    the layer has no bias. Only reductions whose `requires.one_hot` is `True` take such a
+    layer (`hk.Diagonal`); `compute` refuses the others before any backward pass.
     """
 
     def check(self, module: nn.Module, x: Tensor, name: str, /) -> None:
@@ -468,6 +475,91 @@ def _patches(
     n, _, t = patches.shape
 
     return patches.reshape(n, groups, -1, t).permute(0, 3, 1, 2)
+
+
+@dataclass(frozen=True)
+class EmbeddingRule:
+    """Rule for `nn.Embedding` on integer ids `[N]` or `[N, *positions]`: token ids per position.
+
+    An embedding is a linear layer on one-hot inputs of size `V`, with its weight stored
+    `[V, E]` (`transposed`). The rule hands over the ids instead of the one-hot inputs
+    (`one_hot`): `inputs` gives `[N, T]` int64, `-1` at a position of `padding_idx`, which
+    autograd gives no gradient. Only a reduction with `Requirements(one_hot=True)` takes the
+    layer, as `hk.Diagonal` does; the diagonal comes in the weight's shape `[V, E]`.
+
+    `T` is the product of the position sizes (1 for `[N]`).
+    """
+
+    one_hot: ClassVar[bool] = True
+    transposed: ClassVar[bool] = True
+
+    def check(self, module: nn.Module, x: Tensor, name: str, /) -> None:
+        """Refuse what the gradient of `F.embedding`'s weight isn't the one-hot layer's for.
+
+        That is: a module that isn't `nn.Embedding`, ids that aren't integers or have no
+        batch axis, `max_norm` (the forward rewrites the weight), `scale_grad_by_freq` (it
+        scales the gradient), and 1-D ids `0, 1, ..., T - 1`: a position embedding called on
+        `torch.arange(T)`, whose output is shared by the batch and has no gradient per
+        example.
+        """
+
+        if not isinstance(module, nn.Embedding):
+            raise UnsupportedLayerError(
+                f"{name}: EmbeddingRule needs an nn.Embedding, got {type(module).__name__}"
+            )
+
+        if x.is_floating_point() or x.is_complex() or x.dtype == torch.bool:
+            raise UnsupportedLayerError(f"{name}: an embedding takes integer ids; got {x.dtype}")
+
+        if x.ndim == 0:
+            raise UnsupportedLayerError(
+                f"{name}: the ids need a batch axis, [N] or [N, *positions]; got one id"
+            )
+
+        if module.max_norm is not None:
+            raise UnsupportedLayerError(
+                f"{name}: max_norm={module.max_norm} renormalizes the weight's rows in the "
+                f"forward, so the layer isn't linear in its weight; build it with max_norm=None"
+            )
+
+        if module.scale_grad_by_freq:
+            raise UnsupportedLayerError(
+                f"{name}: scale_grad_by_freq=True scales the weight's gradient by the ids' "
+                f"counts in the batch, which isn't the gradient of the loss; build it with "
+                f"scale_grad_by_freq=False"
+            )
+
+        t = x.numel()
+        positions = torch.arange(t, device=x.device, dtype=x.dtype)
+
+        if x.ndim == 1 and t > 1 and torch.equal(x, positions):
+            raise UnsupportedLayerError(
+                f"{name}: its ids are 0, 1, ..., {t - 1} with no batch axis, as a position "
+                f"embedding called on torch.arange({t}): its output is shared by the batch, so "
+                f"it has no gradient per example. Leave {name} out of layers="
+            )
+
+    def inputs(self, module: nn.Module, x: Tensor, /) -> Tensor:
+        """The ids as `[N, T]` int64, `-1` where the id is `padding_idx`."""
+
+        ids = x.reshape(x.shape[0], -1).long()
+        pad = getattr(module, "padding_idx", None)
+
+        if pad is None:
+            return ids
+
+        return ids.masked_fill(ids == pad, -1)
+
+    def grads(self, module: nn.Module, g: Tensor, /) -> Tensor:
+        """The output gradient as `[N, T, E]`."""
+
+        return g.reshape(g.shape[0], -1, g.shape[-1])
+
+
+def one_hot(rule: LayerRule) -> bool:
+    """Whether `rule` hands over token ids instead of inputs (see `LayerRule`)."""
+
+    return getattr(rule, "one_hot", False) is True
 
 
 def transposed(rule: LayerRule) -> bool:

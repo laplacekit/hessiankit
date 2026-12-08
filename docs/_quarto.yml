@@ -265,6 +265,7 @@ quartodoc:
         - RMSNormRule
         - GroupNormRule
         - BatchNormRule
+        - EmbeddingRule
         - DEFAULT_RULES
     - title: Errors and warnings
       desc: What **hessiankit** raises or warns. Every error is a `HessiankitError`.
