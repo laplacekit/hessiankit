@@ -465,6 +465,13 @@ def check_reuse(
 def _one_hot_gradient(layer: Resolved, d: Tensor, ids: Tensor) -> Tensor:
     """The weight gradient of a layer on one-hot inputs, `[D_out, D_in]`: `d` added into rows."""
 
+    if tuple(ids.shape) != tuple(d.shape[:2]):
+        raise FunctionalReuseError(
+            f"{layer.name}: its ids are {list(ids.shape)} but its output gradient is "
+            f"{list(d.shape[:2])} by position; its forward doesn't look up its input "
+            f"(a position embedding that looks up torch.arange){_parent_hint(layer)}"
+        )
+
     shape = layer.module.get_parameter("weight").shape
     rows = shape[0] if transposed(layer.rule) else shape[1]
     valid = ids >= 0

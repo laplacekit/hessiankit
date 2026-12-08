@@ -684,3 +684,66 @@ def test_one_pass_through_estimate_over_batches():
     assert got.extra["rest"]["embed"] is None
     assert got.extra["rest"]["head"].a.shape == (E + 1, E + 1)
     torch.testing.assert_close(got.diagonal["embed"].weight, want.diagonal["embed"].weight)
+
+
+# Found in review -------------------------------------------------------------------------------
+
+
+class PosEmb(nn.Embedding):
+    """BART's learned position embedding: takes `[N, T]` ids, looks up `arange(T)` `[1, T]`."""
+
+    def forward(self, ids: Tensor) -> Tensor:
+        return super().forward(torch.arange(ids.shape[1])[None])
+
+
+class Bartish(nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.wte = nn.Embedding(V, E)
+        self.pos = PosEmb(T, E)
+        self.head = nn.Linear(E, C)
+
+    def forward(self, ids: Tensor) -> Tensor:
+        return self.head(torch.tanh(self.wte(ids) + self.pos(ids)))
+
+
+def test_embedding_subclass_whose_output_is_shared_by_the_batch_is_uncovered():
+    torch.manual_seed(0)
+    model = Bartish().to(DT).eval()
+
+    for call in (hk.kfac, hk.diagonal):
+        r = call(model, batches(), hk.Categorical())
+
+        assert "pos" not in (r.diagonal or r.kron)
+        assert "pos.weight" in r.uncovered
+
+    assert "output isn't nn.Embedding's" in r.uncovered["pos.weight"]
+
+    with pytest.raises(hk.CaptureError, match="pos"):
+        hk.diagonal(model, batches(), hk.Categorical(), layers=["pos"])
+
+
+class Flattened(nn.Module):
+    """A linear layer on the batch flattened with its positions, as OPT's `fc1`."""
+
+    def __init__(self):
+        super().__init__()
+        self.fc = nn.Linear(E, E)
+        self.head = nn.Linear(E, C)
+
+    def forward(self, x: Tensor) -> Tensor:
+        h = torch.tanh(self.fc(x.reshape(-1, E))).reshape(x.shape)
+
+        return self.head(h)
+
+
+def test_flattened_positions_are_not_told_to_pass_stacked_alone():
+    torch.manual_seed(0)
+    model = Flattened().to(DT).eval()
+    x = torch.randn(N, T, E, dtype=DT)
+
+    r = hk.diagonal(model, [(x, labels(N, T))], hk.Categorical(), fisher="exact")
+
+    assert "fc.weight" in r.uncovered
+    assert "x.reshape(-1, D)" in r.uncovered["fc.weight"]
+    assert "isn't covered" in r.uncovered["fc.weight"]

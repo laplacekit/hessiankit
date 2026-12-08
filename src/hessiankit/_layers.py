@@ -335,9 +335,10 @@ def _rows_reason(path: str, x: Tensor, run: Probe, copies: Mapping[str, int]) ->
 
     if rows % n == 0:
         return (
-            f"its input has {rows} rows for {n} examples; for a layer that sees each example "
-            f"{rows // n} times, stacked as torch.cat of {rows // n} blocks on dim 0, pass "
-            f"stacked={{{path!r}: {rows // n}}}"
+            f"its input has {rows} rows for {n} examples. If it sees each example "
+            f"{rows // n} times, stacked as torch.cat of {rows // n} blocks of the batch on "
+            f"dim 0, pass stacked={{{path!r}: {rows // n}}}; a layer on the batch flattened "
+            f"with its positions (x.reshape(-1, D)) isn't covered"
         )
 
     return (
