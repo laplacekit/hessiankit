@@ -2,6 +2,7 @@
 
 import warnings
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from typing import Any, get_args
 
 import torch
@@ -10,18 +11,21 @@ from torch.func import functional_call
 
 from hessiankit._capture import (
     Resolved,
+    Stacked,
     _reuse_tolerance,
     _skips_reuse_check,
     backward,
+    check_stacked,
     forward,
     parameters,
     resolve,
+    unstack,
 )
 from hessiankit._capture import check_reuse as reuse_check
+from hessiankit._form import REDUCE_CANCEL_RATIO, Coherence, ratio, warn_cancel
 from hessiankit._reduce import check_output_mask, check_weights, counted, layer_masks
 from hessiankit.errors import (
     ArgumentTypeError,
-    CaptureError,
     ConfigurationError,
     FactorError,
     HessiankitWarning,
@@ -65,6 +69,7 @@ def compute(
     a_positions: APositions | None = None,
     conv_groups: ConvGroups | None = None,
     reductions: Mapping[str, Reduction] | None = None,
+    stacked: Stacked | None = None,
 ) -> Result:
     """The exact GGN diagonal, the KFAC factors, or any reduction, of a batch, by layer.
 
@@ -96,6 +101,13 @@ def compute(
     first, or batch statistics couple the examples and dropout makes the result random (a
     module in training mode gets a `HessiankitWarning`).
 
+    Each requested layer must see the examples in the output's order: row `n` of its input
+    and of its output gradient belongs to example `n`, row `n` of the output. Only the
+    count of rows is checked. A model that reorders the batch, as `lin(x.flip(0)).flip(0)`
+    does, passes, and its weights, masks and `output_mask` then go to the wrong rows; the
+    sums without them don't depend on the order. Likewise, `output_mask` takes a layer's
+    positions to be the output's when their counts match (see `output_mask`).
+
     Args:
         module: The model. It is never changed, buffers included, and needs no
             `requires_grad`.
@@ -113,7 +125,10 @@ def compute(
             `torch.func.functional_call(module, params, (inputs,))`.
         diagonal: Compute the exact GGN diagonal (`hk.Diagonal`).
         kfac: Compute the KFAC factors (`hk.KFAC`), `"expand"` or `"reduce"`. Takes positive
-            signs only.
+            signs only. A layer in the reduce form, here or in a `KFAC` in `reductions`,
+            whose output gradients cancel over its positions in the batch (coherence
+            `r < REDUCE_CANCEL_RATIO`, see `LayerKron.coherence`) gets a
+            `HessiankitWarning`: its `G` is close to zero.
         weights: Example weights `[N]`, not negative. `None` weighs every example 1.
         masks: Position masks by layer path, `[N, T]` of bool or 0 and 1 at the layer's
             positions (1 keeps). A masked position is removed, as padding should be: it adds
@@ -149,12 +164,14 @@ def compute(
             a layer's input or output gradient in another order than its weight, and a
             subclass whose output isn't that of the parent class whose rule it takes.
             `False` turns off all three checks.
-        create_graph: Make the results differentiable in the parameters: in `params`, or
-            in the module's own when `params` is `None`, for every parameter that requires
-            grad. `factors` then gets the outputs with their graph, so the output Hessian's
-            dependence on the parameters is differentiated too when the factors keep that
-            graph (the built-in helpers do). `weights`, `masks` and `output_mask` are
-            constants. Without it, the results carry no graph.
+        create_graph: Make the results differentiable in every tensor the call uses that
+            requires grad: the parameters in `params`, the module's own parameters not in
+            `params`, and tensors `call` closes over. The requested layers' parameters need
+            not require grad: the results are differentiable in the other tensors through the
+            layers' inputs and output gradients. `factors` then gets the outputs with their
+            graph, so the output Hessian's dependence on the parameters is differentiated too
+            when the factors keep that graph (the built-in helpers do). `weights`, `masks`
+            and `output_mask` are constants. Without it, the results carry no graph.
         chunk_bytes: Upper bound on the bytes of per-example gradients held at once, for
             the diagonal of layers with several positions per example (`diagonal=True`).
         a_positions: `"all"` includes every unmasked position in `A` and `T_n`, as
@@ -176,6 +193,15 @@ def compute(
             `hk.EKFAC` and `"dense"` an `hk.Dense`, whose states go to `Result.diagonal`,
             `Result.kron`, `Result.ekfac` and `Result.dense`; any other name's states go to
             `Result.extra[name]`.
+        stacked: Layers that see each example `k` times, by path: `{path: k}`, as the
+            shared encoder of a siamese model run on `torch.cat([a, b])`. The layer's input
+            has `k N` rows, `torch.cat` of `k` blocks of `N`: row `j N + n` is copy `j` of
+            example `n`. The copies become positions: example `n` has `k T` of them, copy
+            `j`'s at `j T` to `j T + T - 1`, so the layer's `masks` entry is `[N, k T]`,
+            `T_n` counts every copy, expand's `A` averages over them and the diagonal sums
+            the gradients of all copies. Weights stay per example. Copies in another order
+            (`repeat_interleave`) must be reordered first; the order is not checked. A layer
+            not listed must see `N` rows.
 
     Returns:
         A `Result` with a `LayerDiagonal` (if `diagonal`), a `LayerKron` (if `kfac`), a
@@ -187,9 +213,9 @@ def compute(
         UnsupportedLayerError: A path names no module, a layer has no rule, or its rule
             refuses its input.
         CaptureError: A layer runs other than once, shares a parameter with another
-            requested layer, or is not reached by the output; a layer's input has a
-            different batch size than the output; or the model returns something other
-            than a Tensor.
+            requested layer, or is not reached by the output; a layer's input has another
+            number of rows than the output's batch size (times its `stacked` count); or the
+            model returns something other than a Tensor.
         FunctionalReuseError: A layer's parameter is also used outside its call.
         FactorError: The batch is empty; the factors don't fit the output; KFAC, or a
             reduction whose `requires.signs_allowed` is `False`, got a negative sign; the
@@ -202,9 +228,10 @@ def compute(
             have; `chunk_bytes` is below 1; `a_positions` or `conv_groups` is given without
             `kfac=` or is not one of its values; a shorthand is also in `reductions`; or
             `"diagonal"`, `"kron"`, `"ekfac"` or `"dense"` names a reduction of another
-            type.
-        ArgumentTypeError: `reductions` is not a mapping, or a value of it is not a
-            `Reduction`.
+            type; or `stacked` names a layer not requested, or a count that is not an int of
+            at least 1.
+        ArgumentTypeError: `reductions` or `stacked` is not a mapping, or a value of
+            `reductions` is not a `Reduction`.
     """
 
     if kfac is not None and (isinstance(kfac, bool) or kfac not in get_args(KFACType)):
@@ -245,7 +272,18 @@ def compute(
 
     _warn_if_training(module, stacklevel=3)
 
-    return _run(
+    # A reduce form's G is close to zero for a layer whose output gradients cancel: measure
+    # their coherence alongside, under a name no reduction has.
+    reduced = _reduce_layers(todo, layers)
+    measure = "coherence"
+
+    while measure in todo:
+        measure = f"_{measure}"
+
+    if reduced:
+        todo[measure] = Coherence()
+
+    result = _run(
         module,
         params,
         inputs,
@@ -259,7 +297,51 @@ def compute(
         rules=rules,
         check_reuse=check_reuse,
         create_graph=create_graph,
+        stacked=stacked,
     )
+
+    if not reduced:
+        return result
+
+    sums = result.extra[measure]
+
+    for name in layers:
+        r = ratio(*sums[name])
+
+        if name in reduced and r < REDUCE_CANCEL_RATIO:
+            warn_cancel(
+                name,
+                r,
+                "its positions in this batch",
+                'Pass kfac="expand", or hk.KFAC with form "expand" for this layer',
+                stacklevel=2,
+            )
+
+    return replace(
+        result,
+        extra={k: v for k, v in result.extra.items() if k != measure},
+        reductions={k: v for k, v in result.reductions.items() if k != measure},
+    )
+
+
+def _reduce_layers(reductions: Mapping[str, Reduction], layers: Sequence[str]) -> set[str]:
+    """The layers some `KFAC` among `reductions` computes in the reduce form."""
+
+    out: set[str] = set()
+
+    for red in reductions.values():
+        if not isinstance(red, KFAC):
+            continue
+
+        form = red.form
+
+        if isinstance(form, Mapping):
+            out |= {name for name in layers if form.get(name) == "reduce"}
+
+        elif form == "reduce":
+            out |= set(layers)
+
+    return out
 
 
 Masks = tuple[
@@ -291,6 +373,7 @@ def _run(
     rules: Mapping[type[nn.Module], LayerRule],
     check_reuse: bool,
     create_graph: bool,
+    stacked: Stacked | None = None,
 ) -> Result:
     """`compute` with the reductions given, and the masks built from the output.
 
@@ -302,6 +385,7 @@ def _run(
 
     _check_reductions(reductions)
     found = resolve(module, layers, rules)
+    copies_of = check_stacked(stacked, layers)
     call_params, copies = parameters(module, params, found, create_graph)
 
     def default_call(p: Mapping[str, Tensor], x: Any) -> Tensor:
@@ -325,14 +409,7 @@ def _run(
 
         for layer in found:
             x = layer.rule.inputs(layer.module, run.inputs[layer.name]).to(dt)
-
-            if x.shape[0] != n:
-                raise CaptureError(
-                    f"{layer.name}: its input has {x.shape[0]} examples but the output has "
-                    f"{n}; the layer must see the batch on dim 0"
-                )
-
-            raw[layer.name] = x
+            raw[layer.name] = unstack(layer.name, x, n, copies_of.get(layer.name, 1))
 
         # Masks and weights, then the factors: everything is checked before any backward.
         w = check_weights(weights, n, dt, f.device)
@@ -403,6 +480,7 @@ def _run(
             for layer in found:
                 name = layer.name
                 d = layer.rule.grads(layer.module, run.grads[name]).to(dt)
+                d = unstack(name, d, n, copies_of.get(name, 1))
 
                 # The check compares with autograd's gradient, so it takes the layer's input
                 # and output gradient as they were, before any mask, at the tolerance of the

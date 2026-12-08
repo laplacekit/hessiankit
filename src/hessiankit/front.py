@@ -16,6 +16,7 @@ import torch
 from torch import Tensor, nn
 from torch.func import functional_call
 
+from hessiankit._capture import Stacked
 from hessiankit._form import Coherence, Form, pick, ratio
 from hessiankit.compute import Masks, _check_reductions, _run, _warn_if_training
 from hessiankit.defaults import (
@@ -156,6 +157,7 @@ def _front(
     generator: torch.Generator | None,
     create_graph: bool,
     rules: Mapping[type[nn.Module], LayerRule],
+    stacked: Stacked | None = None,
     warn_training: bool = True,
 ) -> Result:
     """Plan on the first batch, then `compute` on every batch with the plan's choices.
@@ -193,6 +195,7 @@ def _front(
         position_mask=position_mask,
         dtype=dtype,
         rules=rules,
+        stacked=stacked,
         reductions=reductions,
         # KFAC's forms come from the first batch's own backward passes, below.
         coherence=False,
@@ -256,6 +259,7 @@ def _front(
             masks_for=masks_for,
             dtype=dtype,
             rules=rules,
+            stacked=stacked,
             check_reuse=True,
             create_graph=create_graph,
         )
@@ -361,6 +365,7 @@ def kfac(
     generator: torch.Generator | None = None,
     create_graph: bool = False,
     rules: Mapping[type[nn.Module], LayerRule] = DEFAULT_RULES,
+    stacked: Stacked | None = None,
 ) -> Result:
     """KFAC factors of the model's layers, summed over the batches, with defaults.
 
@@ -446,6 +451,8 @@ def kfac(
             call, so results are reproducible.
         create_graph: Make the results differentiable in the model's parameters.
         rules: Layer rules by module type.
+        stacked: Layers that see each example `k` times, stacked on dim 0 as `torch.cat`
+            of `k` blocks of the batch, by path (`{path: k}`); see `compute`.
 
     Returns:
         A `Result` with a `LayerKron` per layer, with its `form` and `coherence`;
@@ -489,6 +496,7 @@ def kfac(
         generator=generator,
         create_graph=create_graph,
         rules=rules,
+        stacked=stacked,
     )
 
 
@@ -506,6 +514,7 @@ def ekfac(
     dtype: torch.dtype = torch.float64,
     generator: torch.Generator | None = None,
     rules: Mapping[type[nn.Module], LayerRule] = DEFAULT_RULES,
+    stacked: Stacked | None = None,
 ) -> Result:
     """EKFAC of the model's layers: KFAC, then the GGN's diagonal in its eigenbases.
 
@@ -539,6 +548,8 @@ def ekfac(
         dtype: The dtype the results are summed in.
         generator: Random generator for `"mc"`; `None` seeds a new one with 0 per pass.
         rules: Layer rules by module type.
+        stacked: Layers that see each example `k` times, stacked on dim 0 as `torch.cat`
+            of `k` blocks of the batch, by path (`{path: k}`); see `compute`.
 
     Returns:
         A `Result` with a `LayerKron` (the first pass) and a `LayerEKFAC` per layer,
@@ -583,6 +594,7 @@ def ekfac(
         generator=generator,
         create_graph=False,
         rules=rules,
+        stacked=stacked,
     )
 
     if generator is not None and state is not None:
@@ -604,6 +616,7 @@ def ekfac(
         generator=generator,
         create_graph=False,
         rules=rules,
+        stacked=stacked,
         warn_training=False,
     )
 
@@ -631,6 +644,7 @@ def diagonal(
     generator: torch.Generator | None = None,
     create_graph: bool = False,
     rules: Mapping[type[nn.Module], LayerRule] = DEFAULT_RULES,
+    stacked: Stacked | None = None,
 ) -> Result:
     """The GGN diagonal of the model's layers, summed over the batches, with defaults.
 
@@ -657,6 +671,8 @@ def diagonal(
         generator: Random generator for `"mc"`; `None` seeds a new one with 0.
         create_graph: Make the results differentiable in the model's parameters.
         rules: Layer rules by module type.
+        stacked: Layers that see each example `k` times, stacked on dim 0 as `torch.cat`
+            of `k` blocks of the batch, by path (`{path: k}`); see `compute`.
 
     Returns:
         A `Result` with a `LayerDiagonal` per layer, `uncovered`, `fisher` and
@@ -692,6 +708,7 @@ def diagonal(
         generator=generator,
         create_graph=create_graph,
         rules=rules,
+        stacked=stacked,
     )
 
 
@@ -709,6 +726,7 @@ def dense(
     generator: torch.Generator | None = None,
     create_graph: bool = False,
     rules: Mapping[type[nn.Module], LayerRule] = DEFAULT_RULES,
+    stacked: Stacked | None = None,
 ) -> Result:
     """The dense GGN block of each layer, summed over the batches, with defaults.
 
@@ -742,6 +760,8 @@ def dense(
         generator: Random generator for `"mc"`; `None` seeds a new one with 0.
         create_graph: Make the results differentiable in the model's parameters.
         rules: Layer rules by module type.
+        stacked: Layers that see each example `k` times, stacked on dim 0 as `torch.cat`
+            of `k` blocks of the batch, by path (`{path: k}`); see `compute`.
 
     Returns:
         A `Result` with a `LayerDense` per layer, `uncovered`, `fisher` and `mc_samples`.
@@ -779,6 +799,7 @@ def dense(
         generator=generator,
         create_graph=create_graph,
         rules=rules,
+        stacked=stacked,
     )
 
 
@@ -797,6 +818,7 @@ def estimate(
     generator: torch.Generator | None = None,
     create_graph: bool = False,
     rules: Mapping[type[nn.Module], LayerRule] = DEFAULT_RULES,
+    stacked: Stacked | None = None,
 ) -> Result:
     """Any reductions of the model's layers, summed over the batches, with the defaults.
 
@@ -828,6 +850,8 @@ def estimate(
         generator: Random generator for `"mc"`; `None` seeds a new one with 0.
         create_graph: Make the results differentiable in the model's parameters.
         rules: Layer rules by module type.
+        stacked: Layers that see each example `k` times, stacked on dim 0 as `torch.cat`
+            of `k` blocks of the batch, by path (`{path: k}`); see `compute`.
 
     Returns:
         A `Result` with the states of each reduction by layer, `uncovered`, `fisher` and
@@ -864,6 +888,7 @@ def estimate(
         generator=generator,
         create_graph=create_graph,
         rules=rules,
+        stacked=stacked,
     )
 
 
@@ -884,6 +909,7 @@ def plan(
     generator: torch.Generator | None = None,
     create_graph: bool = False,
     rules: Mapping[type[nn.Module], LayerRule] = DEFAULT_RULES,
+    stacked: Stacked | None = None,
 ) -> Plan:
     """What `kfac`, `ekfac`, `diagonal`, `dense` or `estimate` would do, without computing.
 
@@ -961,5 +987,6 @@ def plan(
         position_mask=position_mask,
         dtype=dtype,
         rules=rules,
+        stacked=stacked,
         reductions=reductions,
     )

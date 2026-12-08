@@ -74,10 +74,16 @@ kron = result.kron["head"]  # kron.a, kron.g, kron.total_weight
   mapping that flips only them. `A` sums only over the positions where the
   layer's output gradient is nonzero, so a last-token head gets its last
   token's `A`.
+- **Stacked copies:** a layer that sees each example `k` times on dim 0, as
+  `torch.cat` of `k` blocks of the batch (a siamese encoder on
+  `torch.cat([a, b])`), takes `stacked={path: k}`. Its copies become
+  positions (`k T` per example, copy-major); weights stay per example.
+  Without it, `k N` rows raise a `CaptureError` that names the option.
 - **Overrides:** `layers=`, `fisher=` (`"exact"`, `"mc"`, `"empirical"`),
   `mc_samples=`, `form=` (`"expand"` or `"reduce"` for every layer, or a
   mapping by layer path whose unlisted layers keep `"auto"`'s choice; a given
-  reduce warns, `hk.HessiankitWarning`, for a layer whose gradients cancel).
+  reduce warns, `hk.HessiankitWarning`, for a layer whose gradients cancel;
+  `hk.compute` warns the same way for a KFAC in the reduce form, on its batch).
   For a finer mask per layer, call `hk.compute` (one batch, every choice
   passed in) with `masks=`.
 - **Exact or Monte Carlo:** exact factors take one backward pass per output

@@ -232,3 +232,30 @@ def test_factors_get_detached_outputs_by_default():
     hk.compute(net.model, None, net.x, factors, layers=["0"], diagonal=True, create_graph=True)
 
     assert seen == [False, True]
+
+
+def test_gradient_through_parameters_outside_params():
+    """Frozen requested layer, and the parameters before it closed over in `call`: the
+    diagonal is differentiable in them, through the layer's input and output gradients."""
+
+    net = make("mlp")
+    upstream = {k: v for k, v in leaf_params(net).items() if not k.startswith("4.")}
+    frozen = {k: v.detach() for k, v in net.model.named_parameters() if k.startswith("4.")}
+
+    def call(p, x):
+        return torch.func.functional_call(net.model, {**p, **upstream}, (x,))
+
+    factors, kw = FACTORS["categorical"]
+    result = hk.compute(
+        net.model, frozen, net.x, factors, layers=["4"], call=call, diagonal=True, create_graph=True
+    )
+    got = torch.autograd.grad(result.diagonal["4"].weight.sum(), list(upstream.values()))
+
+    f = torch.func.functional_call(net.model, {**frozen, **upstream}, (net.x,))
+    h = nll_hessian("categorical", f, keep_graph=True, **kw)
+    dense = dense_ggn(net.model, upstream, net.x, h, keep_graph=True)
+    want = torch.autograd.grad(dense["4.weight"].sum(), list(upstream.values()))
+
+    for n, g, w in zip(upstream, got, want, strict=True):
+        assert g.abs().sum() > 0, n
+        torch.testing.assert_close(g, w, rtol=1e-8, atol=1e-12, msg=n)

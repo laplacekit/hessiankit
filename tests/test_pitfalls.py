@@ -530,3 +530,88 @@ def test_shards_with_different_forms_name_the_route_that_adds_up():
     for name in forms:
         torch.testing.assert_close(both.kron[name].a, whole.kron[name].a)
         torch.testing.assert_close(both.kron[name].g, whole.kron[name].g)
+
+
+# A reduce form that cancels, in compute ----------------------------------------------------
+
+
+def reward_compute(**kw) -> hk.Result:
+    """`compute` on the first batch of the reward pairs, whose head's gradients cancel."""
+
+    case = use_cases.reward()
+    x, y = case.batches[0]
+
+    def run(p, inputs):
+        r = torch.func.functional_call(case.model, p, (inputs,))
+
+        return r[:, 0] - r[:, 1]
+
+    return hk.compute(
+        case.model,
+        None,
+        x,
+        lambda f: hk.bernoulli(f, kind="empirical", targets=y),
+        layers=["0", "2"],
+        call=run,
+        **kw,
+    )
+
+
+def cancel_messages(record) -> list[str]:
+    return [
+        str(w.message)
+        for w in record
+        if issubclass(w.category, hk.HessiankitWarning) and "cancel" in str(w.message)
+    ]
+
+
+@pytest.mark.parametrize(
+    "kw,reduced",
+    [
+        ({"kfac": "reduce"}, ["0", "2"]),
+        ({"reductions": {"kron": hk.KFAC("reduce")}}, ["0", "2"]),
+        ({"reductions": {"mine": hk.KFAC({"2": "reduce", "0": "expand"})}}, ["2"]),
+    ],
+    ids=["kfac=", "reductions kron", "by layer, other name"],
+)
+def test_compute_warns_when_a_reduce_form_cancels(kw, reduced):
+    # r(a) - r(b): every layer's output gradients sum to zero over the two answers, so
+    # reduce's G is zero. compute warns once per layer in the reduce form, naming it and the
+    # option to pass instead.
+    with warnings.catch_warnings(record=True) as record:
+        warnings.simplefilter("always")
+        result = reward_compute(**kw)
+
+    messages = cancel_messages(record)
+
+    assert sorted(m.split(":")[0] for m in messages) == reduced, messages
+
+    for m in messages:
+        r = float(re.search(r"coherence r = ([0-9.]+)", m).group(1))
+        assert r < hk.REDUCE_CANCEL_RATIO and 'kfac="expand"' in m, m
+
+        # The head's two gradients are exactly opposite; the first layer's, through tanh,
+        # nearly.
+        assert r == 0 or not m.startswith("2:"), m
+
+    assert all(w.filename == __file__ for w in record)
+    assert set(result.extra) == set(kw.get("reductions", {})) - {"kron"}
+    assert set(result.reductions) == set(result.extra)
+
+
+@pytest.mark.parametrize(
+    "kw", [{"kfac": "expand"}, {"diagonal": True}, {"reductions": {"kron": hk.KFAC("expand")}}]
+)
+def test_compute_is_silent_without_a_reduce_form(kw):
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", hk.HessiankitWarning)
+        reward_compute(**kw)
+
+
+def test_compute_is_silent_when_reduce_does_not_cancel():
+    # One position per example: r = 1, nothing cancels.
+    net = make("mlp")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", hk.HessiankitWarning)
+        hk.compute(net.model, None, net.x, categorical, layers=net.layers, kfac="reduce")

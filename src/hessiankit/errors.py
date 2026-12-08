@@ -52,7 +52,8 @@ class HessiankitWarning(UserWarning):
     """A result that is computed as asked but is likely not what was meant.
 
     `kfac`, `diagonal`, `estimate` and `compute` warn when some module of the model is in
-    training mode. `kfac` warns when a given reduce form's output gradients cancel over a
-    layer's positions, and when `form="auto"` decides a layer's form on a first batch
+    training mode. `kfac` (on the first batch) and `compute` (on its batch) warn when a
+    given reduce form's output gradients cancel over a layer's positions; `kfac` also warns
+    when `form="auto"` decides a layer's form on a first batch
     whose output gradients at that layer are all zero (or whose weights are).
     """

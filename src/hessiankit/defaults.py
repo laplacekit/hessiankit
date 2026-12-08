@@ -41,7 +41,7 @@ from typing import Any, Literal, get_args
 import torch
 from torch import Tensor, nn
 
-from hessiankit._capture import resolve
+from hessiankit._capture import Stacked, check_stacked, resolve, unstack
 from hessiankit._form import (
     AUTO_REASON,
     CLOSE_CALL,
@@ -478,6 +478,7 @@ def make_plan(
     rules: Mapping[type[nn.Module], LayerRule],
     reductions: Mapping[str, Reduction] | None = None,
     coherence: bool = True,
+    stacked: Stacked | None = None,
 ) -> Plan:
     """The plan for `model` on one batch; see the module docstring for the rule.
 
@@ -543,6 +544,7 @@ def make_plan(
     k = math.prod(f.shape[a] for a in axes)
 
     chosen, uncovered = choose(model, modules, run, layers, rules)
+    copies_of = check_stacked(stacked, chosen)
 
     pm_t = None
 
@@ -572,7 +574,7 @@ def make_plan(
             )
 
         rule.check(sub, run.inputs[id(sub)], name)
-        x = rule.inputs(sub, run.inputs[id(sub)])
+        x = unstack(name, rule.inputs(sub, run.inputs[id(sub)]), f.shape[0], copies_of.get(name, 1))
         has_bias = dict(sub.named_parameters(recurse=False)).get("bias") is not None
         spec = layer_view(
             name, sub, sub.get_parameter("weight"), has_bias, x, dtype, torch.device("meta")
@@ -634,6 +636,7 @@ def make_plan(
                 position_mask,
                 dtype,
                 rules,
+                stacked,
             )
 
         # Only hk.plan looks: kfac and ekfac raise on negative signs on the first batch.
@@ -872,6 +875,7 @@ def _coherence(
     position_mask: Callable[[Any], Tensor] | None,
     dtype: torch.dtype,
     rules: Mapping[type[nn.Module], LayerRule],
+    stacked: Stacked | None,
 ) -> tuple[dict[str, float], bool]:
     """Each layer's coherence `r` from one backward pass, and whether the factors are signed.
 
@@ -923,6 +927,7 @@ def _coherence(
         rules=rules,
         check_reuse=False,
         create_graph=False,
+        stacked=stacked,
     )
 
     if negative:

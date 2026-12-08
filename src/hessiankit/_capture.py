@@ -9,6 +9,7 @@ from torch import Tensor, nn
 from torch.utils.hooks import RemovableHandle
 
 from hessiankit.errors import (
+    ArgumentTypeError,
     CaptureError,
     ConfigurationError,
     FunctionalReuseError,
@@ -99,6 +100,76 @@ def resolve(
         found.append(Resolved(name, sub, rules[rule_of], _full(name, "weight"), bias, rule_of))
 
     return found
+
+
+Stacked = Mapping[str, int]
+"""Layers that see each example `k` times, by path: `{path: k}`. The layer's input has
+`k N` rows, stacked as `torch.cat` of `k` blocks of `N` (row `j N + n` is copy `j` of
+example `n`)."""
+
+
+def check_stacked(stacked: Stacked | None, layers: Sequence[str]) -> dict[str, int]:
+    """`stacked` as a dict, after checking it names requested layers with counts `k >= 1`.
+
+    Raises:
+        ArgumentTypeError: `stacked` is not a mapping.
+        ConfigurationError: A path is not among `layers`, or a count is not an int `>= 1`.
+    """
+
+    if stacked is None:
+        return {}
+
+    if not isinstance(stacked, Mapping):
+        raise ArgumentTypeError(
+            f"stacked must be a mapping from layer path to copies per example, as "
+            f"{{'encoder.0': 2}}; got {type(stacked).__name__}"
+        )
+
+    unknown = sorted(set(stacked) - set(layers))
+
+    if unknown:
+        raise ConfigurationError(
+            f"stacked names layers not computed: {unknown}; it applies to the computed "
+            f"layers {sorted(layers)}"
+        )
+
+    for name, k in stacked.items():
+        if isinstance(k, bool) or not isinstance(k, int) or k < 1:
+            raise ConfigurationError(
+                f"stacked[{name!r}] must be an int, the copies of each example the layer "
+                f"sees, at least 1; got {k!r}"
+            )
+
+    return dict(stacked)
+
+
+def unstack(name: str, t: Tensor, n: int, k: int) -> Tensor:
+    """A layer's `[k N, T, ...]` input or output gradient as `[N, k T, ...]`.
+
+    Row `j N + n` (copy `j` of example `n`, as `torch.cat` stacks them) becomes position
+    `j T + t` of example `n`.
+
+    Raises:
+        CaptureError: `t` doesn't have `k N` rows.
+    """
+
+    rows = t.shape[0]
+
+    if rows == k * n:
+        return t if k == 1 else t.reshape(k, n, *t.shape[1:]).movedim(0, 1).flatten(1, 2)
+
+    hint = "the layer must see the batch on dim 0"
+
+    if k != 1:
+        hint = f"stacked[{name!r}] = {k} needs {k * n}"
+
+    elif rows % n == 0:
+        hint = (
+            f"for a layer that sees each example {rows // n} times, stacked as torch.cat "
+            f"of {rows // n} blocks of {n} on dim 0, pass stacked={{{name!r}: {rows // n}}}"
+        )
+
+    raise CaptureError(f"{name}: its input has {rows} rows but the output has {n}; {hint}")
 
 
 def parameters(

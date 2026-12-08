@@ -43,6 +43,7 @@ layer whose form `"auto"` picked there."""
 REDUCE_CANCEL_RATIO = 0.1
 """With `form="reduce"` given, `kfac` warns for a layer whose coherence `r` is below this on
 the first batch: its output gradients cancel over the positions, and reduce's `G` with them.
+`compute` warns the same way on its batch, for every layer a `KFAC` takes in reduce form.
 """
 
 AUTO_REASON = (
@@ -156,13 +157,32 @@ def pick(
         if f != "reduce" or r[name] >= REDUCE_CANCEL_RATIO:
             continue
 
-        warnings.warn(
-            f"{name}: its output gradients cancel over its {positions[name]} "
-            f"positions on the first batch, so the reduce form's G is close to zero "
-            f"(coherence r = {r[name]:.3f}, below REDUCE_CANCEL_RATIO = {REDUCE_CANCEL_RATIO}). "
-            f'Pass form="auto", which takes expand for such a layer, or form="expand"',
-            HessiankitWarning,
+        warn_cancel(
+            name,
+            r[name],
+            f"its {positions[name]} positions on the first batch",
+            'Pass form="auto", which takes expand for such a layer, or form="expand"',
             stacklevel=5,
         )
 
     return {name: given.get(name) or form_for(v, p) or "expand" for name, v in r.items()}
+
+
+def warn_cancel(name: str, r: float, where: str, instead: str, stacklevel: int) -> None:
+    """Warn that the reduce form's `G` of a layer is close to zero.
+
+    Args:
+        name: The layer's path.
+        r: Its coherence, below `REDUCE_CANCEL_RATIO`.
+        where: Over what its output gradients cancel.
+        instead: What to pass instead.
+        stacklevel: The `stacklevel` `warnings.warn` would take in the caller.
+    """
+
+    warnings.warn(
+        f"{name}: its output gradients cancel over {where}, so the reduce form's G is "
+        f"close to zero (coherence r = {r:.3f}, below REDUCE_CANCEL_RATIO = "
+        f"{REDUCE_CANCEL_RATIO}). {instead}",
+        HessiankitWarning,
+        stacklevel=stacklevel + 1,
+    )

@@ -22,6 +22,16 @@ For a requested layer and example $n$ of a batch of $N$:
 | $w_n$ | The example weight, nonnegative. All ones without weights. |
 | $T_n$ | $\sum_t m_{n,t}$, the unmasked positions of example $n$. |
 
+Row $n$ of every requested layer's input and output gradient is example $n$, row $n$ of the output.
+**hessiankit** checks only the count of rows: a model that reorders the batch, as `lin(x.flip(0)).flip(0)` does, passes the check, and its $w_n$ and masks then go to the wrong rows.
+Without weights and masks, the sums don't depend on the order.
+
+A layer that sees each example $k$ times, as the shared encoder of a siamese model run on `torch.cat([a, b])`, has $k N$ rows; `stacked={path: k}` names it.
+Its rows must be `torch.cat` of $k$ blocks of $N$: row $j N + n$ is copy $j$ of example $n$.
+The copies become positions of their example, copy $j$ at positions $j T$ to $j T + T - 1$, so the layer has $k T$ positions, its `masks` entry is `[N, k T]`, $T_n$ counts every copy, and the weight $w_n$ covers all of them.
+The diagonal then sums the gradients of all copies, as the example's gradient does, and expand's $A$ averages over them.
+Copies stacked another way, such as `repeat_interleave`, must be reordered first; the order isn't checked.
+
 An example with $T_n = 0$ gets $w_n = 0$.
 The total weight of a layer is
 
@@ -98,6 +108,7 @@ The crossover lies somewhere in between, so for $2 \le r \le 8$ `hk.plan` marks 
 Both forms are computed on the first batch, so the choice costs no extra backward pass; later batches compute the chosen one.
 `form="expand"` or `form="reduce"` applies one form to every layer, and a mapping by layer path applies to the layers it lists; the others keep the form chosen from $r$.
 Passing reduce in `form=` gives a `HessiankitWarning` for a layer with $r <$ `hk.REDUCE_CANCEL_RATIO` $= 0.1$.
+`hk.compute` warns the same way, measuring $r$ on its batch, for each layer a KFAC takes in the reduce form.
 
 In `hk.kfac`, $A$ and $T_n$ also leave out the positions where $d_{n,t,e} = 0$ for every $e$: a head that runs on every token, of which only the last is kept, gets the last token's $A$.
 An example with $d_{n,t,e} = 0$ at every position, such as one routed to another head or one whose ReLU units are all off, keeps all its positions in $A$, since its weight is still in $W$.
